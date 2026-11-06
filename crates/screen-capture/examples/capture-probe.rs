@@ -17,6 +17,7 @@
 
 use screen_capture::{
     dump, portal,
+    shutdown::StopReason,
     thread::{self, CaptureOptions, EncodeOptions},
     token::TokenStore,
 };
@@ -263,7 +264,10 @@ async fn run() -> Result<(), String> {
         () = portal.closed() => { control.portal_closed(); done.await }
     };
 
-    if let Err(e) = portal.close().await {
+    // When the user ended the share, the compositor already closed the session
+    if !matches!(joined, Ok(Ok(Err(StopReason::SharingEnded))))
+        && let Err(e) = portal.close().await
+    {
         eprintln!("portal: closing the session: {e}");
     }
     if let Some(output) = output {
