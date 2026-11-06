@@ -10,12 +10,16 @@ use std::{collections::HashMap, hash::Hash};
 
 pub struct SurfaceCache<K, L, S> {
     entries: HashMap<K, (L, S)>,
+    hits: u64,
+    misses: u64,
 }
 
 impl<K: Hash + Eq, L: PartialEq + Clone, S> Default for SurfaceCache<K, L, S> {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            hits: 0,
+            misses: 0,
         }
     }
 }
@@ -39,8 +43,12 @@ impl<K: Hash + Eq, L: PartialEq + Clone, S> SurfaceCache<K, L, S> {
             self.entries.remove(&key);
         }
         let entry = match self.entries.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                self.hits += 1;
+                entry.into_mut()
+            }
             std::collections::hash_map::Entry::Vacant(entry) => {
+                self.misses += 1;
                 entry.insert((layout.clone(), import(layout)?))
             }
         };
@@ -63,6 +71,17 @@ impl<K: Hash + Eq, L: PartialEq + Clone, S> SurfaceCache<K, L, S> {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Frames whose buffer already had a surface.
+    pub fn hits(&self) -> u64 {
+        self.hits
+    }
+
+    /// Frames that needed an import (first frame of a buffer, changed layout), failed ones
+    /// included. Stops growing once every buffer of the pool has been seen.
+    pub fn misses(&self) -> u64 {
+        self.misses
     }
 }
 
@@ -135,6 +154,7 @@ mod tests {
             assert_eq!(id as usize, frame % 3 + 1, "frame {frame}");
         }
         assert_eq!(importer.imports, 3);
+        assert_eq!((cache.hits(), cache.misses()), (27, 3));
         assert_eq!(cache.len(), 3);
         assert!(importer.dropped().is_empty());
     }
@@ -157,6 +177,7 @@ mod tests {
         assert_eq!(id, 2);
         assert_eq!(importer.dropped(), [1]);
         assert_eq!(cache.len(), 1);
+        assert_eq!((cache.hits(), cache.misses()), (0, 2));
     }
 
     #[test]
@@ -202,6 +223,7 @@ mod tests {
         let failed = cache.get_or_import(1, &layout(1), |_| Err("vaCreateSurfaces failed"));
         assert_eq!(failed.err(), Some("vaCreateSurfaces failed"));
         assert!(cache.is_empty());
+        assert_eq!(cache.misses(), 1, "a failed import still counts as a miss");
 
         let mut importer = Importer::new();
         assert!(

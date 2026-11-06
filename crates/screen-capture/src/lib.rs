@@ -2,9 +2,18 @@
 //!
 //! The pure parts always build and are tested by `cargo test`: the portal restore token
 //! storage ([`token`]), the cache of imported surfaces per PipeWire buffer ([`surfaces`]) and
-//! the shutdown state ([`shutdown`]). The portal and PipeWire code is behind the `capture`
-//! feature, because it needs libpipewire and libclang to build.
+//! the shutdown state ([`shutdown`]) and the debug frame dump ([`dump`]). The portal and the
+//! PipeWire capture thread are behind the `capture` feature, because they need libpipewire,
+//! libva and libclang to build.
 
+pub mod dump;
 pub mod shutdown;
 pub mod surfaces;
 pub mod token;
+
+#[cfg(feature = "capture")]
+pub mod portal;
+#[cfg(feature = "capture")]
+pub mod thread;
+
+pub type Error = Box<dyn std::error::Error + Send + Sync>;

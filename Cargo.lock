@@ -2203,8 +2203,11 @@ name = "screen-capture"
 version = "0.1.0"
 dependencies = [
  "ashpd",
+ "futures-util",
  "libc",
  "pipewire",
+ "tokio",
+ "vaapi-encoder",
 ]
 
 [[package]]

@@ -17,6 +17,10 @@ pub mod vaapi;
 #[cfg(feature = "vaapi")]
 pub mod vpp;
 
+/// The VA-API bindings the encoder and the VPP use, for callers that hand them surfaces.
+#[cfg(feature = "vaapi")]
+pub use libva;
+
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
 /// One NAL unit without its start code. `last_in_frame` marks the NAL that completes a picture
