@@ -232,6 +232,8 @@ async fn run() -> Result<(), String> {
         portal.node_id,
         fd,
         CaptureOptions {
+            stats_interval: Duration::from_secs(1),
+            on_format: None,
             dump_frame: args.dump_frame,
             encode,
             #[cfg(feature = "diagnostics")]

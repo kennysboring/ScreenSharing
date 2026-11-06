@@ -48,16 +48,20 @@ pub struct EncodedFrame {
 /// H.264 level of `TEST_VIDEO_PATH`: its SPS starts `42 c0 1f`, level_idc 31 (3.1).
 pub const TEST_VIDEO_H264_LEVEL: u8 = 0x1f;
 
+/// How a source takes a keyframe request: a channel to its encoder thread (std mpsc for the
+/// test encoder, a PipeWire channel for the screen).
+pub type RequestKeyframe = Arc<dyn Fn() + Send + Sync>;
+
 /// Asks the frame source for an IDR. The source rate limits the requests; only a live encoder
 /// can honor them, so for the test file this does nothing.
 #[derive(Clone)]
-pub struct KeyframeRequester(Option<std::sync::mpsc::Sender<()>>);
+pub struct KeyframeRequester(Option<RequestKeyframe>);
 
 impl KeyframeRequester {
     /// A no-op when the source cannot produce keyframes or its encoder thread is gone.
     pub fn request(&self) {
-        if let Some(keyframes) = &self.0 {
-            let _ = keyframes.send(());
+        if let Some(request) = &self.0 {
+            request();
         }
     }
 }
@@ -72,14 +76,29 @@ pub struct FrameSource {
 }
 
 impl FrameSource {
+    /// `keyframes`: the encoder thread's request channel, if the source has an encoder.
     pub fn new(
         frames: broadcast::Sender<EncodedFrame>,
         keyframes: Option<std::sync::mpsc::Sender<()>>,
         h264_level: u8,
     ) -> Self {
+        let request = keyframes.map(|tx| -> RequestKeyframe {
+            // Fails only if the encoder thread is gone: nothing to ask then
+            Arc::new(move || {
+                let _ = tx.send(());
+            })
+        });
+        Self::with_requester(frames, request, h264_level)
+    }
+
+    pub fn with_requester(
+        frames: broadcast::Sender<EncodedFrame>,
+        request: Option<RequestKeyframe>,
+        h264_level: u8,
+    ) -> Self {
         Self {
             frames,
-            keyframes: KeyframeRequester(keyframes),
+            keyframes: KeyframeRequester(request),
             h264_level,
         }
     }
@@ -115,24 +134,55 @@ fn spawn_keyframe_listener(track: Arc<TrackLocalStaticRTP>, keyframes: KeyframeR
     });
 }
 
+/// Default periodic GOP of the VA-API test source.
+#[cfg(feature = "vaapi")]
+pub const VAAPI_TEST_GOP_SECONDS: u32 = 2;
+
+/// Largest periodic GOP: Mesa's VCE backend writes a 7-bit frame_num (128 values) and a GOP
+/// must not wrap it (never tested on the VCE). Same as `vaapi_encoder::bitstream::MAX_FRAME_NUM`.
+#[cfg_attr(not(feature = "vaapi"), allow(dead_code))]
+pub const MAX_GOP_FRAMES: u32 = 128;
+
+#[cfg(feature = "vaapi")]
+const _: () = assert!(MAX_GOP_FRAMES == vaapi_encoder::bitstream::MAX_FRAME_NUM);
+
+/// Frames in a periodic GOP of `seconds` at `fps`.
+#[cfg_attr(not(feature = "vaapi"), allow(dead_code))]
+pub fn gop_frames(seconds: u32, fps: u32) -> Result<u32, String> {
+    let frames = seconds.saturating_mul(fps);
+    if frames == 0 {
+        return Err("--gop-seconds must be at least 1".to_owned());
+    }
+    if frames > MAX_GOP_FRAMES {
+        return Err(format!(
+            "--gop-seconds {seconds} gives {frames} frames at {fps} fps; at most \
+             {MAX_GOP_FRAMES} (the VCE's frame_num has 7 bits), that is {} s",
+            MAX_GOP_FRAMES / fps.max(1)
+        ));
+    }
+    Ok(frames)
+}
+
 /// Synthetic VA-API source frame rate.
 #[cfg(feature = "vaapi")]
 const VAAPI_TEST_FPS: u32 = 30;
 
-/// Starts the VA-API encoder thread on synthetic 1080p frames: a periodic IDR every 2 s and at
-/// most one requested IDR per second. Fails if the encoder cannot be opened, including on a
-/// kernel other than 6.18.
+/// Starts the VA-API encoder thread on synthetic 1080p frames: a periodic IDR every
+/// `gop_seconds` and at most one requested IDR per second. Fails if the encoder cannot be
+/// opened, including on a kernel other than 6.18.
 #[cfg(feature = "vaapi")]
 pub fn start_vaapi_test_source(
     frames: broadcast::Sender<EncodedFrame>,
+    gop_seconds: u32,
 ) -> Result<FrameSource, String> {
+    let gop_frames = gop_frames(gop_seconds, VAAPI_TEST_FPS)?;
     let (keyframe_tx, keyframe_rx) = std::sync::mpsc::channel();
     let (width, height) = (1920, 1080);
     let config = vaapi_encoder::vaapi::Config {
         width,
         height,
         fps: VAAPI_TEST_FPS,
-        gop_frames: 2 * VAAPI_TEST_FPS,
+        gop_frames,
         min_forced_idr_interval: Duration::from_secs(1),
         // The synthetic frame is limited range (luma 16-235) and the screen source sends this
         // same SPS, so the test pattern exercises it
@@ -673,6 +723,33 @@ mod tests {
         FrameSource::new(frames, Some(keyframe_tx), TEST_VIDEO_H264_LEVEL)
             .keyframe_requester()
             .request();
+    }
+
+    #[test]
+    fn test_frame_source_calls_the_given_requester() {
+        let (frames, _) = broadcast::channel(1);
+        let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = Arc::clone(&calls);
+        let request: RequestKeyframe = Arc::new(move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+        let source = FrameSource::with_requester(frames, Some(request), 0x28);
+        source.keyframe_requester().request();
+        source.clone().keyframe_requester().request();
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn test_gop_frames_stays_within_the_7_bit_frame_num() {
+        assert_eq!(gop_frames(2, 30), Ok(60));
+        assert_eq!(gop_frames(4, 30), Ok(120));
+        let too_long = gop_frames(5, 30).unwrap_err();
+        assert!(
+            too_long.contains("150") && too_long.contains("128"),
+            "{too_long}"
+        );
+        assert!(gop_frames(0, 30).is_err());
+        assert!(gop_frames(u32::MAX, 30).is_err(), "no overflow");
     }
 
     #[tokio::test]

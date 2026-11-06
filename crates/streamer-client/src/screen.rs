@@ -1,0 +1,187 @@
+//! `--source screen` (feature `screen`): the screen through the ScreenCast portal, captured and
+//! encoded on a dedicated thread (crates/screen-capture), with the same structure as the VA-API
+//! test source:
+//! - the capture thread publishes each NAL on the shared broadcast;
+//! - it idles while no session is subscribed (`receiver_count() == 0`);
+//! - IDRs on request (subscribe, PLI/FIR) go through its PipeWire channel, at most one per second.
+//!
+//! If the share ends outside the app (KDE's indicator, the portal), [`ScreenCapture::ended`]
+//! resolves with an error and the program exits with it.
+
+use crate::video::{EncodedFrame, FrameSource, RequestKeyframe, gop_frames};
+use bytes::Bytes;
+use screen_capture::{
+    portal,
+    shutdown::StopReason,
+    thread::{self, CaptureControl, CaptureOptions, EncodeOptions},
+    token::TokenStore,
+};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{broadcast, oneshot};
+use vaapi_encoder::{bitstream::level_for, kernel};
+
+/// Encoded frame rate cap for the screen
+pub const SCREEN_FPS: u32 = 30;
+/// Default periodic GOP for the screen (a requested IDR covers new viewers and losses)
+pub const SCREEN_GOP_SECONDS: u32 = 4;
+const MIN_FORCED_IDR_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the PipeWire negotiation may take after the portal answered
+const FORMAT_TIMEOUT: Duration = Duration::from_secs(15);
+const STATS_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The running capture: stops it, or tells when it ended on its own.
+pub struct ScreenCapture {
+    control: CaptureControl,
+    ended: oneshot::Receiver<Result<(), String>>,
+    /// Kept once known, so asking again never polls the finished channel
+    outcome: Option<Result<(), String>>,
+}
+
+impl ScreenCapture {
+    /// Resolves when the capture has ended and the portal session is closed: `Ok` only if it
+    /// was asked to stop. Cancel-safe (for `select!`), and repeats the outcome once known.
+    pub async fn ended(&mut self) -> Result<(), String> {
+        if let Some(outcome) = &self.outcome {
+            return outcome.clone();
+        }
+        let outcome = (&mut self.ended)
+            .await
+            .unwrap_or_else(|_| Err("the screen capture task ended".to_owned()));
+        self.outcome = Some(outcome.clone());
+        outcome
+    }
+
+    /// Whether it ended without being asked (its outcome is already known).
+    pub fn has_ended_on_its_own(&self) -> bool {
+        self.outcome.as_ref().is_some_and(Result::is_err)
+    }
+
+    /// Stops the capture and waits until the thread and the portal session are gone.
+    pub async fn stop(&mut self) -> Result<(), String> {
+        if self.outcome.is_none() {
+            self.control.stop();
+        }
+        self.ended().await
+    }
+}
+
+/// Opens the portal (dialog, or the restored choice), starts the capture thread publishing on
+/// `frames`, and waits for the negotiated size: the SDP offer announces the H.264 level for it.
+pub async fn start_screen_source(
+    frames: broadcast::Sender<EncodedFrame>,
+    gop_seconds: u32,
+    forget_screen: bool,
+) -> Result<(FrameSource, ScreenCapture), String> {
+    let gop = gop_frames(gop_seconds, SCREEN_FPS)?;
+    // The encoder refuses too, but checking first spares the portal dialog
+    let release = kernel::running_release().map_err(|e| format!("kernel release: {e}"))?;
+    if !kernel::encode_allowed(&release) {
+        return Err(format!(
+            "kernel {release}: the screen source only runs on {}x (VA-API encode hangs the VCE \
+             on 7.2.2+)",
+            kernel::SAFE_KERNEL_PREFIX
+        ));
+    }
+    let store = TokenStore::from_env().map_err(|e| format!("restore token: {e}"))?;
+    if forget_screen {
+        store
+            .forget()
+            .map_err(|e| format!("forgetting the screen choice: {e}"))?;
+        eprintln!("screen: forgot the stored screen choice");
+    }
+    let mut portal = portal::open(&store)
+        .await
+        .map_err(|e| format!("portal: {e}"))?;
+    let fd = portal
+        .fd
+        .take()
+        .ok_or("the portal session has no PipeWire fd")?;
+
+    let (format_tx, format_rx) = oneshot::channel();
+    let watch = frames.clone();
+    let publish = frames.clone();
+    let options = CaptureOptions {
+        stats_interval: STATS_INTERVAL,
+        on_format: Some(Box::new(move |width, height| {
+            let _ = format_tx.send((width, height));
+        })),
+        encode: Some(EncodeOptions {
+            max_fps: SCREEN_FPS,
+            gop_frames: gop,
+            min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
+            has_receivers: Box::new(move || watch.receiver_count() > 0),
+            publish: Box::new(move |nal, pts| {
+                // Fails only if the last session left after the pacer checked: nothing to do
+                let _ = publish.send(EncodedFrame {
+                    data: Bytes::from(nal.data),
+                    pts,
+                    last_in_frame: nal.last_in_frame,
+                });
+            }),
+        }),
+        ..Default::default()
+    };
+    let (control, handle) = thread::spawn(portal.node_id, fd, options)
+        .map_err(|e| format!("starting the capture thread: {e}"))?;
+
+    // Watches for the end: the thread finishing, or the portal closing the session (then the
+    // thread is told, and ends). Either way the session is closed before reporting.
+    let (ended_tx, ended_rx) = oneshot::channel();
+    let watcher = control.clone();
+    tokio::spawn(async move {
+        let mut done = tokio::task::spawn_blocking(move || handle.join());
+        let joined = tokio::select! {
+            joined = &mut done => joined,
+            () = portal.closed() => {
+                watcher.portal_closed();
+                done.await
+            }
+        };
+        // When the user ended the share, the compositor already closed the session; closing
+        // it again only fails
+        if !matches!(joined, Ok(Ok(Err(StopReason::SharingEnded))))
+            && let Err(e) = portal.close().await
+        {
+            eprintln!("portal: closing the session: {e}");
+        }
+        let outcome = match joined {
+            Ok(Ok(outcome)) => outcome.map_err(|reason| reason.to_string()),
+            Ok(Err(_)) => Err("the capture thread panicked".to_owned()),
+            Err(e) => Err(format!("waiting for the capture thread: {e}")),
+        };
+        let _ = ended_tx.send(outcome);
+    });
+    let mut capture = ScreenCapture {
+        control: control.clone(),
+        ended: ended_rx,
+        outcome: None,
+    };
+
+    let (width, height) = match tokio::time::timeout(FORMAT_TIMEOUT, format_rx).await {
+        Ok(Ok(size)) => size,
+        // The thread ended before negotiating: its outcome says why
+        Ok(Err(_)) => {
+            let why = capture.ended().await.err().unwrap_or_default();
+            return Err(format!("screen capture: {why}"));
+        }
+        Err(_) => {
+            let _ = capture.stop().await;
+            return Err(format!(
+                "screen capture: no video format negotiated within {} s",
+                FORMAT_TIMEOUT.as_secs()
+            ));
+        }
+    };
+    let level = level_for(width, height, SCREEN_FPS) as u8;
+    eprintln!(
+        "screen: {width}x{height}, up to {SCREEN_FPS} fps, H.264 level {}.{}, IDR every \
+         {gop_seconds} s",
+        level / 10,
+        level % 10
+    );
+    let request: RequestKeyframe = Arc::new(move || control.request_keyframe());
+    Ok((
+        FrameSource::with_requester(frames, Some(request), level),
+        capture,
+    ))
+}

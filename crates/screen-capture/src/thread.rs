@@ -54,7 +54,6 @@ use vaapi_encoder::{
     vpp::{self, DRM_FORMAT_MOD_LINEAR, DmaBufLayout, DmaBufXrgb, Vpp},
 };
 
-const STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// The dump waits this long after the first frame, so the portal dialog is gone
 const DUMP_AFTER: Duration = Duration::from_secs(2);
 /// Longest wait in the loop: also how late a receiver change is seen without any other event
@@ -103,7 +102,13 @@ pub struct EncodeOptions {
     pub publish: Box<dyn FnMut(Nal, Duration) + Send>,
 }
 
+/// Called once with the negotiated picture size, when the capture is ready.
+pub type OnFormat = Box<dyn FnOnce(u32, u32) + Send>;
+
 pub struct CaptureOptions {
+    /// How often to print a statistics line
+    pub stats_interval: Duration,
+    pub on_format: Option<OnFormat>,
     /// Write one converted frame as PNG to this new file (checked with
     /// [`dump::check_dump_path`] beforehand)
     pub dump_frame: Option<PathBuf>,
@@ -116,6 +121,23 @@ pub struct CaptureOptions {
     /// write one PNG (a new file, checked like `dump_frame`) with them outlined
     #[cfg(feature = "diagnostics")]
     pub show_damage: Option<PathBuf>,
+}
+
+/// Statistics every second, nothing else: callers set what they need and fill the rest with
+/// `..Default::default()` (so the diagnostics-only fields never need naming).
+impl Default for CaptureOptions {
+    fn default() -> Self {
+        Self {
+            stats_interval: Duration::from_secs(1),
+            on_format: None,
+            dump_frame: None,
+            encode: None,
+            #[cfg(feature = "diagnostics")]
+            count_identical: false,
+            #[cfg(feature = "diagnostics")]
+            show_damage: None,
+        }
+    }
 }
 
 /// Starts the capture thread on the portal's node and PipeWire connection. The handle yields
@@ -195,7 +217,19 @@ struct EncodeStats {
     idrs: u64,
     keepalives: u64,
     bytes: u64,
+    /// Bytes of the IDR frames (SPS and PPS included)
+    idr_bytes: u64,
     time: Duration,
+}
+
+impl EncodeStats {
+    fn idr_avg_kb(&self) -> f64 {
+        if self.idrs > 0 {
+            self.idr_bytes as f64 / self.idrs as f64 / 1000.0
+        } else {
+            0.0
+        }
+    }
 }
 
 #[derive(Default)]
@@ -292,6 +326,7 @@ struct State {
     cache: SurfaceCache<usize, (RawFd, DmaBufLayout), Surface<DmaBufXrgb>>,
     buffers_added: u64,
     stats: Stats,
+    on_format: Option<OnFormat>,
     dump: Option<PathBuf>,
     encoding: Option<Encoding>,
     #[cfg(feature = "diagnostics")]
@@ -665,6 +700,7 @@ impl State {
             s.idrs += u64::from(frame.idr);
             s.keepalives += u64::from(frame.reason == Reason::Keepalive);
             s.bytes += bytes as u64;
+            s.idr_bytes += if frame.idr { bytes as u64 } else { 0 };
             s.time += time;
         }
         for nal in nals {
@@ -800,10 +836,12 @@ impl State {
                 0.0
             };
             eprintln!(
-                "capture:   encode: {} frames ({} IDR, {} keepalive), avg {encode_avg:.2} ms, \
-                 {:.0} kbit/s, {} | pts lag avg {lag_avg:.2} ms, max {:.2} ms, unusable {}",
+                "capture:   encode: {} frames ({} IDR, avg {:.1} KB, {} keepalive), avg \
+                 {encode_avg:.2} ms, {:.0} kbit/s, {} | pts lag avg {lag_avg:.2} ms, max {:.2} \
+                 ms, unusable {}",
                 e.frames,
                 e.idrs,
+                e.idr_avg_kb(),
                 e.keepalives,
                 e.bytes as f64 * 8.0 / 1000.0 / window.as_secs_f64(),
                 if encoding.pacer.is_idle() {
@@ -930,9 +968,14 @@ impl State {
         if self.encoding.is_some() {
             let e = &s.total_encode;
             eprintln!(
-                "capture: total encoded {} frames ({} IDR, {} keepalive), {} bytes, pts \
-                 unusable {}",
-                e.frames, e.idrs, e.keepalives, e.bytes, s.pts_unusable
+                "capture: total encoded {} frames ({} IDR, avg {:.1} KB, {} keepalive), {} bytes, \
+                 pts unusable {}",
+                e.frames,
+                e.idrs,
+                e.idr_avg_kb(),
+                e.keepalives,
+                e.bytes,
+                s.pts_unusable
             );
         }
         #[cfg(feature = "diagnostics")]
@@ -1014,6 +1057,9 @@ fn negotiate(state: &mut State, param: &Pod) -> Result<Vec<Vec<u8>>, String> {
                 ""
             }
         );
+        if let Some(on_format) = state.on_format.take() {
+            on_format(width, height);
+        }
     }
     let mut params = vec![params::buffers_param()];
     params.extend(params::meta_params());
@@ -1069,6 +1115,7 @@ fn run(
         cache: SurfaceCache::new(),
         buffers_added: 0,
         stats: Stats::default(),
+        on_format: options.on_format,
         dump: options.dump_frame,
         encoding,
         #[cfg(feature = "diagnostics")]
@@ -1211,7 +1258,7 @@ fn run(
         }
     });
     timer
-        .update_timer(Some(STATS_INTERVAL), Some(STATS_INTERVAL))
+        .update_timer(Some(options.stats_interval), Some(options.stats_interval))
         .into_sync_result()
         .map_err(|e| failed("PipeWire timer", &e))?;
 

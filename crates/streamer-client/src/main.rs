@@ -2,6 +2,8 @@ mod keyframe;
 mod panel;
 mod peer;
 mod rtp;
+#[cfg(feature = "screen")]
+mod screen;
 mod signaling;
 mod video;
 
@@ -29,7 +31,8 @@ use webrtc::peer_connection::RTCIceCandidateInit;
 /// (about 1 s at 30 fps). A lagging session drops frames and waits for the next keyframe.
 const FRAME_CHANNEL_CAPACITY: usize = 30;
 
-const USAGE: &str = "usage: streamer-client <host:port> [--source file|vaapi-test]";
+const USAGE: &str = "usage: streamer-client <host:port> [--source file|vaapi-test|screen] \
+                     [--gop-seconds N] [--forget-screen]";
 
 /// Where the video frames come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,74 +41,177 @@ enum SourceKind {
     File,
     /// Synthetic frames encoded live by VA-API (build with `--features vaapi`, kernel 6.18 only)
     VaapiTest,
+    /// The screen through the ScreenCast portal, encoded by VA-API (build with
+    /// `--features screen`, kernel 6.18 only)
+    Screen,
 }
 
-/// Reads `<host:port> [--source file|vaapi-test]` (the first item is the program name).
-fn parse_args(args: impl IntoIterator<Item = String>) -> Result<(String, SourceKind), String> {
+/// The command line.
+#[derive(Debug, PartialEq, Eq)]
+struct Options {
+    addr: String,
+    source: SourceKind,
+    /// Periodic IDR interval of the VA-API sources (default per source)
+    gop_seconds: Option<u32>,
+    /// Ask the portal for the screen again instead of restoring the stored choice
+    forget_screen: bool,
+}
+
+/// Reads `<host:port> [--source file|vaapi-test|screen] [--gop-seconds N] [--forget-screen]`
+/// (the first item is the program name).
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut args = args.into_iter().skip(1);
     let addr = args.next().ok_or(USAGE)?;
-    let mut source = SourceKind::File;
+    let mut options = Options {
+        addr,
+        source: SourceKind::File,
+        gop_seconds: None,
+        forget_screen: false,
+    };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--source" => {
-                source = match args.next().as_deref() {
+                options.source = match args.next().as_deref() {
                     Some("file") => SourceKind::File,
                     Some("vaapi-test") => SourceKind::VaapiTest,
+                    Some("screen") => SourceKind::Screen,
                     other => return Err(format!("unknown source {other:?}\n{USAGE}")),
                 }
             }
+            "--gop-seconds" => {
+                let seconds = args
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| format!("--gop-seconds needs a number of seconds\n{USAGE}"))?;
+                options.gop_seconds = Some(seconds);
+            }
+            "--forget-screen" => options.forget_screen = true,
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    Ok((addr, source))
+    if options.forget_screen && options.source != SourceKind::Screen {
+        return Err("--forget-screen only applies to --source screen".to_owned());
+    }
+    if options.gop_seconds.is_some() && options.source == SourceKind::File {
+        return Err(
+            "--gop-seconds only applies to the encoding sources (vaapi-test, screen)".to_owned(),
+        );
+    }
+    Ok(options)
+}
+
+/// What runs beside the sessions and must be stopped before exiting: the screen capture.
+#[derive(Default)]
+struct Running {
+    #[cfg(feature = "screen")]
+    screen: Option<screen::ScreenCapture>,
+}
+
+impl Running {
+    /// Resolves only if the capture ended on its own (the user stopped sharing, or an error),
+    /// with the reason.
+    async fn ended(&mut self) -> String {
+        #[cfg(feature = "screen")]
+        if let Some(screen) = &mut self.screen {
+            return match screen.ended().await {
+                Ok(()) => "the screen capture stopped".to_owned(),
+                Err(e) => e,
+            };
+        }
+        std::future::pending().await
+    }
+
+    /// Stops the capture (if still running) and closes the portal session.
+    async fn stop(&mut self) {
+        #[cfg(feature = "screen")]
+        if let Some(screen) = &mut self.screen
+            && let Err(e) = screen.stop().await
+            && !screen.has_ended_on_its_own()
+        {
+            eprintln!("screen capture: {e}");
+        }
+    }
 }
 
 /// Starts the chosen frame source publishing on `frames`.
-fn start_source(
-    kind: SourceKind,
+async fn start_source(
+    options: &Options,
     frames: broadcast::Sender<EncodedFrame>,
-) -> Result<FrameSource, String> {
-    match kind {
+) -> Result<(FrameSource, Running), String> {
+    match options.source {
         SourceKind::File => {
             start_test_source(frames.clone(), TEST_VIDEO_PATH.to_owned());
-            Ok(FrameSource::new(frames, None, TEST_VIDEO_H264_LEVEL))
+            Ok((
+                FrameSource::new(frames, None, TEST_VIDEO_H264_LEVEL),
+                Running::default(),
+            ))
         }
         #[cfg(feature = "vaapi")]
-        SourceKind::VaapiTest => video::start_vaapi_test_source(frames),
+        SourceKind::VaapiTest => {
+            let gop = options.gop_seconds.unwrap_or(video::VAAPI_TEST_GOP_SECONDS);
+            video::start_vaapi_test_source(frames, gop).map(|source| (source, Running::default()))
+        }
         #[cfg(not(feature = "vaapi"))]
         SourceKind::VaapiTest => {
             drop(frames);
             Err("this build has no VA-API support; rebuild with --features vaapi".to_owned())
+        }
+        #[cfg(feature = "screen")]
+        SourceKind::Screen => {
+            let gop = options.gop_seconds.unwrap_or(screen::SCREEN_GOP_SECONDS);
+            let (source, capture) =
+                screen::start_screen_source(frames, gop, options.forget_screen).await?;
+            Ok((
+                source,
+                Running {
+                    screen: Some(capture),
+                },
+            ))
+        }
+        #[cfg(not(feature = "screen"))]
+        SourceKind::Screen => {
+            drop(frames);
+            Err("this build has no screen capture; rebuild with --features screen".to_owned())
         }
     }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let (addr, source_kind) = match parse_args(args()) {
+    let options = match parse_args(args()) {
         Ok(parsed) => parsed,
         Err(msg) => {
             eprintln!("{msg}");
             return ExitCode::FAILURE;
         }
     };
-    if let Err(msg) = validate_addr(&addr) {
+    if let Err(msg) = validate_addr(&options.addr) {
         eprintln!("{msg}");
         return ExitCode::FAILURE;
     }
 
-    // Started first so a source that cannot run (a VA-API error, the wrong kernel) stops the
-    // program before a room is created. No session listens yet, so the first receiver is
-    // dropped: sessions subscribe later.
+    // Started first so a source that cannot run (a VA-API error, the wrong kernel, a cancelled
+    // portal dialog) stops the program before a room is created. No session listens yet, so
+    // the first receiver is dropped: sessions subscribe later.
     let (frames_tx, _) = broadcast::channel(FRAME_CHANNEL_CAPACITY);
-    let source = match start_source(source_kind, frames_tx) {
-        Ok(source) => source,
+    let (source, mut running) = match start_source(&options, frames_tx).await {
+        Ok(started) => started,
         Err(msg) => {
             eprintln!("{msg}");
             return ExitCode::FAILURE;
         }
     };
 
+    let code = serve(&options.addr, &source, &mut running).await;
+    // Every way out (Ctrl+C, the server closing, an error) stops the capture and closes the
+    // portal session, so the compositor stops sharing
+    running.stop().await;
+    code
+}
+
+/// Creates the room and serves viewers until the server closes, Ctrl+C, or the screen capture
+/// ends on its own (an error exit).
+async fn serve(addr: &str, source: &FrameSource, running: &mut Running) -> ExitCode {
     let panel: SharedPanel = Arc::new(Mutex::new(Panel {
         phase: Phase::Creating,
         viewers: HashSet::new(),
@@ -127,7 +233,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let request = match build_ws_request(&addr, &room) {
+    let request = match build_ws_request(addr, &room) {
         Ok(req) => req,
         Err(e) => {
             eprintln!("{e}");
@@ -161,7 +267,21 @@ async fn main() -> ExitCode {
     let (mut split_sink, mut split_stream) = ws_stream.split();
 
     let mut sessions: HashMap<ViewerId, Session> = HashMap::new();
-    while let Some(message) = split_stream.next().await {
+    let ctrl_c = tokio::signal::ctrl_c();
+    tokio::pin!(ctrl_c);
+    loop {
+        let message = tokio::select! {
+            message = split_stream.next() => message,
+            why = running.ended() => {
+                eprintln!("screen capture ended: {why}");
+                return ExitCode::FAILURE;
+            }
+            _ = &mut ctrl_c => {
+                println!("stopping (Ctrl+C)");
+                break;
+            }
+        };
+        let Some(message) = message else { break };
         let text = match message {
             Ok(Message::Text(text)) => text,
             Ok(Message::Close(_)) => break,
@@ -197,7 +317,7 @@ async fn main() -> ExitCode {
         } //.lock out
 
         if let Some(viewer_id) = joined {
-            let Some(offer_json) = start_session(viewer_id, &mut sessions, &source).await else {
+            let Some(offer_json) = start_session(viewer_id, &mut sessions, source).await else {
                 continue;
             };
             if split_sink
@@ -271,7 +391,7 @@ async fn start_session(
 mod tests {
     use super::*;
 
-    fn parse(args: &[&str]) -> Result<(String, SourceKind), String> {
+    fn parse(args: &[&str]) -> Result<Options, String> {
         parse_args(
             std::iter::once("streamer-client")
                 .chain(args.iter().copied())
@@ -279,23 +399,81 @@ mod tests {
         )
     }
 
+    fn options(source: SourceKind) -> Options {
+        Options {
+            addr: "127.0.0.1:3000".to_owned(),
+            source,
+            gop_seconds: None,
+            forget_screen: false,
+        }
+    }
+
     #[test]
     fn test_parse_args_defaults_to_the_file_source() {
-        assert_eq!(
-            parse(&["127.0.0.1:3000"]),
-            Ok(("127.0.0.1:3000".to_owned(), SourceKind::File))
-        );
+        assert_eq!(parse(&["127.0.0.1:3000"]), Ok(options(SourceKind::File)));
     }
 
     #[test]
     fn test_parse_args_reads_the_source() {
+        for (name, kind) in [
+            ("vaapi-test", SourceKind::VaapiTest),
+            ("file", SourceKind::File),
+            ("screen", SourceKind::Screen),
+        ] {
+            assert_eq!(
+                parse(&["127.0.0.1:3000", "--source", name]),
+                Ok(options(kind))
+            );
+        }
+    }
+
+    #[test]
+    fn test_parse_args_reads_the_screen_options() {
         assert_eq!(
-            parse(&["127.0.0.1:3000", "--source", "vaapi-test"]),
-            Ok(("127.0.0.1:3000".to_owned(), SourceKind::VaapiTest))
+            parse(&[
+                "127.0.0.1:3000",
+                "--source",
+                "screen",
+                "--gop-seconds",
+                "3",
+                "--forget-screen"
+            ]),
+            Ok(Options {
+                gop_seconds: Some(3),
+                forget_screen: true,
+                ..options(SourceKind::Screen)
+            })
         );
         assert_eq!(
-            parse(&["127.0.0.1:3000", "--source", "file"]),
-            Ok(("127.0.0.1:3000".to_owned(), SourceKind::File))
+            parse(&[
+                "127.0.0.1:3000",
+                "--gop-seconds",
+                "1",
+                "--source",
+                "vaapi-test"
+            ]),
+            Ok(Options {
+                gop_seconds: Some(1),
+                ..options(SourceKind::VaapiTest)
+            })
+        );
+    }
+
+    #[test]
+    fn test_parse_args_rejects_options_for_the_wrong_source() {
+        assert!(parse(&["127.0.0.1:3000", "--forget-screen"]).is_err());
+        assert!(
+            parse(&[
+                "127.0.0.1:3000",
+                "--source",
+                "vaapi-test",
+                "--forget-screen"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&["127.0.0.1:3000", "--gop-seconds", "4"]).is_err(),
+            "file source"
         );
     }
 
@@ -308,13 +486,37 @@ mod tests {
         );
         assert!(parse(&["127.0.0.1:3000", "--source", "camera"]).is_err());
         assert!(parse(&["127.0.0.1:3000", "--verbose"]).is_err());
+        assert!(parse(&["127.0.0.1:3000", "--source", "screen", "--gop-seconds"]).is_err());
+        assert!(parse(&["127.0.0.1:3000", "--source", "screen", "--gop-seconds", "x"]).is_err());
+        assert!(
+            parse(&[
+                "127.0.0.1:3000",
+                "--source",
+                "screen",
+                "--gop-seconds",
+                "-1"
+            ])
+            .is_err()
+        );
     }
 
     #[cfg(not(feature = "vaapi"))]
-    #[test]
-    fn test_vaapi_source_needs_the_feature() {
+    #[tokio::test]
+    async fn test_vaapi_source_needs_the_feature() {
         let (frames, _) = broadcast::channel(1);
-        let err = start_source(SourceKind::VaapiTest, frames).err();
+        let err = start_source(&options(SourceKind::VaapiTest), frames)
+            .await
+            .err();
         assert!(err.is_some_and(|e| e.contains("--features vaapi")));
+    }
+
+    #[cfg(not(feature = "screen"))]
+    #[tokio::test]
+    async fn test_screen_source_needs_the_feature() {
+        let (frames, _) = broadcast::channel(1);
+        let err = start_source(&options(SourceKind::Screen), frames)
+            .await
+            .err();
+        assert!(err.is_some_and(|e| e.contains("--features screen")));
     }
 }

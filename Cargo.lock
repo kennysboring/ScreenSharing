@@ -2404,6 +2404,7 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "rtc",
+ "screen-capture",
  "serde",
  "serde_json",
  "tokio",
