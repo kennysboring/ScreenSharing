@@ -60,6 +60,79 @@ pub fn nv12_to_rgb(picture: &Nv12) -> Option<Vec<u8>> {
     Some(rgb)
 }
 
+/// Hash of the picture's pixels (both planes, without the row padding), to tell whether two
+/// frames are identical. `None` if the planes do not fit in `data`. Diagnostics only.
+#[cfg(any(test, feature = "diagnostics"))]
+pub fn hash_nv12(picture: &Nv12) -> Option<u64> {
+    use std::hash::Hasher;
+    let Nv12 {
+        data,
+        width,
+        height,
+        pitches,
+        offsets,
+    } = *picture;
+    let chroma_rows = height.div_ceil(2);
+    let chroma_width = width.next_multiple_of(2);
+    let luma_end = offsets[0] + pitches[0] * height.checked_sub(1)? + width;
+    let chroma_end = offsets[1] + pitches[1] * (chroma_rows - 1) + chroma_width;
+    if pitches[0] < width
+        || pitches[1] < chroma_width
+        || luma_end > data.len()
+        || chroma_end > data.len()
+    {
+        return None;
+    }
+    // Fixed keys: the same pixels give the same hash for the whole run
+    let mut hasher = std::hash::DefaultHasher::new();
+    for row in 0..height {
+        hasher.write(&data[offsets[0] + row * pitches[0]..][..width]);
+    }
+    for row in 0..chroma_rows {
+        hasher.write(&data[offsets[1] + row * pitches[1]..][..chroma_width]);
+    }
+    Some(hasher.finish())
+}
+
+/// Draws the outline of each rectangle (`thickness` pixels, clipped to the picture) onto packed
+/// RGB rows. Diagnostics only: shows where the compositor reports damage.
+#[cfg(any(test, feature = "diagnostics"))]
+pub fn outline_rects(
+    rgb: &mut [u8],
+    width: usize,
+    height: usize,
+    rects: &[crate::damage::Rect],
+    color: [u8; 3],
+    thickness: usize,
+) {
+    if rgb.len() < width * height * 3 {
+        return;
+    }
+    let mut paint = |x: i64, y: i64| {
+        if (0..width as i64).contains(&x) && (0..height as i64).contains(&y) {
+            let i = (y as usize * width + x as usize) * 3;
+            rgb[i..i + 3].copy_from_slice(&color);
+        }
+    };
+    let t = thickness as i64;
+    for r in rects {
+        let (x0, y0) = (i64::from(r.x), i64::from(r.y));
+        let (x1, y1) = (x0 + i64::from(r.width) - 1, y0 + i64::from(r.height) - 1);
+        for x in x0..=x1 {
+            for d in 0..t {
+                paint(x, y0 + d);
+                paint(x, y1 - d);
+            }
+        }
+        for y in y0..=y1 {
+            for d in 0..t {
+                paint(x0 + d, y);
+                paint(x1 - d, y);
+            }
+        }
+    }
+}
+
 fn crc32(bytes: &[u8]) -> u32 {
     let mut crc = !0u32;
     for &b in bytes {
@@ -210,6 +283,65 @@ mod tests {
             offsets: [0, 16],
         };
         assert!(nv12_to_rgb(&picture).is_none());
+    }
+
+    #[test]
+    fn test_hash_ignores_padding_and_sees_pixel_changes() {
+        // 4x2 picture, pitch 6: the 2 padding bytes per row must not affect the hash
+        let mut a = vec![0u8; 16 + 6];
+        a[..4].copy_from_slice(&[1, 2, 3, 4]);
+        a[16..20].copy_from_slice(&[128, 128, 128, 128]);
+        let mut b = a.clone();
+        b[4] = 0xee; // padding of row 0
+        b[21] = 0xee; // padding of the chroma row
+        let picture = |data| Nv12 {
+            data,
+            width: 4,
+            height: 2,
+            pitches: [6, 6],
+            offsets: [0, 16],
+        };
+        assert_eq!(hash_nv12(&picture(&a)), hash_nv12(&picture(&b)));
+        let mut c = a.clone();
+        c[7] = 9; // a luma pixel of row 1
+        assert_ne!(hash_nv12(&picture(&a)), hash_nv12(&picture(&c)));
+        let mut d = a.clone();
+        d[17] = 129; // a chroma sample
+        assert_ne!(hash_nv12(&picture(&a)), hash_nv12(&picture(&d)));
+        assert_eq!(hash_nv12(&picture(&a[..19])), None);
+    }
+
+    #[test]
+    fn test_outline_rects_draws_only_the_border_and_clips() {
+        use crate::damage::Rect;
+        let (w, h) = (6, 5);
+        let mut rgb = vec![0u8; w * h * 3];
+        let rects = [
+            Rect {
+                x: 1,
+                y: 1,
+                width: 4,
+                height: 3,
+            },
+            // Partly outside the picture: clipped, no panic
+            Rect {
+                x: 5,
+                y: -2,
+                width: 10,
+                height: 3,
+            },
+        ];
+        outline_rects(&mut rgb, w, h, &rects, [255, 0, 255], 1);
+        let lit = |x: usize, y: usize| rgb[(y * w + x) * 3] == 255;
+        let picture: Vec<String> = (0..h)
+            .map(|y| (0..w).map(|x| if lit(x, y) { '#' } else { '.' }).collect())
+            .collect();
+        assert_eq!(
+            picture,
+            // The second one only reaches row 0 inside the picture, at column 5
+            [".....#", ".####.", ".#..#.", ".####.", "......"],
+            "{picture:#?}"
+        );
     }
 
     #[test]

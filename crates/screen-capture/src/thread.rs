@@ -1,34 +1,43 @@
-//! The capture thread: owns the PipeWire main loop and every VA object (they are `Rc`, not
-//! `Send`), negotiates a BGRx DMA-BUF LINEAR stream from the portal's node, and for each frame
-//! imports its buffer (once per PipeWire buffer, see [`SurfaceCache`]) and converts it with the
-//! VPP into the "last frame" NV12 surface. No encoding yet (3b).
+//! The capture thread: owns the PipeWire loop and every VA object (they are `Rc`, not `Send`),
+//! negotiates a BGRx DMA-BUF LINEAR stream from the portal's node, imports each PipeWire buffer
+//! once (see [`SurfaceCache`]) and converts every frame with the VPP into the "last frame".
 //!
-//! Commands from other threads (stop, portal closed) arrive through a `pipewire::channel`; a
-//! loop timer prints statistics every second and takes the `--dump-frame` picture.
+//! With [`EncodeOptions`] the last frame is the encoder's input surface, and a [`FramePacer`]
+//! decides when to encode it (new frame under a max-fps cap, requested IDR, 1 s keepalive, idle
+//! without receivers) and with which pts (the capture time from `spa_meta_header`, or now for a
+//! re-encode).
+//!
+//! The thread drives the PipeWire loop itself: `iterate` waits for an event or the pacer's next
+//! deadline (at most 1 s), then one tick asks the pacer what to do. A loop timer could not be
+//! re-armed from the stream callbacks (its source borrows the loop, the callbacks are
+//! `'static`). Commands (stop, portal closed, keyframe) arrive through a `pipewire::channel`; a
+//! loop timer prints statistics every second.
 
 use crate::{
+    damage::{self, Damage, DamageCounts, Rect},
     dump,
+    params::{self, ModifierOffer},
     shutdown::{Shutdown, StopReason, StreamState},
     surfaces::SurfaceCache,
 };
 use pipewire as pw;
 use pw::{
+    loop_::Timeout,
     properties::properties,
     spa::{
         self,
         param::{
             ParamType,
-            format::{FormatProperties, MediaSubtype, MediaType},
+            format::{MediaSubtype, MediaType},
             format_utils,
             video::{VideoFlags, VideoFormat, VideoInfoRaw},
         },
-        pod::{ChoiceValue, Object, Pod, Property, PropertyFlags, Value, serialize::PodSerializer},
-        utils::{Choice, ChoiceEnum, ChoiceFlags, Fraction, Rectangle, SpaTypes},
+        pod::Pod,
     },
 };
 use std::{
     cell::RefCell,
-    io::{self, Cursor},
+    io,
     os::fd::{BorrowedFd, OwnedFd, RawFd},
     path::{Path, PathBuf},
     ptr,
@@ -37,39 +46,76 @@ use std::{
     time::{Duration, Instant},
 };
 use vaapi_encoder::{
+    Nal,
     libva::{self, Display, Image, Surface, UsageHint, VAImageFormat},
+    pacer::{FramePacer, KEEPALIVE, Reason},
+    schedule::IdrScheduler,
+    vaapi::{Config as EncoderConfig, Encoder},
     vpp::{self, DRM_FORMAT_MOD_LINEAR, DmaBufLayout, DmaBufXrgb, Vpp},
 };
 
 const STATS_INTERVAL: Duration = Duration::from_secs(1);
 /// The dump waits this long after the first frame, so the portal dialog is gone
 const DUMP_AFTER: Duration = Duration::from_secs(2);
+/// Longest wait in the loop: also how late a receiver change is seen without any other event
+const MAX_WAIT: Duration = Duration::from_secs(1);
+/// A header pts further from now than this is not on our clock (or is stale): use now
+const MAX_PTS_LAG: Duration = Duration::from_secs(1);
+const MAX_PTS_LEAD: Duration = Duration::from_millis(50);
 
 pub enum Command {
     /// The app stops the capture (quitting, Ctrl+C)
     Stop,
     /// The portal closed the session: the user stopped sharing
     PortalClosed,
+    /// A session asks for an IDR (it just subscribed, or its browser sent a PLI/FIR)
+    Keyframe,
 }
 
 /// Sends commands to the capture thread.
+#[derive(Clone)]
 pub struct CaptureControl(pw::channel::Sender<Command>);
 
 impl CaptureControl {
+    // Sending fails only if the thread already ended: nothing left to do then
     pub fn stop(&self) {
-        // Fails only if the thread already ended, which is what was asked
         let _ = self.0.send(Command::Stop);
     }
 
     pub fn portal_closed(&self) {
         let _ = self.0.send(Command::PortalClosed);
     }
+
+    pub fn request_keyframe(&self) {
+        let _ = self.0.send(Command::Keyframe);
+    }
+}
+
+/// Encoding the captured frames (3c).
+pub struct EncodeOptions {
+    /// Cap on encoded frames per second (30 for the screen source); also the level's rate
+    pub max_fps: u32,
+    pub gop_frames: u32,
+    pub min_forced_idr_interval: Duration,
+    /// Whether anyone receives the frames; without receivers nothing is encoded
+    pub has_receivers: Box<dyn Fn() -> bool + Send>,
+    /// Each NAL with the pts of its picture
+    pub publish: Box<dyn FnMut(Nal, Duration) + Send>,
 }
 
 pub struct CaptureOptions {
     /// Write one converted frame as PNG to this new file (checked with
     /// [`dump::check_dump_path`] beforehand)
     pub dump_frame: Option<PathBuf>,
+    pub encode: Option<EncodeOptions>,
+    /// Diagnostics: read every frame back after the VPP, hash it and count how many are
+    /// identical to the previous one, by damage class
+    #[cfg(feature = "diagnostics")]
+    pub count_identical: bool,
+    /// Diagnostics: print the damage rectangles of a few frames, count the distinct ones, and
+    /// write one PNG (a new file, checked like `dump_frame`) with them outlined
+    #[cfg(feature = "diagnostics")]
+    pub show_damage: Option<PathBuf>,
 }
 
 /// Starts the capture thread on the portal's node and PipeWire connection. The handle yields
@@ -86,108 +132,70 @@ pub fn spawn(
     Ok((CaptureControl(commands_tx), handle))
 }
 
-/// The modifier we offer: LINEAR as a choice for the compositor to accept (DONT_FIXATE), or
-/// fixed after the compositor asked for fixation.
-#[derive(Clone, Copy)]
-enum ModifierOffer {
-    Choice,
-    Fixed,
+/// CLOCK_MONOTONIC, the clock of `spa_meta_header.pts` (when the producer fills it).
+fn monotonic_now() -> Duration {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec to write into; CLOCK_MONOTONIC always exists on Linux
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    Duration::new(
+        ts.tv_sec.max(0) as u64,
+        ts.tv_nsec.clamp(0, 999_999_999) as u32,
+    )
 }
 
-/// BGRx DMA-BUF with the LINEAR modifier, any size and rate (no shared-memory fallback).
-fn enum_format(modifier: ModifierOffer) -> Vec<u8> {
-    let mut object = spa::pod::object!(
-        SpaTypes::ObjectParamFormat,
-        ParamType::EnumFormat,
-        spa::pod::property!(FormatProperties::MediaType, Id, MediaType::Video),
-        spa::pod::property!(FormatProperties::MediaSubtype, Id, MediaSubtype::Raw),
-        spa::pod::property!(FormatProperties::VideoFormat, Id, VideoFormat::BGRx),
-        spa::pod::property!(
-            FormatProperties::VideoSize,
-            Choice,
-            Range,
-            Rectangle,
-            Rectangle {
-                width: 1920,
-                height: 1080
-            },
-            Rectangle {
-                width: 1,
-                height: 1
-            },
-            Rectangle {
-                width: 8192,
-                height: 8192
-            }
-        ),
-        spa::pod::property!(
-            FormatProperties::VideoFramerate,
-            Choice,
-            Range,
-            Fraction,
-            Fraction { num: 60, denom: 1 },
-            Fraction { num: 0, denom: 1 },
-            Fraction {
-                num: 1000,
-                denom: 1
-            }
-        ),
-    );
-    let linear = DRM_FORMAT_MOD_LINEAR as i64;
-    object.properties.push(match modifier {
-        ModifierOffer::Choice => Property {
-            key: FormatProperties::VideoModifier.as_raw(),
-            flags: PropertyFlags::MANDATORY | PropertyFlags::DONT_FIXATE,
-            value: Value::Choice(ChoiceValue::Long(Choice(
-                ChoiceFlags::empty(),
-                ChoiceEnum::Enum {
-                    default: linear,
-                    alternatives: vec![linear],
-                },
-            ))),
-        },
-        ModifierOffer::Fixed => Property {
-            key: FormatProperties::VideoModifier.as_raw(),
-            flags: PropertyFlags::MANDATORY,
-            value: Value::Long(linear),
-        },
-    });
-    serialize(object)
+/// Where the VPP writes the last frame.
+enum Target {
+    /// A surface of our own (capture only)
+    Surface(Surface<()>),
+    /// The encoder's input surface
+    Encoder(Box<Encoder>),
 }
 
-/// Buffers must be DMA-BUFs.
-fn buffers_param() -> Vec<u8> {
-    serialize(Object {
-        type_: SpaTypes::ObjectParamBuffers.as_raw(),
-        id: ParamType::Buffers.as_raw(),
-        properties: vec![Property {
-            key: spa::sys::SPA_PARAM_BUFFERS_dataType,
-            flags: PropertyFlags::empty(),
-            value: Value::Int(1 << spa::sys::SPA_DATA_DmaBuf),
-        }],
-    })
+impl Target {
+    fn surface(&self) -> &Surface<()> {
+        match self {
+            Target::Surface(surface) => surface,
+            Target::Encoder(encoder) => encoder.input_surface(),
+        }
+    }
 }
 
-fn serialize(object: Object) -> Vec<u8> {
-    PodSerializer::serialize(Cursor::new(Vec::new()), &Value::Object(object))
-        .expect("serializing a pod built here cannot fail")
-        .0
-        .into_inner()
-}
-
-fn pods(bytes: &[Vec<u8>]) -> Vec<&Pod> {
-    bytes
-        .iter()
-        .map(|b| Pod::from_bytes(b).expect("bytes come from PodSerializer"))
-        .collect()
-}
-
-/// The negotiated picture: its VPP and the NV12 surface holding the last frame.
+/// The negotiated picture: its VPP and where the last frame lives.
 struct Picture {
     width: u32,
     height: u32,
     vpp: Vpp,
-    last_frame: Surface<()>,
+    target: Target,
+}
+
+/// The encoding side: the caller's options and the pacer.
+struct Encoding {
+    options: EncodeOptions,
+    pacer: FramePacer,
+    index: u32,
+}
+
+impl Encoding {
+    /// A new pacer starts idle and resumes with an IDR: used for a new encoder too.
+    fn new_pacer(options: &EncodeOptions) -> FramePacer {
+        FramePacer::new(
+            options.max_fps,
+            KEEPALIVE,
+            IdrScheduler::new(options.gop_frames, options.min_forced_idr_interval),
+        )
+    }
+}
+
+#[derive(Default)]
+struct EncodeStats {
+    frames: u64,
+    idrs: u64,
+    keepalives: u64,
+    bytes: u64,
+    time: Duration,
 }
 
 #[derive(Default)]
@@ -205,7 +213,71 @@ struct Stats {
     /// compositor sends)
     empty: u64,
     corrupted: u64,
+    window_damage: DamageCounts,
+    total_damage: DamageCounts,
+    /// Frames without SPA_META_Header (no capture pts)
+    window_no_header: u64,
+    total_no_header: u64,
+    /// now - header pts of the frames whose pts was used
+    window_pts_lag: Duration,
+    window_pts_lag_max: Duration,
+    window_pts_used: u32,
+    /// Header pts too far from now (another clock, or stale): now was used instead
+    pts_unusable: u64,
+    window_encode: EncodeStats,
+    total_encode: EncodeStats,
 }
+
+impl Stats {
+    fn reset_window(&mut self) {
+        self.window_frames = 0;
+        self.window_vpp = Duration::ZERO;
+        self.window_vpp_max = Duration::ZERO;
+        self.window_damage = DamageCounts::default();
+        self.window_no_header = 0;
+        self.window_pts_lag = Duration::ZERO;
+        self.window_pts_lag_max = Duration::ZERO;
+        self.window_pts_used = 0;
+        self.window_encode = EncodeStats::default();
+    }
+}
+
+/// Diagnostics: frames identical to the previous one (by hash after the VPP), by damage class.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct Identical {
+    previous: Option<u64>,
+    window_same: DamageCounts,
+    window_changed: DamageCounts,
+    total_same: DamageCounts,
+    total_changed: DamageCounts,
+    window_readback: Duration,
+    window_readbacks: u32,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Identical {
+    /// Starts a new interval; the totals and the previous hash stay.
+    fn reset_window(&mut self) {
+        self.window_same = DamageCounts::default();
+        self.window_changed = DamageCounts::default();
+        self.window_readback = Duration::ZERO;
+        self.window_readbacks = 0;
+    }
+}
+
+/// Diagnostics: where the compositor reports damage.
+#[cfg(feature = "diagnostics")]
+struct DamageView {
+    png: Option<PathBuf>,
+    printed: u32,
+    distinct: std::collections::HashMap<Rect, u64>,
+    /// Regions of the frame now in the last-frame surface
+    last: Vec<Rect>,
+}
+
+#[cfg(feature = "diagnostics")]
+const DAMAGE_FRAMES_TO_PRINT: u32 = 5;
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -221,6 +293,11 @@ struct State {
     buffers_added: u64,
     stats: Stats,
     dump: Option<PathBuf>,
+    encoding: Option<Encoding>,
+    #[cfg(feature = "diagnostics")]
+    identical: Option<Identical>,
+    #[cfg(feature = "diagnostics")]
+    damage_view: Option<DamageView>,
 }
 
 /// What a dequeued buffer holds.
@@ -231,12 +308,26 @@ enum Incoming {
         offset: u32,
         maxsize: u32,
         empty: bool,
+        /// Damage regions as listed (`None`: no damage metadata)
+        regions: Option<Vec<Rect>>,
+        /// `spa_meta_header.pts` in ns, when the header is there
+        header_pts: Option<i64>,
     },
     Corrupted,
 }
 
-/// Reads the first (only) data plane of a dequeued buffer, checking everything PipeWire hands
-/// over before using it.
+/// A frame that went through the VPP.
+struct Converted {
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    damage: Damage,
+    header_pts: Option<i64>,
+    /// Diagnostics: the frame's damage rectangles
+    #[cfg(feature = "diagnostics")]
+    regions: Vec<Rect>,
+}
+
+/// Reads the first (only) data plane and the metadata of a dequeued buffer, checking
+/// everything PipeWire hands over before using it.
 ///
 /// # Safety
 /// `buffer` must be a non-null buffer dequeued from the stream and not yet queued back.
@@ -276,12 +367,58 @@ unsafe fn read_buffer(buffer: *mut pw::sys::pw_buffer) -> Result<Incoming, Strin
         .ok()
         .filter(|s| *s > 0)
         .ok_or_else(|| format!("invalid DMA-BUF stride {}", chunk.stride))?;
+
+    let (mut regions, mut header_pts) = (None, None);
+    if spa_buffer.n_metas > 0 && !spa_buffer.metas.is_null() {
+        // SAFETY: `metas` points to `n_metas` entries owned by the dequeued buffer
+        let metas =
+            unsafe { std::slice::from_raw_parts(spa_buffer.metas, spa_buffer.n_metas as usize) };
+        for meta in metas.iter().filter(|m| !m.data.is_null()) {
+            match meta.type_ {
+                spa::sys::SPA_META_Header
+                    if meta.size as usize >= size_of::<spa::sys::spa_meta_header>() =>
+                {
+                    // SAFETY: the meta holds at least one spa_meta_header
+                    let header = unsafe {
+                        meta.data
+                            .cast::<spa::sys::spa_meta_header>()
+                            .read_unaligned()
+                    };
+                    header_pts = Some(header.pts);
+                }
+                spa::sys::SPA_META_VideoDamage => {
+                    let count = meta.size as usize / size_of::<spa::sys::spa_meta_region>();
+                    let list = (0..count)
+                        .map(|i| {
+                            // SAFETY: `count` regions fit in the `size` bytes at `data`
+                            let r = unsafe {
+                                meta.data
+                                    .cast::<spa::sys::spa_meta_region>()
+                                    .add(i)
+                                    .read_unaligned()
+                            };
+                            Rect {
+                                x: r.region.position.x,
+                                y: r.region.position.y,
+                                width: r.region.size.width,
+                                height: r.region.size.height,
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    regions = Some(list);
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(Incoming::Frame {
         fd,
         stride,
         offset: chunk.offset,
         maxsize: data.maxsize,
         empty: chunk.size == 0,
+        regions,
+        header_pts,
     })
 }
 
@@ -300,8 +437,9 @@ fn import(
 }
 
 impl State {
-    /// A (new) format was negotiated: new VPP and last-frame surface; every imported surface
-    /// belongs to the old buffers. Whether anything changed.
+    /// A (new) format was negotiated: new VPP and last frame (the encoder's input surface when
+    /// encoding, on the encoder's display), and a new pacer. Every imported surface belongs to
+    /// the old buffers. Whether anything changed.
     fn configure(&mut self, width: u32, height: u32) -> Result<bool, String> {
         if self
             .picture
@@ -314,25 +452,46 @@ impl State {
         }
         self.cache.clear();
         self.picture = None;
+        let target = match &mut self.encoding {
+            Some(encoding) => {
+                let o = &encoding.options;
+                let encoder = Encoder::open(&EncoderConfig {
+                    width,
+                    height,
+                    fps: o.max_fps,
+                    gop_frames: o.gop_frames,
+                    min_forced_idr_interval: o.min_forced_idr_interval,
+                    // What the VPP writes
+                    bt709_vui: true,
+                })
+                .map_err(|e| format!("opening the encoder: {e}"))?;
+                // Imports, VPP and encoder must share one VADisplay to share surfaces
+                self.display = Rc::clone(encoder.display());
+                // A new encoder starts with an IDR: a new pacer resumes with one
+                encoding.pacer = Encoding::new_pacer(o);
+                Target::Encoder(Box::new(encoder))
+            }
+            None => Target::Surface(
+                self.display
+                    .create_surfaces(
+                        libva::VA_RT_FORMAT_YUV420,
+                        Some(libva::VA_FOURCC_NV12),
+                        width,
+                        height,
+                        Some(UsageHint::USAGE_HINT_ENCODER | UsageHint::USAGE_HINT_VPP_WRITE),
+                        vec![()],
+                    )
+                    .map_err(|e| format!("creating the last-frame surface: {e:?}"))?
+                    .pop()
+                    .ok_or("vaCreateSurfaces returned no surface")?,
+            ),
+        };
         let vpp = Vpp::new(&self.display, width, height).map_err(|e| e.to_string())?;
-        let last_frame = self
-            .display
-            .create_surfaces(
-                libva::VA_RT_FORMAT_YUV420,
-                Some(libva::VA_FOURCC_NV12),
-                width,
-                height,
-                Some(UsageHint::USAGE_HINT_ENCODER | UsageHint::USAGE_HINT_VPP_WRITE),
-                vec![()],
-            )
-            .map_err(|e| format!("creating the last-frame surface: {e:?}"))?
-            .pop()
-            .ok_or("vaCreateSurfaces returned no surface")?;
         self.picture = Some(Picture {
             width,
             height,
             vpp,
-            last_frame,
+            target,
         });
         Ok(true)
     }
@@ -341,7 +500,10 @@ impl State {
     ///
     /// # Safety
     /// As [`read_buffer`].
-    unsafe fn convert(&mut self, buffer: *mut pw::sys::pw_buffer) -> Result<(), String> {
+    unsafe fn convert(
+        &mut self,
+        buffer: *mut pw::sys::pw_buffer,
+    ) -> Result<Option<Converted>, String> {
         let State {
             display,
             picture,
@@ -350,22 +512,30 @@ impl State {
             ..
         } = self;
         let Some(picture) = picture else {
-            return Ok(()); // no format yet
+            return Ok(None); // no format yet
         };
-        let (fd, stride, offset, maxsize, empty) = match unsafe { read_buffer(buffer) }? {
-            Incoming::Corrupted => {
-                stats.corrupted += 1;
-                return Ok(());
-            }
-            Incoming::Frame {
-                fd,
-                stride,
-                offset,
-                maxsize,
-                empty,
-            } => (fd, stride, offset, maxsize, empty),
-        };
+        let (fd, stride, offset, maxsize, empty, regions, header_pts) =
+            match unsafe { read_buffer(buffer) }? {
+                Incoming::Corrupted => {
+                    stats.corrupted += 1;
+                    return Ok(None);
+                }
+                Incoming::Frame {
+                    fd,
+                    stride,
+                    offset,
+                    maxsize,
+                    empty,
+                    regions,
+                    header_pts,
+                } => (fd, stride, offset, maxsize, empty, regions, header_pts),
+            };
+        let damage = damage::classify(regions.as_deref(), picture.width, picture.height);
         stats.empty += u64::from(empty);
+        stats.window_damage.add(damage);
+        stats.total_damage.add(damage);
+        stats.window_no_header += u64::from(header_pts.is_none());
+        stats.total_no_header += u64::from(header_pts.is_none());
         // Some producers leave maxsize at 0 for DMA-BUFs: then the picture's own extent
         let size = if maxsize > 0 {
             maxsize
@@ -387,7 +557,7 @@ impl State {
         let start = Instant::now();
         picture
             .vpp
-            .convert(surface, &picture.last_frame)
+            .convert(surface, picture.target.surface())
             .map_err(|e| e.to_string())?;
         let vpp_time = start.elapsed();
 
@@ -397,19 +567,202 @@ impl State {
         stats.window_frames += 1;
         stats.window_vpp += vpp_time;
         stats.window_vpp_max = stats.window_vpp_max.max(vpp_time);
+        Ok(Some(Converted {
+            damage,
+            header_pts,
+            #[cfg(feature = "diagnostics")]
+            regions: regions
+                .as_deref()
+                .map(|r| damage::valid_regions(r).to_vec())
+                .unwrap_or_default(),
+        }))
+    }
+
+    /// The pts of a frame that just arrived: its header pts if it is on our clock and recent,
+    /// else now.
+    fn capture_pts(&mut self, header_pts: Option<i64>, now: Duration) -> Duration {
+        let pts = header_pts
+            .and_then(|ns| u64::try_from(ns).ok())
+            .filter(|&ns| ns > 0)
+            .map(Duration::from_nanos)
+            .filter(|&pts| pts <= now + MAX_PTS_LEAD && now.saturating_sub(pts) <= MAX_PTS_LAG);
+        let s = &mut self.stats;
+        match pts {
+            Some(pts) => {
+                let lag = now.saturating_sub(pts);
+                s.window_pts_lag += lag;
+                s.window_pts_lag_max = s.window_pts_lag_max.max(lag);
+                s.window_pts_used += 1;
+                pts
+            }
+            None => {
+                s.pts_unusable += 1;
+                now
+            }
+        }
+    }
+
+    /// A converted frame is in the last-frame surface: tell the pacer.
+    fn frame_arrived(&mut self, converted: &Converted) {
+        if self.encoding.is_none() {
+            return;
+        }
+        let now = monotonic_now();
+        let pts = self.capture_pts(converted.header_pts, now);
+        // TODO(optimization): KWin marks partial damage on ~98% of the frames of a still
+        // screen whose pixels did not change (3b diagnostics), so every one counts as new here
+        // and the 30 fps cap bounds the waste. Skipping frames identical to the last one (by
+        // comparing only the damaged regions, option 2) depends on the damage-rectangle run.
+        if let Some(encoding) = &mut self.encoding {
+            encoding.pacer.frame_arrived(pts);
+        }
+    }
+
+    /// One pacer step: receivers, then encode the last frame if it is due.
+    fn tick(&mut self) -> Result<(), String> {
+        let State {
+            encoding,
+            picture,
+            stats,
+            ..
+        } = self;
+        let Some(encoding) = encoding else {
+            return Ok(());
+        };
+        let was_idle = encoding.pacer.is_idle();
+        encoding
+            .pacer
+            .set_receivers((encoding.options.has_receivers)());
+        if encoding.pacer.is_idle() != was_idle {
+            eprintln!(
+                "capture: {}",
+                if was_idle {
+                    "a receiver joined, resuming with an IDR"
+                } else {
+                    "no receivers, encoder idle"
+                }
+            );
+        }
+        let Some(Picture {
+            target: Target::Encoder(encoder),
+            ..
+        }) = picture
+        else {
+            return Ok(());
+        };
+        let Some(frame) = encoding.pacer.poll(monotonic_now()) else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        let nals = encoder
+            .encode(encoding.index, frame.idr)
+            .map_err(|e| format!("encoding: {e}"))?;
+        let time = start.elapsed();
+        encoding.index = encoding.index.wrapping_add(1);
+        let bytes: usize = nals.iter().map(|n| n.data.len()).sum();
+        for s in [&mut stats.window_encode, &mut stats.total_encode] {
+            s.frames += 1;
+            s.idrs += u64::from(frame.idr);
+            s.keepalives += u64::from(frame.reason == Reason::Keepalive);
+            s.bytes += bytes as u64;
+            s.time += time;
+        }
+        for nal in nals {
+            (encoding.options.publish)(nal, frame.pts);
+        }
         Ok(())
+    }
+
+    /// How long the loop may sleep: until the pacer's next deadline, at most [`MAX_WAIT`].
+    fn wait(&self) -> Duration {
+        let deadline = self.encoding.as_ref().and_then(|e| e.pacer.next_wakeup());
+        match deadline {
+            // Rounded up to whole ms (the loop's resolution) so it does not wake just before
+            Some(at) => {
+                let left = at.saturating_sub(monotonic_now());
+                Duration::from_millis(left.as_micros().div_ceil(1000) as u64).min(MAX_WAIT)
+            }
+            None => MAX_WAIT,
+        }
+    }
+
+    /// Diagnostics: reads the last frame back, hashes it and counts whether it is identical to
+    /// the previous one.
+    #[cfg(feature = "diagnostics")]
+    fn check_identical(&mut self, damage: Damage) -> Result<(), String> {
+        let (Some(identical), Some(picture)) = (self.identical.as_mut(), self.picture.as_ref())
+        else {
+            return Ok(());
+        };
+        let start = Instant::now();
+        let (w, h) = (picture.width, picture.height);
+        let image = Image::create_from(picture.target.surface(), self.nv12, (w, h), (w, h))
+            .map_err(|e| format!("reading the NV12 surface back: {e:?}"))?;
+        let va_image = *image.image();
+        let hash = dump::hash_nv12(&dump::Nv12 {
+            data: image.as_ref(),
+            width: w as usize,
+            height: h as usize,
+            pitches: [va_image.pitches[0] as usize, va_image.pitches[1] as usize],
+            offsets: [va_image.offsets[0] as usize, va_image.offsets[1] as usize],
+        })
+        .ok_or("the NV12 image is smaller than its pitches say")?;
+        drop(image);
+        identical.window_readback += start.elapsed();
+        identical.window_readbacks += 1;
+        if identical.previous.replace(hash) == Some(hash) {
+            identical.window_same.add(damage);
+            identical.total_same.add(damage);
+        } else {
+            identical.window_changed.add(damage);
+            identical.total_changed.add(damage);
+        }
+        Ok(())
+    }
+
+    /// Diagnostics: records the frame's damage rectangles (and prints a few).
+    #[cfg(feature = "diagnostics")]
+    fn record_damage(&mut self, regions: &[Rect]) {
+        let warmed_up = self
+            .stats
+            .first_frame
+            .is_some_and(|t| t.elapsed() >= DUMP_AFTER);
+        let Some(view) = self.damage_view.as_mut() else {
+            return;
+        };
+        for r in regions {
+            *view.distinct.entry(*r).or_default() += 1;
+        }
+        view.last = regions.to_vec();
+        if warmed_up && view.printed < DAMAGE_FRAMES_TO_PRINT {
+            view.printed += 1;
+            let list: Vec<String> = regions
+                .iter()
+                .map(|r| format!("({}, {}, {}x{})", r.x, r.y, r.width, r.height))
+                .collect();
+            eprintln!(
+                "capture:   damage of frame {}: {} rect(s) [x, y, width x height]: {}",
+                self.stats.frames,
+                regions.len(),
+                list.join(" ")
+            );
+        }
     }
 
     /// One line of statistics for the last interval; resets the interval.
     fn report(&mut self) {
         let now = Instant::now();
         let window = self.stats.window_start.replace(now).map(|t| now - t);
+        #[cfg(feature = "diagnostics")]
+        let identical = self.identical.as_mut();
         let s = &mut self.stats;
         let Some(window) = window else {
             // First tick: only starts the interval (frames before it are not in any line)
-            s.window_frames = 0;
-            s.window_vpp = Duration::ZERO;
-            s.window_vpp_max = Duration::ZERO;
+            s.reset_window();
+            #[cfg(feature = "diagnostics")]
+            if let Some(i) = identical {
+                i.reset_window();
+            }
             return;
         };
         let fps = f64::from(s.window_frames) / window.as_secs_f64();
@@ -430,31 +783,102 @@ impl State {
             s.empty,
             s.corrupted
         );
-        s.window_frames = 0;
-        s.window_vpp = Duration::ZERO;
-        s.window_vpp_max = Duration::ZERO;
+        eprintln!(
+            "capture:   damage: {} | no header {}",
+            s.window_damage, s.window_no_header
+        );
+        if let Some(encoding) = &self.encoding {
+            let e = &s.window_encode;
+            let lag_avg = if s.window_pts_used > 0 {
+                ms(s.window_pts_lag) / f64::from(s.window_pts_used)
+            } else {
+                0.0
+            };
+            let encode_avg = if e.frames > 0 {
+                ms(e.time) / e.frames as f64
+            } else {
+                0.0
+            };
+            eprintln!(
+                "capture:   encode: {} frames ({} IDR, {} keepalive), avg {encode_avg:.2} ms, \
+                 {:.0} kbit/s, {} | pts lag avg {lag_avg:.2} ms, max {:.2} ms, unusable {}",
+                e.frames,
+                e.idrs,
+                e.keepalives,
+                e.bytes as f64 * 8.0 / 1000.0 / window.as_secs_f64(),
+                if encoding.pacer.is_idle() {
+                    "idle"
+                } else {
+                    "active"
+                },
+                ms(s.window_pts_lag_max),
+                s.pts_unusable
+            );
+        }
+        s.reset_window();
+        #[cfg(feature = "diagnostics")]
+        if let Some(i) = identical {
+            let readback = if i.window_readbacks > 0 {
+                ms(i.window_readback) / f64::from(i.window_readbacks)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "capture:   identical to previous {} ({}) | changed {} ({}) | readback avg \
+                 {readback:.2} ms",
+                i.window_same.total(),
+                i.window_same,
+                i.window_changed.total(),
+                i.window_changed
+            );
+            i.reset_window();
+        }
     }
 
     /// Writes the last frame as PNG once, when it is due.
     fn dump_if_due(&mut self) {
-        let due = self
-            .stats
-            .first_frame
-            .is_some_and(|t| t.elapsed() >= DUMP_AFTER);
-        if !due {
+        if !self.warmed_up() {
             return;
         }
-        let Some(path) = self.dump.take() else { return };
-        match self.dump_to(&path) {
-            Ok(()) => eprintln!("capture: last frame written to {}", path.display()),
-            Err(e) => eprintln!("capture: could not dump the frame: {e}"),
+        if let Some(path) = self.dump.take() {
+            match self.read_rgb() {
+                Ok((w, h, rgb)) => self.write_png(&path, w, h, &rgb),
+                Err(e) => eprintln!("capture: could not dump the frame: {e}"),
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(path) = self.damage_view.as_mut().and_then(|v| v.png.take()) {
+            let rects = self
+                .damage_view
+                .as_ref()
+                .map(|v| v.last.clone())
+                .unwrap_or_default();
+            match self.read_rgb() {
+                Ok((w, h, mut rgb)) => {
+                    dump::outline_rects(&mut rgb, w as usize, h as usize, &rects, [255, 0, 255], 3);
+                    eprintln!(
+                        "capture:   damage PNG: {} rect(s) of frame {} outlined in magenta",
+                        rects.len(),
+                        self.stats.frames
+                    );
+                    self.write_png(&path, w, h, &rgb);
+                }
+                Err(e) => eprintln!("capture: could not write the damage PNG: {e}"),
+            }
         }
     }
 
-    fn dump_to(&self, path: &Path) -> Result<(), String> {
+    fn warmed_up(&self) -> bool {
+        self.stats
+            .first_frame
+            .is_some_and(|t| t.elapsed() >= DUMP_AFTER)
+    }
+
+    /// The last frame, read back and converted to packed RGB.
+    fn read_rgb(&self) -> Result<(u32, u32, Vec<u8>), String> {
         let picture = self.picture.as_ref().ok_or("no picture yet")?;
         let (w, h) = (picture.width, picture.height);
-        let image = Image::create_from(&picture.last_frame, self.nv12, (w, h), (w, h))
+        let image = Image::create_from(picture.target.surface(), self.nv12, (w, h), (w, h))
             .map_err(|e| format!("reading the NV12 surface back: {e:?}"))?;
         let va_image = *image.image();
         let rgb = dump::nv12_to_rgb(&dump::Nv12 {
@@ -465,8 +889,19 @@ impl State {
             offsets: [va_image.offsets[0] as usize, va_image.offsets[1] as usize],
         })
         .ok_or("the NV12 image is smaller than its pitches say")?;
-        let png = dump::encode_png(w, h, &rgb).ok_or("PNG encoding failed")?;
-        dump::write_new(path, &png).map_err(|e| format!("{}: {e}", path.display()))
+        Ok((w, h, rgb))
+    }
+
+    fn write_png(&self, path: &Path, w: u32, h: u32, rgb: &[u8]) {
+        let written = dump::encode_png(w, h, rgb)
+            .ok_or_else(|| "PNG encoding failed".to_owned())
+            .and_then(|png| {
+                dump::write_new(path, &png).map_err(|e| format!("{}: {e}", path.display()))
+            });
+        match written {
+            Ok(()) => eprintln!("capture: frame written to {}", path.display()),
+            Err(e) => eprintln!("capture: could not write the PNG: {e}"),
+        }
     }
 
     fn print_totals(&self) {
@@ -488,17 +923,54 @@ impl State {
             s.empty,
             s.corrupted
         );
+        eprintln!(
+            "capture: total damage: {} | no header {}",
+            s.total_damage, s.total_no_header
+        );
+        if self.encoding.is_some() {
+            let e = &s.total_encode;
+            eprintln!(
+                "capture: total encoded {} frames ({} IDR, {} keepalive), {} bytes, pts \
+                 unusable {}",
+                e.frames, e.idrs, e.keepalives, e.bytes, s.pts_unusable
+            );
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(i) = &self.identical {
+            eprintln!(
+                "capture: total identical to previous {} ({}) | changed {} ({})",
+                i.total_same.total(),
+                i.total_same,
+                i.total_changed.total(),
+                i.total_changed
+            );
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(view) = &self.damage_view {
+            let mut distinct: Vec<_> = view.distinct.iter().collect();
+            distinct.sort_by(|a, b| b.1.cmp(a.1).then(a.0.x.cmp(&b.0.x)));
+            eprintln!(
+                "capture: {} distinct damage rectangles; most frequent [x, y, width x height: \
+                 frames]:",
+                distinct.len()
+            );
+            for (r, n) in distinct.iter().take(10) {
+                eprintln!(
+                    "capture:   ({}, {}, {}x{}): {n}",
+                    r.x, r.y, r.width, r.height
+                );
+            }
+        }
     }
 }
 
-/// Records why to stop; quits the loop for the first reason.
-fn stop(state: &mut State, mainloop: &pw::main_loop::MainLoopRc, reason: StopReason) {
-    if state.shutdown.stop(reason) {
-        mainloop.quit();
-    }
+/// Records why to stop; the loop ends after the current iteration.
+fn stop(state: &mut State, reason: StopReason) {
+    state.shutdown.stop(reason);
 }
 
-/// Checks the negotiated format; returns the params to send next (fixation or buffers).
+/// Checks the negotiated format; returns the params to send next (fixation, or buffers and
+/// metadata).
 fn negotiate(state: &mut State, param: &Pod) -> Result<Vec<Vec<u8>>, String> {
     let mut info = VideoInfoRaw::default();
     info.parse(param)
@@ -515,7 +987,7 @@ fn negotiate(state: &mut State, param: &Pod) -> Result<Vec<Vec<u8>>, String> {
     }
     if flags.contains(VideoFlags::MODIFIER_FIXATION_REQUIRED) {
         eprintln!("capture: fixating the LINEAR modifier");
-        return Ok(vec![enum_format(ModifierOffer::Fixed)]);
+        return Ok(vec![params::enum_format(ModifierOffer::Fixed)]);
     }
     if info.format() != VideoFormat::BGRx {
         return Err(format!(
@@ -533,11 +1005,19 @@ fn negotiate(state: &mut State, param: &Pod) -> Result<Vec<Vec<u8>>, String> {
     if state.configure(width, height)? {
         let rate = info.framerate();
         eprintln!(
-            "capture: negotiated {width}x{height} BGRx DMA-BUF LINEAR, framerate {}/{}",
-            rate.num, rate.denom
+            "capture: negotiated {width}x{height} BGRx DMA-BUF LINEAR, framerate {}/{}{}",
+            rate.num,
+            rate.denom,
+            if state.encoding.is_some() {
+                ", encoder open"
+            } else {
+                ""
+            }
         );
     }
-    Ok(vec![buffers_param()])
+    let mut params = vec![params::buffers_param()];
+    params.extend(params::meta_params());
+    Ok(params)
 }
 
 fn mirror(state: &pw::stream::StreamState) -> StreamState {
@@ -567,6 +1047,7 @@ fn run(
         .connect_fd_rc(fd, None)
         .map_err(|e| failed("PipeWire connection", &e))?;
 
+    // Replaced by the encoder's display when encoding (see State::configure)
     let display = Display::open()
         .ok_or_else(|| StopReason::Failed("could not open a VA-API display".to_owned()))?;
     let nv12 = display
@@ -575,6 +1056,11 @@ fn run(
         .into_iter()
         .find(|f| f.fourcc == libva::VA_FOURCC_NV12)
         .ok_or_else(|| StopReason::Failed("the driver has no NV12 image format".to_owned()))?;
+    let encoding = options.encode.map(|options| Encoding {
+        pacer: Encoding::new_pacer(&options),
+        options,
+        index: 0,
+    });
     let state = Rc::new(RefCell::new(State {
         display,
         nv12,
@@ -584,6 +1070,16 @@ fn run(
         buffers_added: 0,
         stats: Stats::default(),
         dump: options.dump_frame,
+        encoding,
+        #[cfg(feature = "diagnostics")]
+        identical: options.count_identical.then(Identical::default),
+        #[cfg(feature = "diagnostics")]
+        damage_view: options.show_damage.map(|png| DamageView {
+            png: Some(png),
+            printed: 0,
+            distinct: Default::default(),
+            last: Vec::new(),
+        }),
     }));
 
     let stream = pw::stream::StreamRc::new(
@@ -600,16 +1096,14 @@ fn run(
     let listener = stream
         .add_local_listener_with_user_data(())
         .state_changed({
-            let (state, mainloop) = (Rc::clone(&state), mainloop.clone());
+            let state = Rc::clone(&state);
             move |_, _, old, new| {
                 eprintln!("capture: stream {old:?} -> {new:?}");
-                if state.borrow_mut().shutdown.on_stream_state(&mirror(&new)) {
-                    mainloop.quit();
-                }
+                state.borrow_mut().shutdown.on_stream_state(&mirror(&new));
             }
         })
         .param_changed({
-            let (state, mainloop) = (Rc::clone(&state), mainloop.clone());
+            let state = Rc::clone(&state);
             move |stream, _, id, param| {
                 let Some(param) = param else { return };
                 if id != ParamType::Format.as_raw() {
@@ -624,12 +1118,12 @@ fn run(
                     let mut st = state.borrow_mut();
                     match negotiate(&mut st, param) {
                         Ok(params) => params,
-                        Err(e) => return stop(&mut st, &mainloop, StopReason::Failed(e)),
+                        Err(e) => return stop(&mut st, StopReason::Failed(e)),
                     }
                 };
-                if let Err(e) = stream.update_params(&mut pods(&params)) {
+                if let Err(e) = stream.update_params(&mut params::pods(&params)) {
                     let reason = StopReason::Failed(format!("PipeWire update_params: {e}"));
-                    stop(&mut state.borrow_mut(), &mainloop, reason);
+                    stop(&mut state.borrow_mut(), reason);
                 }
             }
         })
@@ -644,7 +1138,7 @@ fn run(
             }
         })
         .process({
-            let (state, mainloop) = (Rc::clone(&state), mainloop.clone());
+            let state = Rc::clone(&state);
             move |stream, _| {
                 // Keep only the newest frame; older queued ones go straight back
                 let mut newest: *mut pw::sys::pw_buffer = ptr::null_mut();
@@ -669,8 +1163,19 @@ fn run(
                     let mut st = state.borrow_mut();
                     st.stats.superseded += superseded;
                     // SAFETY: `newest` is dequeued and only queued back after this
-                    if let Err(e) = unsafe { st.convert(newest) } {
-                        stop(&mut st, &mainloop, StopReason::Failed(e));
+                    match unsafe { st.convert(newest) } {
+                        Ok(Some(converted)) => {
+                            st.frame_arrived(&converted);
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                st.record_damage(&converted.regions);
+                                if let Err(e) = st.check_identical(converted.damage) {
+                                    stop(&mut st, StopReason::Failed(e));
+                                }
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => stop(&mut st, StopReason::Failed(e)),
                     }
                 }
                 // The VPP has synced: the GPU is done reading, the compositor may reuse it
@@ -681,15 +1186,19 @@ fn run(
         .map_err(|e| failed("PipeWire listener", &e))?;
 
     let _commands = commands.attach(mainloop.loop_(), {
-        let (state, mainloop) = (Rc::clone(&state), mainloop.clone());
+        let state = Rc::clone(&state);
         move |command| {
             let mut st = state.borrow_mut();
-            let first = match command {
-                Command::Stop => st.shutdown.stop(StopReason::Requested),
-                Command::PortalClosed => st.shutdown.on_portal_closed(),
-            };
-            if first {
-                mainloop.quit();
+            match command {
+                Command::Stop => stop(&mut st, StopReason::Requested),
+                Command::PortalClosed => {
+                    st.shutdown.on_portal_closed();
+                }
+                Command::Keyframe => {
+                    if let Some(encoding) = &mut st.encoding {
+                        encoding.pacer.request_keyframe();
+                    }
+                }
             }
         }
     });
@@ -711,13 +1220,23 @@ fn run(
             spa::utils::Direction::Input,
             Some(node_id),
             pw::stream::StreamFlags::AUTOCONNECT,
-            &mut pods(&[enum_format(ModifierOffer::Choice)]),
+            &mut params::pods(&[params::enum_format(ModifierOffer::Choice)]),
         )
         .map_err(|e| failed("PipeWire stream connect", &e))?;
 
-    // A reason recorded during setup already asked the loop to quit; running it would block
-    if state.borrow().shutdown.reason().is_none() {
-        mainloop.run();
+    // Each iteration dispatches the events that arrived (frames, commands, the stats timer) or
+    // returns at the pacer's deadline; the tick then encodes if something is due
+    loop {
+        let wait = state.borrow().wait();
+        mainloop.loop_().iterate(Timeout::Finite(wait));
+        let mut st = state.borrow_mut();
+        if st.shutdown.reason().is_some() {
+            break;
+        }
+        if let Err(e) = st.tick() {
+            stop(&mut st, StopReason::Failed(e));
+            break;
+        }
     }
 
     // Disconnecting fires remove_buffer for every buffer: their surfaces drop here

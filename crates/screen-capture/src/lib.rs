@@ -6,11 +6,14 @@
 //! PipeWire capture thread are behind the `capture` feature, because they need libpipewire,
 //! libva and libclang to build.
 
+pub mod damage;
 pub mod dump;
 pub mod shutdown;
 pub mod surfaces;
 pub mod token;
 
+#[cfg(feature = "capture")]
+mod params;
 #[cfg(feature = "capture")]
 pub mod portal;
 #[cfg(feature = "capture")]
