@@ -4,7 +4,8 @@ members = [
     "crates/signaling-server",
     "crates/streamer-client",
     "crates/common",
-    "crates/vaapi-encoder"
+    "crates/vaapi-encoder",
+    "crates/screen-capture"
 ]
 # Experiments with system dependencies (libpipewire, libva, libclang) stay out of workspace builds
 exclude = ["spikes/capture", "spikes/encoder"]

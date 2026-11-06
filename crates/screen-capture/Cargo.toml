@@ -1,0 +1,18 @@
+[package]
+name = "screen-capture"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+# The capture itself: the ScreenCast portal (ashpd) and the PipeWire stream. Off by default: it
+# needs libpipewire and libclang (bindgen) to build. Without it only the pure parts compile
+# (restore token storage, surface cache, shutdown state).
+capture = ["dep:ashpd", "dep:pipewire"]
+
+[dependencies]
+# O_NOFOLLOW for the restore token file
+libc = "0.2"
+ashpd = { version = "0.14", default-features = false, features = ["tokio", "screencast"], optional = true }
+# v1_2_0 enables DONT_FIXATE and the MODIFIER / MODIFIER_FIXATION_REQUIRED video flags, needed
+# to negotiate DMA-BUF modifiers (the system PipeWire is 1.6), as in spikes/capture
+pipewire = { version = "0.10", features = ["v1_2_0"], optional = true }
