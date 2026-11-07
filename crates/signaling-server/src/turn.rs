@@ -62,15 +62,6 @@ impl TurnConfig {
         }
     }
 
-    /// From the process environment.
-    pub fn from_env() -> Result<Option<Self>, String> {
-        Self::load(
-            std::env::var_os(TURN_SECRET_ENV).as_deref(),
-            std::env::var_os(TURN_SECRET_FILE_ENV).as_deref(),
-            std::env::var_os(TURN_URLS_ENV).as_deref(),
-        )
-    }
-
     /// The TURN servers with a new credential valid for [`CREDENTIAL_TTL`] from `now`. The id
     /// is random, never the room's.
     pub fn ice_servers(&self, now: SystemTime) -> Vec<IceServer> {

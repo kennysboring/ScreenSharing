@@ -1,4 +1,4 @@
-//! Connection limits: at most [`MAX_CONNECTIONS_PER_IP`] open TCP connections per client IP
+//! Connection limits: at most a configured number of open TCP connections per client IP
 //! (HTTP and the WebSockets they upgrade to), and [`HEADER_READ_TIMEOUT`] to send a complete
 //! request, the WebSocket upgrade included.
 
@@ -18,9 +18,9 @@ use tokio::{
     net::TcpStream,
 };
 
-/// Open connections allowed per client IP. A room has at most 5 viewers and a host; several
-/// people behind one NAT (a carrier's CGNAT) share an IP, hence the margin.
-pub const MAX_CONNECTIONS_PER_IP: usize = 10;
+/// Open connections allowed per client IP unless configured. A room has at most 5 viewers and
+/// a host, but many people behind one carrier NAT (CGNAT) share an IP, hence the margin.
+pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 30;
 /// Time to send a request's headers, the WebSocket upgrade included, after the connection (and
 /// TLS) is accepted; also the most an idle keep-alive connection is kept.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
