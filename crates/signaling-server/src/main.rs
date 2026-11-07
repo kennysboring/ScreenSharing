@@ -1,5 +1,6 @@
 mod api;
 mod host;
+mod limits;
 mod rooms;
 mod viewer;
 
@@ -44,8 +45,29 @@ async fn main() -> std::process::ExitCode {
         .layer(Extension(room_secret))
         .with_state(mutex);
 
-    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
-
-    axum::serve(listener, app).await.unwrap();
+    let listener = match std::net::TcpListener::bind("0.0.0.0:3000")
+        .and_then(|l| l.set_nonblocking(true).map(|()| l))
+    {
+        Ok(listener) => listener,
+        Err(e) => {
+            eprintln!("signaling-server: listening on 0.0.0.0:3000: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let server = match limits::plain_server(
+        listener,
+        limits::IpLimit::new(limits::MAX_CONNECTIONS_PER_IP),
+        limits::HEADER_READ_TIMEOUT,
+    ) {
+        Ok(server) => server,
+        Err(e) => {
+            eprintln!("signaling-server: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = server.serve(app.into_make_service()).await {
+        eprintln!("signaling-server: {e}");
+        return std::process::ExitCode::FAILURE;
+    }
     std::process::ExitCode::SUCCESS
 }

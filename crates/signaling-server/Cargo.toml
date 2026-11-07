@@ -10,3 +10,5 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 futures-util = { workspace = true }
 serde_json  = { workspace = true }
+# The HTTP server: custom connection acceptor (per-IP limit) and header read timeout; TLS later
+axum-server = { version = "0.9", default-features = false }
