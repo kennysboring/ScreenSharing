@@ -396,9 +396,14 @@
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         closePeerConnection();
         resetVideo();
+        // 4000: the room reached its maximum lifetime; reconnecting cannot help
+        if (event.code === 4000) {
+          updateStatus('room expired', 'error');
+          return;
+        }
         if (!hasConnectedOnce) {
           updateStatus('room unavailable', 'error');
         } else {

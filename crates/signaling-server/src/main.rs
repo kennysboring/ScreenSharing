@@ -23,9 +23,17 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::FAILURE;
         }
     };
+    let max_lifetime =
+        match rooms::room_max_lifetime(std::env::var_os(rooms::ROOM_MAX_LIFETIME_ENV).as_deref()) {
+            Ok(lifetime) => lifetime,
+            Err(e) => {
+                eprintln!("signaling-server: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
     let mutex: SharedState = Arc::new(Mutex::new(AllRooms(HashMap::new())));
 
-    tokio::spawn(sweep_expired_rooms(Arc::clone(&mutex)));
+    tokio::spawn(sweep_expired_rooms(Arc::clone(&mutex), max_lifetime));
 
     let app = Router::new()
         .route("/health", get(api::health_check))

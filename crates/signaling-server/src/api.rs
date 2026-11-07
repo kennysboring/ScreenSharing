@@ -59,6 +59,7 @@ pub async fn create_room(
                 host: None,
                 host_token,
                 host_absent_since: Some(Instant::now()),
+                created: Instant::now(),
             },
         );
     } // .lock out

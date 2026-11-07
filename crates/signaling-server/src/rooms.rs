@@ -4,6 +4,7 @@
 use common::{ServerToHost, ServerToViewer, ViewerId};
 use std::{
     collections::HashMap,
+    ffi::OsStr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -19,6 +20,31 @@ pub const MAX_MESSAGE_SIZE: usize = 64 * 1024;
 const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const HOST_ABSENCE_GRACE: Duration = Duration::from_secs(180);
 
+/// Environment variable with the longest life of a room, in seconds from its creation.
+pub const ROOM_MAX_LIFETIME_ENV: &str = "SCREENSHARING_ROOM_MAX_LIFETIME_SECS";
+/// Without the variable: 12 hours.
+pub const DEFAULT_ROOM_MAX_LIFETIME: Duration = Duration::from_secs(12 * 3600);
+const ROOM_MAX_LIFETIME_RANGE: std::ops::RangeInclusive<u64> = 60..=7 * 24 * 3600;
+
+/// The room lifetime from the variable's value, the default when it is unset.
+pub fn room_max_lifetime(value: Option<&OsStr>) -> Result<Duration, String> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_ROOM_MAX_LIFETIME);
+    };
+    value
+        .to_str()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|secs| ROOM_MAX_LIFETIME_RANGE.contains(secs))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            format!(
+                "{ROOM_MAX_LIFETIME_ENV} must be whole seconds in {}..={}",
+                ROOM_MAX_LIFETIME_RANGE.start(),
+                ROOM_MAX_LIFETIME_RANGE.end()
+            )
+        })
+}
+
 pub struct Host {
     pub id: Uuid,
     pub sender: Sender<ServerToHost>,
@@ -29,14 +55,17 @@ pub struct Room {
     pub host: Option<Host>,
     pub host_token: Uuid,
     pub host_absent_since: Option<Instant>,
+    /// When the room was created: it closes [`room_max_lifetime`] later, host or not
+    pub created: Instant,
 }
 
 pub struct AllRooms(pub HashMap<String, Room>);
 
 pub type SharedState = Arc<Mutex<AllRooms>>;
 
-/// Every minute, removes the rooms whose host has been away for longer than the grace period.
-pub async fn sweep_expired_rooms(state: SharedState) {
+/// Every minute, removes the rooms whose host has been away for longer than the grace period,
+/// and the rooms older than `max_lifetime` (their WebSockets close with a reason).
+pub async fn sweep_expired_rooms(state: SharedState, max_lifetime: Duration) {
     let mut timer = time::interval(SWEEP_INTERVAL);
 
     loop {
@@ -45,16 +74,52 @@ pub async fn sweep_expired_rooms(state: SharedState) {
             // .lock() in
             let mut guard = state.lock().unwrap();
 
-            remove_expired_rooms(&mut guard.0, Instant::now(), HOST_ABSENCE_GRACE);
+            remove_expired_rooms(
+                &mut guard.0,
+                Instant::now(),
+                HOST_ABSENCE_GRACE,
+                max_lifetime,
+            );
         } // .lock() out
     }
 }
 
-fn remove_expired_rooms(rooms: &mut HashMap<String, Room>, now: Instant, limit: Duration) {
-    rooms.retain(|_id, room| match room.host_absent_since {
-        Some(time) => now.saturating_duration_since(time) < limit,
-        None => true,
+fn remove_expired_rooms(
+    rooms: &mut HashMap<String, Room>,
+    now: Instant,
+    limit: Duration,
+    max_lifetime: Duration,
+) {
+    rooms.retain(|_id, room| {
+        if now.saturating_duration_since(room.created) >= max_lifetime {
+            close_expired(room);
+            return false;
+        }
+        match room.host_absent_since {
+            Some(time) => now.saturating_duration_since(time) < limit,
+            None => true,
+        }
     });
+}
+
+/// Tells the host and the viewers that the room expired, so each closes its WebSocket with
+/// the reason. If a channel is full the message is lost and the socket closes without one when
+/// the room is dropped.
+fn close_expired(room: &Room) {
+    if let Some(host) = &room.host {
+        let _ = host.sender.try_send(ServerToHost::RoomExpired);
+    }
+    for viewer in room.viewers.values() {
+        let _ = viewer.try_send(ServerToViewer::RoomExpired);
+    }
+}
+
+/// A WebSocket close frame with an application code and reason.
+pub fn close_message((code, reason): (u16, &str)) -> axum::extract::ws::Message {
+    axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
 }
 
 pub fn remove_viewer(state: &SharedState, room_id: &str, id: ViewerId) {
@@ -119,7 +184,47 @@ mod tests {
             host: None,
             host_token: Uuid::new_v4(),
             host_absent_since,
+            created: Instant::now(),
         }
+    }
+
+    #[test]
+    fn test_room_max_lifetime_setting() {
+        assert_eq!(room_max_lifetime(None), Ok(DEFAULT_ROOM_MAX_LIFETIME));
+        assert_eq!(
+            room_max_lifetime(Some(OsStr::new("3600"))),
+            Ok(Duration::from_secs(3600))
+        );
+        for bad in ["", "0", "59", "604801", "12h", "-5", "3600.5"] {
+            assert!(room_max_lifetime(Some(OsStr::new(bad))).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_a_room_past_its_lifetime_closes_even_with_a_host() {
+        let (host_tx, mut host_rx) = channel(CAPACITY_CHANNEL);
+        let (viewer_tx, mut viewer_rx) = channel(CAPACITY_CHANNEL);
+        let created = Instant::now();
+        let mut old = room_with(None);
+        old.created = created;
+        old.host = Some(Host {
+            id: Uuid::new_v4(),
+            sender: host_tx,
+        });
+        old.viewers.insert(ViewerId(0), viewer_tx);
+        let mut young = room_with(None);
+        young.created = created + Duration::from_secs(10);
+        let mut rooms = HashMap::new();
+        rooms.insert("old".to_string(), old);
+        rooms.insert("young".to_string(), young);
+
+        let lifetime = Duration::from_secs(3600);
+        remove_expired_rooms(&mut rooms, created + lifetime, HOST_ABSENCE_GRACE, lifetime);
+
+        assert!(!rooms.contains_key("old"));
+        assert!(rooms.contains_key("young"), "younger than its lifetime");
+        assert_eq!(host_rx.try_recv(), Ok(ServerToHost::RoomExpired));
+        assert_eq!(viewer_rx.try_recv(), Ok(ServerToViewer::RoomExpired));
     }
 
     #[test]
@@ -132,7 +237,7 @@ mod tests {
 
         // Absent beyond the grace period (1 second more)
         let now = since + grace + Duration::from_secs(1);
-        remove_expired_rooms(&mut rooms, now, grace);
+        remove_expired_rooms(&mut rooms, now, grace, DEFAULT_ROOM_MAX_LIFETIME);
 
         assert!(rooms.is_empty());
     }
@@ -147,7 +252,7 @@ mod tests {
 
         // Absent for less than the grace period
         let now = since + Duration::from_secs(100);
-        remove_expired_rooms(&mut rooms, now, grace);
+        remove_expired_rooms(&mut rooms, now, grace, DEFAULT_ROOM_MAX_LIFETIME);
 
         assert_eq!(rooms.len(), 1);
         assert!(rooms.contains_key("room1"));
@@ -162,9 +267,10 @@ mod tests {
         // Host present (host_absent_since = None)
         rooms.insert("room1".to_string(), room_with(None));
 
-        // Even with `now` far in the future (e.g. 100 hours later)
-        let now = since + Duration::from_secs(360_000);
-        remove_expired_rooms(&mut rooms, now, grace);
+        // Not removed for absence, however long, within its lifetime (11 of 12 hours); the
+        // lifetime limit is covered by test_a_room_past_its_lifetime_closes_even_with_a_host
+        let now = since + Duration::from_secs(11 * 3600);
+        remove_expired_rooms(&mut rooms, now, grace, DEFAULT_ROOM_MAX_LIFETIME);
 
         assert_eq!(rooms.len(), 1);
         assert!(rooms.contains_key("room1"));
@@ -179,7 +285,7 @@ mod tests {
         // 1. Instant right before the grace period ends (now = since + grace - 1 ns): must keep
         rooms.insert("room1".to_string(), room_with(Some(since)));
         let now_before = since + grace - Duration::from_nanos(1);
-        remove_expired_rooms(&mut rooms, now_before, grace);
+        remove_expired_rooms(&mut rooms, now_before, grace, DEFAULT_ROOM_MAX_LIFETIME);
         assert_eq!(
             rooms.len(),
             1,
@@ -188,7 +294,7 @@ mod tests {
 
         // 2. Exact boundary (now = since + grace): with '<', the delta equals the limit, giving false -> removed
         let now_exact = since + grace;
-        remove_expired_rooms(&mut rooms, now_exact, grace);
+        remove_expired_rooms(&mut rooms, now_exact, grace, DEFAULT_ROOM_MAX_LIFETIME);
         assert!(
             rooms.is_empty(),
             "The room should be removed at the exact end of the grace period (now == since + grace)"
@@ -209,7 +315,7 @@ mod tests {
         rooms.insert("valid_room".to_string(), room_with(Some(recent)));
 
         let now = since + grace;
-        remove_expired_rooms(&mut rooms, now, grace);
+        remove_expired_rooms(&mut rooms, now, grace, DEFAULT_ROOM_MAX_LIFETIME);
 
         assert_eq!(rooms.len(), 1);
         assert!(rooms.contains_key("valid_room"));
@@ -358,7 +464,12 @@ mod tests {
         rooms.insert("room1".to_string(), room);
 
         // Once the host left, the room expires after the grace period
-        remove_expired_rooms(&mut rooms, left_at + HOST_ABSENCE_GRACE, HOST_ABSENCE_GRACE);
+        remove_expired_rooms(
+            &mut rooms,
+            left_at + HOST_ABSENCE_GRACE,
+            HOST_ABSENCE_GRACE,
+            DEFAULT_ROOM_MAX_LIFETIME,
+        );
         assert!(rooms.is_empty());
     }
 }

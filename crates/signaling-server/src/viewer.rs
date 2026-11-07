@@ -1,6 +1,6 @@
 //! Viewer WebSocket: adds the viewer to the room, then relays its signaling to the host.
 
-use crate::rooms::{CAPACITY_CHANNEL, MAX_MESSAGE_SIZE, SharedState, remove_viewer};
+use crate::rooms::{CAPACITY_CHANNEL, MAX_MESSAGE_SIZE, SharedState, close_message, remove_viewer};
 use axum::{
     extract::{
         Path, State, WebSocketUpgrade,
@@ -9,7 +9,9 @@ use axum::{
     http::StatusCode,
     response::Response,
 };
-use common::{ServerToHost, ServerToViewer, SignalMessage, ViewerId, ViewerToServer};
+use common::{
+    CLOSE_ROOM_EXPIRED, ServerToHost, ServerToViewer, SignalMessage, ViewerId, ViewerToServer,
+};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc::{Receiver, channel, error::TrySendError};
 
@@ -73,6 +75,10 @@ async fn web_socket_upgrade_viewer(
         tokio::select! {
             ws_receiver = receiver.recv() => {
                 match ws_receiver {
+                    Some(ServerToViewer::RoomExpired) => {
+                        let _ = sink.send(close_message(CLOSE_ROOM_EXPIRED)).await;
+                        break;
+                    }
                     Some(msg) => {
                         let Ok(serialize) = serde_json::to_string(&msg) else { break; };
                         let Ok(_) = sink.send(Message::Text(serialize.into())).await else { break; };

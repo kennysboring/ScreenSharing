@@ -52,6 +52,9 @@ pub enum ServerToHost {
     ViewerList {
         viewers: Vec<ViewerId>,
     },
+    /// The room reached its maximum lifetime. Never sent as JSON: the server closes the
+    /// WebSocket with code [`CLOSE_ROOM_EXPIRED`] instead.
+    RoomExpired,
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
@@ -84,9 +87,17 @@ pub enum ViewerToServer {
     rename_all_fields = "camelCase"
 )]
 pub enum ServerToViewer {
-    SignalFromHost { message: SignalMessage },
+    SignalFromHost {
+        message: SignalMessage,
+    },
     HostUnavailable,
+    /// The room reached its maximum lifetime. Never sent as JSON: the server closes the
+    /// WebSocket with code [`CLOSE_ROOM_EXPIRED`] instead.
+    RoomExpired,
 }
+
+/// WebSocket close code and reason when a room expires (4000-4999 are for applications).
+pub const CLOSE_ROOM_EXPIRED: (u16, &str) = (4000, "room expired");
 
 /// `host_token` is a secret: Debug shows it as `<redacted>`.
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]

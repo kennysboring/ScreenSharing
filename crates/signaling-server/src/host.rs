@@ -1,5 +1,6 @@
 //! Host WebSocket: checks the host token, then relays signaling between the host and the viewers.
 
+use crate::rooms::close_message;
 use crate::rooms::{
     MAX_MESSAGE_SIZE, SharedState, is_current_host, register_host, remove_viewer, unregister_host,
 };
@@ -11,7 +12,7 @@ use axum::{
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response,
 };
-use common::{HostToServer, ServerToHost, ServerToViewer, SignalMessage};
+use common::{CLOSE_ROOM_EXPIRED, HostToServer, ServerToHost, ServerToViewer, SignalMessage};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Instant;
 use tokio::sync::mpsc::{Receiver, error::TrySendError};
@@ -59,6 +60,10 @@ async fn web_socket_upgrade_host(
         tokio::select! {
             ws_receiver = receiver.recv() => {
                 match ws_receiver {
+                    Some(ServerToHost::RoomExpired) => {
+                        let _ = sink.send(close_message(CLOSE_ROOM_EXPIRED)).await;
+                        break;
+                    }
                     Some(msg) => {
                         let Ok(serialize) = serde_json::to_string(&msg) else { break; };
                         let Ok(_) = sink.send(Message::Text(serialize.into())).await else { break; };
@@ -251,6 +256,7 @@ mod tests {
             }),
             host_token: Uuid::new_v4(),
             host_absent_since: None,
+            created: std::time::Instant::now(),
         };
 
         let mut rooms = HashMap::new();

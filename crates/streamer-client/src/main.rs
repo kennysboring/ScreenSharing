@@ -420,7 +420,12 @@ async fn serve(
         let Some(message) = message else { break };
         let text = match message {
             Ok(Message::Text(text)) => text,
-            Ok(Message::Close(_)) => break,
+            Ok(Message::Close(frame)) => {
+                if let Some(frame) = frame {
+                    println!("the server closed the connection: {}", frame.reason);
+                }
+                break;
+            }
             Ok(_) => continue,
             Err(e) => {
                 eprintln!("WebSocket message error: {e}");

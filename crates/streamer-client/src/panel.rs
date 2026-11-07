@@ -86,6 +86,8 @@ pub fn apply_server_message(panel: &mut Panel, msg: ServerToHost) {
         }
         ServerToHost::SignalFromViewer { .. } => {}
         ServerToHost::ViewerList { viewers } => panel.viewers = viewers.into_iter().collect(),
+        // Arrives as a WebSocket close frame, not as this message
+        ServerToHost::RoomExpired => {}
     }
 }
 
