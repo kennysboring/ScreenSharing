@@ -41,13 +41,11 @@ impl Secret {
     pub fn new(value: String) -> Result<Self, String> {
         if value.len() < MIN_SECRET_LEN {
             return Err(format!(
-                "the room secret must be at least {MIN_SECRET_LEN} characters"
+                "the secret must be at least {MIN_SECRET_LEN} characters"
             ));
         }
         if !value.bytes().all(|b| b.is_ascii_graphic()) {
-            return Err(
-                "the room secret must be visible ASCII characters, with no spaces".to_owned(),
-            );
+            return Err("the secret must be visible ASCII characters, with no spaces".to_owned());
         }
         Ok(Self(value))
     }
@@ -78,20 +76,28 @@ pub fn from_env() -> Result<Secret, String> {
     )
 }
 
-/// The secret from the two variables' values: exactly one must be set.
+/// The room secret from the two variables' values: exactly one must be set.
 pub fn load(value: Option<&OsStr>, file: Option<&OsStr>) -> Result<Secret, String> {
+    load_named(value, file, ROOM_SECRET_ENV, ROOM_SECRET_FILE_ENV)
+}
+
+/// A secret from the values of the variables named `value_env` (the secret) and `file_env` (a
+/// file holding it, with the same rules as the room secret's): exactly one must be set.
+pub fn load_named(
+    value: Option<&OsStr>,
+    file: Option<&OsStr>,
+    value_env: &str,
+    file_env: &str,
+) -> Result<Secret, String> {
     match (value, file) {
-        (Some(_), Some(_)) => Err(format!(
-            "set only one of {ROOM_SECRET_ENV} and {ROOM_SECRET_FILE_ENV}"
-        )),
+        (Some(_), Some(_)) => Err(format!("set only one of {value_env} and {file_env}")),
         (None, None) => Err(format!(
-            "no room secret: set {ROOM_SECRET_ENV}, or {ROOM_SECRET_FILE_ENV} to a file with \
-             permissions 0600"
+            "no secret: set {value_env}, or {file_env} to a file with permissions 0600"
         )),
         (Some(value), None) => {
             let value = value
                 .to_str()
-                .ok_or_else(|| format!("{ROOM_SECRET_ENV} is not valid UTF-8"))?;
+                .ok_or_else(|| format!("{value_env} is not valid UTF-8"))?;
             Secret::new(value.to_owned())
         }
         (None, Some(path)) => Secret::new(read_secret_file(Path::new(path))?),

@@ -398,6 +398,8 @@ async fn serve(
     let (mut split_sink, mut split_stream) = ws_stream.split();
 
     let mut sessions: HashMap<ViewerId, Session> = HashMap::new();
+    // TURN servers from the latest iceServers message, for the next offer (empty: STUN only)
+    let mut turn_servers: Vec<common::IceServer> = Vec::new();
     let ctrl_c = tokio::signal::ctrl_c();
     tokio::pin!(ctrl_c);
     loop {
@@ -433,6 +435,10 @@ async fn serve(
         };
 
         handle_viewer_signal(&msg, &mut sessions).await;
+        // Credentials for the next viewer's peer connection; never printed
+        if let ServerToHost::IceServers { servers } = &msg {
+            turn_servers = servers.clone();
+        }
 
         let joined = match &msg {
             ServerToHost::ViewerJoined { viewer_id } => Some(*viewer_id),
@@ -455,7 +461,9 @@ async fn serve(
         if let Some(viewer_id) = joined {
             // Before the session subscribes, while the encoder may still be idle
             source.viewer_joining();
-            let Some(offer_json) = start_session(viewer_id, &mut sessions, source).await else {
+            let Some(offer_json) =
+                start_session(viewer_id, &mut sessions, source, &turn_servers).await
+            else {
                 continue;
             };
             if split_sink
@@ -509,8 +517,9 @@ async fn start_session(
     viewer_id: ViewerId,
     sessions: &mut HashMap<ViewerId, Session>,
     source: &FrameSource,
+    turn_servers: &[common::IceServer],
 ) -> Option<String> {
-    let (sdp, session) = match make_offer(source.clone()).await {
+    let (sdp, session) = match make_offer(source.clone(), turn_servers).await {
         Ok(pair) => pair,
         // Not printed: WebRTC errors can quote the SDP
         Err(_) => {

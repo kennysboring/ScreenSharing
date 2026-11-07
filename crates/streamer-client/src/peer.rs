@@ -3,6 +3,7 @@
 use crate::handshake::{self, Handshake, Phase, SharedHandshake};
 use crate::keyframe::{FORWARDER_SLOT, KeyframeRequestForwarder};
 use crate::video::{self, FrameSource};
+use common::IceServer;
 use rtc::{
     interceptor::{Registry, Slot},
     media_stream::MediaStreamTrack,
@@ -118,15 +119,32 @@ fn h264_fmtp_line(level: u8) -> String {
     format!("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e0{level:02x}")
 }
 
+/// The public STUN server, always offered.
+const STUN_URL: &str = "stun:stun.l.google.com:19302";
+
+/// STUN plus the TURN servers the signaling server sent (with their temporary credentials).
+fn rtc_ice_servers(turn: &[IceServer]) -> Vec<RTCIceServer> {
+    let mut servers = vec![RTCIceServer {
+        urls: vec![STUN_URL.to_owned()],
+        ..Default::default()
+    }];
+    servers.extend(turn.iter().map(|s| RTCIceServer {
+        urls: s.urls.clone(),
+        username: s.username.clone().unwrap_or_default(),
+        credential: s.credential.clone().unwrap_or_default(),
+    }));
+    servers
+}
+
+/// `turn`: the TURN servers from the signaling server's latest iceServers message (empty
+/// without TURN).
 pub async fn make_offer(
     source: FrameSource,
+    turn: &[IceServer],
 ) -> Result<(String, Session), Box<dyn std::error::Error>> {
     let handshake = Handshake::shared(tokio::time::Instant::now());
     let config = RTCConfigurationBuilder::default()
-        .with_ice_servers(vec![RTCIceServer {
-            urls: vec!["stun:stun.l.google.com:19302".to_owned()],
-            ..Default::default()
-        }])
+        .with_ice_servers(rtc_ice_servers(turn))
         .build();
 
     let video_codec = RTCRtpCodecParameters {
@@ -230,6 +248,21 @@ mod tests {
     use tokio::sync::broadcast;
     use webrtc::media_stream::Track;
 
+    #[test]
+    fn test_ice_servers_are_stun_plus_the_turn_ones() {
+        assert_eq!(rtc_ice_servers(&[]).len(), 1);
+        let servers = rtc_ice_servers(&[IceServer {
+            urls: vec!["turn:203.0.113.7:3478?transport=udp".to_owned()],
+            username: Some("1700021600:abc".to_owned()),
+            credential: Some("cred".to_owned()),
+        }]);
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].urls, [STUN_URL]);
+        assert_eq!(servers[1].urls, ["turn:203.0.113.7:3478?transport=udp"]);
+        assert_eq!(servers[1].username, "1700021600:abc");
+        assert_eq!(servers[1].credential, "cred");
+    }
+
     /// A source nobody listens to and that cannot produce keyframes, at the test file's level.
     fn test_source() -> FrameSource {
         source_at_level(crate::video::TEST_VIDEO_H264_LEVEL)
@@ -251,7 +284,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_make_offer_announces_the_source_level() {
-        let (sdp, session) = make_offer(source_at_level(40))
+        let (sdp, session) = make_offer(source_at_level(40), &[])
             .await
             .expect("should create offer");
         assert!(sdp.contains("profile-level-id=42e028"));
@@ -260,7 +293,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_make_offer_negotiates_h264_video() {
-        let (sdp, session) = make_offer(test_source())
+        let (sdp, session) = make_offer(test_source(), &[])
             .await
             .expect("should create offer");
 
@@ -279,7 +312,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_make_offer_track_has_ssrc() {
-        let (_sdp, session) = make_offer(test_source())
+        let (_sdp, session) = make_offer(test_source(), &[])
             .await
             .expect("should create offer");
 
@@ -291,7 +324,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_negotiated_payload_type_uses_registered_h264() {
-        let (_sdp, session) = make_offer(test_source())
+        let (_sdp, session) = make_offer(test_source(), &[])
             .await
             .expect("should create offer");
 

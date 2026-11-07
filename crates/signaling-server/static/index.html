@@ -138,10 +138,12 @@
   </div>
 
   <script>
-    // WebRTC settings (add TURN servers here in the future)
-    const ICE_SERVERS = [
+    // WebRTC settings: the public STUN server, plus the TURN servers (with temporary
+    // credentials) the signaling server sends when the viewer is admitted
+    const STUN_SERVERS = [
       { urls: 'stun:stun.l.google.com:19302' }
     ];
+    let iceServers = STUN_SERVERS.slice();
 
     // UI elements
     const video = document.getElementById('remoteVideo');
@@ -198,7 +200,7 @@
       closePeerConnection();
 
       try {
-        pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+        pc = new RTCPeerConnection({ iceServers: iceServers });
       } catch (err) {
         updateStatus('failed to create peer connection', 'error');
         return null;
@@ -365,6 +367,14 @@
         }
 
         switch (data.type) {
+          case 'iceServers':
+            if (Array.isArray(data.servers)) {
+              const turn = data.servers.filter((s) =>
+                s && Array.isArray(s.urls) && s.urls.every((u) => typeof u === 'string'));
+              iceServers = STUN_SERVERS.concat(turn);
+            }
+            break;
+
           case 'hostUnavailable':
             closePeerConnection();
             resetVideo();

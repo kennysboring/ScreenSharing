@@ -3,6 +3,8 @@
 use crate::rooms::{
     CAPACITY_CHANNEL, MAX_MESSAGE_SIZE, Room, SharedState, close_message, remove_viewer,
 };
+use crate::turn::{self, SharedTurn};
+use axum::Extension;
 use axum::{
     extract::{
         Path, State, WebSocketUpgrade,
@@ -15,8 +17,8 @@ use axum::{
     response::Response,
 };
 use common::{
-    CLOSE_HOST_UNAVAILABLE, CLOSE_ROOM_EXPIRED, ServerToHost, ServerToViewer, SignalMessage,
-    ViewerId, ViewerToServer,
+    CLOSE_HOST_UNAVAILABLE, CLOSE_ROOM_EXPIRED, IceServer, ServerToHost, ServerToViewer,
+    SignalMessage, ViewerId, ViewerToServer,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc::{Receiver, channel, error::TrySendError};
@@ -33,7 +35,9 @@ enum Admission {
     Unavailable,
 }
 
-fn admit_viewer(room: &mut Room) -> Admission {
+/// Admits a viewer into `room`. With TURN, both sides first get the fresh `ice_servers` for
+/// this connection: the host right before ViewerJoined, the viewer as its first message.
+fn admit_viewer(room: &mut Room, ice_servers: Option<Vec<IceServer>>) -> Admission {
     let Some(host) = &room.host else {
         return Admission::NoHost;
     };
@@ -41,6 +45,15 @@ fn admit_viewer(room: &mut Room) -> Admission {
         return Admission::Unavailable;
     }
     let id = ViewerId(room.next_viewer_id);
+    // A full channel needs 2 free places, IceServers and ViewerJoined
+    if host.sender.capacity() < 2 {
+        return Admission::Unavailable;
+    }
+    if let Some(servers) = &ice_servers {
+        let _ = host.sender.try_send(ServerToHost::IceServers {
+            servers: servers.clone(),
+        });
+    }
     if host
         .sender
         .try_send(ServerToHost::ViewerJoined { viewer_id: id })
@@ -49,6 +62,9 @@ fn admit_viewer(room: &mut Room) -> Admission {
         return Admission::Unavailable;
     }
     let (sender, receiver) = channel::<ServerToViewer>(CAPACITY_CHANNEL);
+    if let Some(servers) = ice_servers {
+        let _ = sender.try_send(ServerToViewer::IceServers { servers });
+    }
     room.viewers.insert(id, sender);
     room.next_viewer_id += 1;
     Admission::Admitted(receiver, id)
@@ -74,17 +90,19 @@ fn same_origin(headers: &HeaderMap) -> bool {
 pub async fn ws_viewer(
     Path(room_id): Path<String>,
     State(state): State<SharedState>,
+    Extension(turn): Extension<SharedTurn>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
     if !same_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
+    let ice_servers = turn::fresh(&turn);
     let admission = {
         // .lock in
         let mut guard = state.lock().unwrap();
         let room = guard.0.get_mut(&room_id).ok_or(StatusCode::NOT_FOUND)?;
-        admit_viewer(room)
+        admit_viewer(room, ice_servers)
     }; // .lock out
 
     match admission {
@@ -245,7 +263,7 @@ mod tests {
     #[test]
     fn test_a_room_without_host_refuses_the_viewer_without_taking_a_place() {
         let mut r = room(None);
-        assert!(matches!(admit_viewer(&mut r), Admission::NoHost));
+        assert!(matches!(admit_viewer(&mut r, None), Admission::NoHost));
         assert!(r.viewers.is_empty());
         assert_eq!(r.next_viewer_id, 0);
     }
@@ -257,7 +275,7 @@ mod tests {
             id: Uuid::new_v4(),
             sender: host_tx,
         }));
-        let Admission::Admitted(_receiver, id) = admit_viewer(&mut r) else {
+        let Admission::Admitted(_receiver, id) = admit_viewer(&mut r, None) else {
             panic!("should be admitted");
         };
         assert_eq!(id, ViewerId(0));
@@ -271,6 +289,38 @@ mod tests {
     }
 
     #[test]
+    fn test_with_turn_both_sides_get_the_servers_first() {
+        let (host_tx, mut host_rx) = channel(CAPACITY_CHANNEL);
+        let mut r = room(Some(Host {
+            id: Uuid::new_v4(),
+            sender: host_tx,
+        }));
+        let servers = vec![IceServer {
+            urls: vec!["turn:203.0.113.7:3478".to_string()],
+            username: Some("1700021600:abc".to_string()),
+            credential: Some("cred".to_string()),
+        }];
+        let Admission::Admitted(mut viewer_rx, id) = admit_viewer(&mut r, Some(servers.clone()))
+        else {
+            panic!("should be admitted");
+        };
+        assert_eq!(
+            host_rx.try_recv(),
+            Ok(ServerToHost::IceServers {
+                servers: servers.clone()
+            })
+        );
+        assert_eq!(
+            host_rx.try_recv(),
+            Ok(ServerToHost::ViewerJoined { viewer_id: id })
+        );
+        assert_eq!(
+            viewer_rx.try_recv(),
+            Ok(ServerToViewer::IceServers { servers })
+        );
+    }
+
+    #[test]
     fn test_a_full_room_refuses() {
         let (host_tx, _host_rx) = channel(CAPACITY_CHANNEL);
         let mut r = room(Some(Host {
@@ -278,9 +328,12 @@ mod tests {
             sender: host_tx,
         }));
         for _ in 0..MAX_VIEWERS_PER_ROOM {
-            assert!(matches!(admit_viewer(&mut r), Admission::Admitted(..)));
+            assert!(matches!(
+                admit_viewer(&mut r, None),
+                Admission::Admitted(..)
+            ));
         }
-        assert!(matches!(admit_viewer(&mut r), Admission::Unavailable));
+        assert!(matches!(admit_viewer(&mut r, None), Admission::Unavailable));
         assert_eq!(r.viewers.len(), MAX_VIEWERS_PER_ROOM);
     }
 }

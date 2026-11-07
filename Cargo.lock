@@ -2424,9 +2424,11 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "axum-server",
+ "base64 0.22.1",
  "common",
  "futures-util",
  "rcgen",
+ "ring",
  "rustls",
  "serde_json",
  "tokio",

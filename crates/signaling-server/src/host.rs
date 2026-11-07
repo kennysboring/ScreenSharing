@@ -4,6 +4,8 @@ use crate::rooms::close_message;
 use crate::rooms::{
     MAX_MESSAGE_SIZE, SharedState, is_current_host, register_host, remove_viewer, unregister_host,
 };
+use crate::turn::{self, SharedTurn};
+use axum::Extension;
 use axum::{
     extract::{
         Path, State, WebSocketUpgrade,
@@ -21,10 +23,12 @@ use uuid::Uuid;
 pub async fn ws_host(
     Path(room_id): Path<String>,
     State(state): State<SharedState>,
+    Extension(turn): Extension<SharedTurn>,
     header: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<response::Response, StatusCode> {
     let token = extract_token(&header).ok_or(StatusCode::UNAUTHORIZED)?;
+    let ice_servers = turn::fresh(&turn);
 
     let (receiver, id) = {
         // .lock in
@@ -37,7 +41,11 @@ pub async fn ws_host(
             return Err(StatusCode::UNAUTHORIZED);
         }
 
-        register_host(room)
+        let registered = register_host(room);
+        if let (Some(servers), Some(host)) = (ice_servers, &room.host) {
+            let _ = host.sender.try_send(ServerToHost::IceServers { servers });
+        }
+        registered
     }; // .lock out
 
     Ok(ws

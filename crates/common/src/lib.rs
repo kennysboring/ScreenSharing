@@ -55,6 +55,11 @@ pub enum ServerToHost {
     /// The room reached its maximum lifetime. Never sent as JSON: the server closes the
     /// WebSocket with code [`CLOSE_ROOM_EXPIRED`] instead.
     RoomExpired,
+    /// TURN servers with fresh temporary credentials, for the next peer connections (sent
+    /// when the host connects and before each ViewerJoined)
+    IceServers {
+        servers: Vec<IceServer>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
@@ -94,6 +99,35 @@ pub enum ServerToViewer {
     /// The room reached its maximum lifetime. Never sent as JSON: the server closes the
     /// WebSocket with code [`CLOSE_ROOM_EXPIRED`] instead.
     RoomExpired,
+    /// TURN servers with fresh temporary credentials, sent first to an admitted viewer
+    IceServers {
+        servers: Vec<IceServer>,
+    },
+}
+
+/// A STUN or TURN server for a peer connection, as RTCIceServer takes it. The credential is a
+/// secret (a temporary TURN password): Debug shows it as `<redacted>`.
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct IceServer {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+impl std::fmt::Debug for IceServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IceServer")
+            .field("urls", &self.urls)
+            .field("username", &self.username)
+            .field(
+                "credential",
+                &self.credential.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// WebSocket close code and reason when a room expires (4000-4999 are for applications).
@@ -552,6 +586,39 @@ mod tests {
         let json = r#"{"type":"hostUnavailable","reason":"host disconnected"}"#;
         let deserialized: ServerToViewer = serde_json::from_str(json).unwrap();
         assert_eq!(deserialized, ServerToViewer::HostUnavailable);
+    }
+
+    #[test]
+    fn test_ice_servers_message_and_debug() {
+        let message = ServerToViewer::IceServers {
+            servers: vec![IceServer {
+                urls: vec!["turn:203.0.113.7:3478?transport=udp".to_string()],
+                username: Some("1700000000:abc".to_string()),
+                credential: Some("c2VjcmV0LXBhc3N3b3Jk".to_string()),
+            }],
+        };
+        let json = serde_json::to_string(&message).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"iceServers","servers":[{"urls":["turn:203.0.113.7:3478?transport=udp"],"username":"1700000000:abc","credential":"c2VjcmV0LXBhc3N3b3Jk"}]}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<ServerToViewer>(&json).unwrap(),
+            message
+        );
+        let debug = format!("{message:?}");
+        assert!(!debug.contains("c2VjcmV0LXBhc3N3b3Jk"), "{debug}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        // A STUN entry has neither field
+        let stun = IceServer {
+            urls: vec!["stun:203.0.113.7:3478".to_string()],
+            username: None,
+            credential: None,
+        };
+        assert_eq!(
+            serde_json::to_string(&stun).unwrap(),
+            r#"{"urls":["stun:203.0.113.7:3478"]}"#
+        );
     }
 
     #[test]

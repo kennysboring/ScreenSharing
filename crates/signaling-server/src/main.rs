@@ -3,6 +3,7 @@ mod host;
 mod limits;
 mod rooms;
 mod tls;
+mod turn;
 mod viewer;
 
 use axum::{
@@ -33,6 +34,14 @@ async fn main() -> std::process::ExitCode {
                 return std::process::ExitCode::FAILURE;
             }
         };
+    // Optional: without TURN the clients use STUN only. Never printed.
+    let turn: turn::SharedTurn = match turn::TurnConfig::from_env() {
+        Ok(turn) => Arc::new(turn),
+        Err(e) => {
+            eprintln!("signaling-server: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let mutex: SharedState = Arc::new(Mutex::new(AllRooms(HashMap::new())));
 
     tokio::spawn(sweep_expired_rooms(Arc::clone(&mutex), max_lifetime));
@@ -44,6 +53,7 @@ async fn main() -> std::process::ExitCode {
         .route("/ws/host/{room_id}", get(host::ws_host))
         .route("/ws/viewer/{room_id}", get(viewer::ws_viewer))
         .layer(Extension(room_secret))
+        .layer(Extension(turn))
         .with_state(mutex);
 
     let tls_paths = match tls::tls_paths(
