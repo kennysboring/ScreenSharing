@@ -4,6 +4,7 @@ mod peer;
 mod rtp;
 #[cfg(feature = "screen")]
 mod screen;
+mod send_pacer;
 mod signaling;
 mod video;
 

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 /// Largest RTP packet, as webrtc-rs uses for its own packetizer.
 pub const RTP_MTU: usize = 1200;
-const RTP_HEADER_SIZE: usize = 12;
+pub const RTP_HEADER_SIZE: usize = 12;
 const VIDEO_CLOCK_RATE: u128 = 90_000;
 
 /// Turns a session's frames into RTP packets.
@@ -102,6 +102,7 @@ mod tests {
             data: Bytes::from(data),
             pts,
             last_in_frame,
+            published: std::time::Instant::now(),
         }
     }
 

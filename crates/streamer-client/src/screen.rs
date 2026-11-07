@@ -119,6 +119,7 @@ pub async fn start_screen_source(
                     data: Bytes::from(nal.data),
                     pts,
                     last_in_frame: nal.last_in_frame,
+                    published: std::time::Instant::now(),
                 });
             }),
         }),
@@ -187,7 +188,8 @@ pub async fn start_screen_source(
     let request: RequestKeyframe = Arc::new(move || control.request_keyframe());
     Ok((
         FrameSource::with_requester(frames, Some(request), level)
-            .with_warm_up(Arc::new(move || warm.warm_up())),
+            .with_warm_up(Arc::new(move || warm.warm_up()))
+            .with_pacing(crate::video::pacing_for(rate_control, SCREEN_FPS)),
         capture,
     ))
 }

@@ -1,4 +1,7 @@
-use crate::rtp::RtpStamper;
+use crate::{
+    rtp::{RTP_HEADER_SIZE, RtpStamper},
+    send_pacer::{Pacing, SendStats, TokenBucket},
+};
 use bytes::Bytes;
 use rtc::{media::io::h26x_reader::H26xSampleReader, rtp_transceiver::PayloadType};
 use std::{fs::File, io::BufReader, sync::Arc, time::Duration};
@@ -31,6 +34,10 @@ impl KeyframeGate {
     pub fn wait_for_keyframe(&mut self) {
         self.open = false
     }
+
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
 }
 
 /// One H.264 NAL unit without start code, as the source publishes it.
@@ -43,6 +50,8 @@ pub struct EncodedFrame {
     pub pts: Duration,
     /// Last NAL of its picture: the RTP marker goes on its last packet.
     pub last_in_frame: bool,
+    /// When the source published it: a session's queue delay counts from here.
+    pub published: std::time::Instant,
 }
 
 /// H.264 level of `TEST_VIDEO_PATH`: its SPS starts `42 c0 1f`, level_idc 31 (3.1).
@@ -77,6 +86,7 @@ pub struct FrameSource {
     frames: broadcast::Sender<EncodedFrame>,
     keyframes: KeyframeRequester,
     warm_up: Option<WarmUp>,
+    pacing: Option<Pacing>,
     h264_level: u8,
 }
 
@@ -105,8 +115,21 @@ impl FrameSource {
             frames,
             keyframes: KeyframeRequester(request),
             warm_up: None,
+            pacing: None,
             h264_level,
         }
+    }
+
+    /// Sessions pace their packets with `pacing` (see `send_pacer`); without it they write
+    /// each frame's packets at once.
+    #[cfg_attr(not(feature = "vaapi"), allow(dead_code))]
+    pub fn with_pacing(mut self, pacing: Option<Pacing>) -> Self {
+        self.pacing = pacing;
+        self
+    }
+
+    pub fn pacing(&self) -> Option<Pacing> {
+        self.pacing
     }
 
     /// A source whose encoder can be warmed up ([`Self::viewer_joining`]).
@@ -227,12 +250,23 @@ pub fn start_vaapi_test_source(
             data: Bytes::from(nal.data),
             pts,
             last_in_frame: nal.last_in_frame,
+            published: std::time::Instant::now(),
         });
     })
     .map_err(|e| format!("VA-API source: {e}"))?;
     // The same level the encoder writes in its SPS (4.0 for 1080p30)
     let level = vaapi_encoder::bitstream::level_for(width, height, VAAPI_TEST_FPS) as u8;
-    Ok(FrameSource::new(frames, Some(keyframe_tx), level))
+    Ok(FrameSource::new(frames, Some(keyframe_tx), level)
+        .with_pacing(pacing_for(rate_control, VAAPI_TEST_FPS)))
+}
+
+/// The sessions' pacing for an encoder with `rate_control` at `fps`: none for CQP, whose
+/// peak rate is unknown.
+#[cfg(feature = "vaapi")]
+pub fn pacing_for(rate_control: vaapi_encoder::rate::RateControl, fps: u32) -> Option<Pacing> {
+    rate_control
+        .peak_bits_per_second()
+        .map(|peak| Pacing::for_stream(peak, fps))
 }
 
 pub const TEST_VIDEO_PATH: &str = "test-assets/test.h264";
@@ -260,11 +294,14 @@ pub fn start_session_video(
                     joined.elapsed().as_millis()
                 );
                 let keyframes = source.keyframe_requester();
+                let pacing = source.pacing();
                 // Holding a sender here would keep the channel from ever closing
                 drop(source);
                 // A live encoder starts a new GOP for us instead of making us wait for one
                 keyframes.request();
-                // Later requests come from the browser when it loses the picture
+                // Later requests come from this session falling behind (below) and from the
+                // browser when it loses the picture
+                let on_lag = keyframes.clone();
                 spawn_keyframe_listener(Arc::clone(&track), keyframes);
 
                 let Some(&ssrc) = track.ssrcs().await.first() else {
@@ -274,20 +311,55 @@ pub fn start_session_video(
                 // Random sequence start and timestamp base, as RFC 3550 asks
                 let mut stamper =
                     RtpStamper::new(ssrc, payload_type, rand::random(), rand::random());
-                // Packets are built before the future, which only owns a handle to the track:
-                // the future does not borrow the closure and the task stays Send
+                let mut bucket = pacing.map(TokenBucket::new);
+                // Locked only to record one NAL, never across an await
+                let stats = Arc::new(std::sync::Mutex::new(SendStats::new(
+                    std::time::Instant::now(),
+                )));
+                // Packets and their send times are decided before the future, which only owns
+                // a handle to the track: the future does not borrow the closure and the task
+                // stays Send. The times hold because frames are written one after the other.
                 let write = |frame: EncodedFrame| {
                     let packets = stamper.packetize(&frame);
+                    let times = match (&packets, bucket.as_mut()) {
+                        (Ok(packets), Some(bucket)) => bucket.schedule(
+                            std::time::Instant::now(),
+                            packets.iter().map(|p| RTP_HEADER_SIZE + p.payload.len()),
+                        ),
+                        _ => Vec::new(),
+                    };
                     let track = Arc::clone(&track);
+                    let stats = Arc::clone(&stats);
+                    let published = frame.published;
                     async move {
-                        for packet in packets? {
+                        let packets = packets?;
+                        let (count, mut bytes) = (packets.len(), 0);
+                        for (i, packet) in packets.into_iter().enumerate() {
+                            if let Some(&at) = times.get(i) {
+                                tokio::time::sleep_until(Instant::from_std(at)).await;
+                            }
+                            // TODO(abs-send-time): stamp the extension here, when the packet
+                            // leaves the pacer, not when it was built
+                            bytes += RTP_HEADER_SIZE + packet.payload.len();
                             track.write_rtp(packet).await.map_err(|e| e.to_string())?;
+                        }
+                        let now = std::time::Instant::now();
+                        let delay = now.saturating_duration_since(published);
+                        let line = stats
+                            .lock()
+                            .ok()
+                            .and_then(|mut s| s.record(now, count, bytes, delay));
+                        if let Some(line) = line {
+                            println!("{line}");
                         }
                         Ok::<(), String>(())
                     }
                 };
                 // The error is not printed: a failed write carries the whole RTP packet
-                if forward_frames(frames_rx, write).await.is_err() {
+                if forward_frames(frames_rx, || on_lag.request(), write)
+                    .await
+                    .is_err()
+                {
                     println!("Error sending video");
                 }
             }
@@ -297,16 +369,76 @@ pub fn start_session_video(
     });
 }
 
-/// Passes each frame from the source to `sink`, holding them back until an SPS. Ends when the
-/// source closes, or with the sink's error (in production, a failed write: the viewer left).
+/// Shortest time between two keyframe requests of one session after falling behind.
+const LAG_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+
+/// When a session that fell behind asks the source for a keyframe, instead of waiting for the
+/// periodic one (up to one GOP, 4 s for the screen). At most one request per
+/// [`LAG_REQUEST_INTERVAL`]; a lag inside it asks when it ends, unless an SPS came first.
+#[derive(Default)]
+struct LagRequests {
+    last: Option<Instant>,
+    pending: bool,
+}
+
+impl LagRequests {
+    /// The session fell behind. Whether to ask now.
+    fn lagged(&mut self, now: Instant) -> bool {
+        self.pending = true;
+        self.poll(now)
+    }
+
+    /// A frame arrived. Whether to ask now (a lag that had to wait).
+    fn poll(&mut self, now: Instant) -> bool {
+        if !self.pending
+            || self
+                .last
+                .is_some_and(|t| now.duration_since(t) < LAG_REQUEST_INTERVAL)
+        {
+            return false;
+        }
+        self.pending = false;
+        self.last = Some(now);
+        true
+    }
+
+    /// An SPS arrived: the picture recovers without asking.
+    fn keyframe_arrived(&mut self) {
+        self.pending = false;
+    }
+}
+
+/// Longest a NAL may wait between the source and this session's sink (the channel, then the
+/// session's pacing of the previous frames). Beyond it the session drops frames until the next
+/// keyframe and asks for one: on a slow link, falling further behind helps nobody.
+const MAX_QUEUE_DELAY: Duration = Duration::from_millis(300);
+
+/// The session fell behind (`what`): asks for a keyframe unless one was asked for less than
+/// 1 s ago (see [`LagRequests`]).
+fn fell_behind(lag: &mut LagRequests, request_keyframe: &mut impl FnMut(), what: &str) {
+    let ask = lag.lagged(Instant::now());
+    println!(
+        "video: this viewer fell behind ({what}); {}",
+        if ask {
+            "asking for a keyframe"
+        } else {
+            "a keyframe was asked for less than 1 s ago, asking again later"
+        }
+    );
+    if ask {
+        request_keyframe();
+    }
+}
+
+/// Passes each frame from the source to `sink`, holding them back until an SPS. If the session
+/// falls behind (the channel overflowed, or a NAL waited more than [`MAX_QUEUE_DELAY`]), waits
+/// for the next SPS again and asks for one with `request_keyframe` (see [`LagRequests`]). Ends when the source closes, or with the sink's error (in production, a
+/// failed write: the viewer left).
 ///
 /// The decisions live here and the I/O in `sink`, so they can be tested without WebRTC.
-///
-/// TODO(encoder): a session that joins mid-stream waits for the next SPS, up to one GOP (about
-/// 2 s with the test file). A pre-encoded file cannot do better. With a real encoder, ask it for
-/// a keyframe when a session subscribes or a PLI arrives from the browser.
 async fn forward_frames<E, F, Fut>(
     mut frames_rx: broadcast::Receiver<EncodedFrame>,
+    mut request_keyframe: impl FnMut(),
     mut sink: F,
 ) -> Result<(), E>
 where
@@ -314,17 +446,37 @@ where
     Fut: Future<Output = Result<(), E>>,
 {
     let mut gate = KeyframeGate::default();
+    let mut lag = LagRequests::default();
 
     loop {
         match frames_rx.recv().await {
             Ok(frame) => {
-                if !gate.should_send(nal_type(&frame.data)) {
+                let nal = nal_type(&frame.data);
+                if nal == Some(7) {
+                    lag.keyframe_arrived();
+                } else if lag.poll(Instant::now()) {
+                    println!("video: asking for a keyframe (deferred after falling behind)");
+                    request_keyframe();
+                }
+                // An SPS starts a new GOP: always worth sending, however late
+                let waited = frame.published.elapsed();
+                if gate.is_open() && nal != Some(7) && waited > MAX_QUEUE_DELAY {
+                    gate.wait_for_keyframe();
+                    let what = format!("a NAL waited {} ms", waited.as_millis());
+                    fell_behind(&mut lag, &mut request_keyframe, &what);
+                    continue;
+                }
+                if !gate.should_send(nal) {
                     continue;
                 }
                 sink(frame).await?;
             }
             // Frames were dropped, so the next P-frames lack their reference: wait for an SPS
-            Err(broadcast::error::RecvError::Lagged(_)) => gate.wait_for_keyframe(),
+            Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                gate.wait_for_keyframe();
+                let what = format!("{dropped} NALs dropped");
+                fell_behind(&mut lag, &mut request_keyframe, &what);
+            }
             Err(broadcast::error::RecvError::Closed) => return Ok(()),
         }
     }
@@ -386,6 +538,7 @@ async fn send_file_once(
             pts: H26X_FRAME_DURATION * *frames,
             // The reader marks as timed the NAL that completes a picture
             last_in_frame: sample.timed,
+            published: std::time::Instant::now(),
         });
         sent += 1;
 
@@ -639,6 +792,7 @@ mod tests {
             data: Bytes::from(vec![nal]),
             pts: Duration::from_millis(pts_ms),
             last_in_frame: matches!(nal & 0x1f, 1 | 5),
+            published: std::time::Instant::now(),
         }
     }
 
@@ -662,10 +816,14 @@ mod tests {
         drop(tx);
 
         let mut written = Vec::new();
-        let result = forward_frames(rx, |f: EncodedFrame| {
-            written.push((nal_type(&f.data), f.pts.as_millis(), f.last_in_frame));
-            std::future::ready(Ok::<(), ()>(()))
-        })
+        let result = forward_frames(
+            rx,
+            || {},
+            |f: EncodedFrame| {
+                written.push((nal_type(&f.data), f.pts.as_millis(), f.last_in_frame));
+                std::future::ready(Ok::<(), ()>(()))
+            },
+        )
         .await;
 
         assert_eq!(result, Ok(()), "a closed source ends the loop cleanly");
@@ -681,11 +839,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_forward_frames_lag_waits_for_next_sps() {
+    async fn test_forward_frames_lag_waits_for_next_sps_and_asks_for_it() {
         let (tx, rx) = broadcast::channel(4);
         // The sink reports each write, so the test knows when the gate is open
         let (written_tx, mut written_rx) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(forward_frames(rx, move |f: EncodedFrame| {
+        let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let request = move || {
+            counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        };
+        let task = tokio::spawn(forward_frames(rx, request, move |f: EncodedFrame| {
             let _ = written_tx.send(nal_type(&f.data));
             std::future::ready(Ok::<(), ()>(()))
         }));
@@ -710,6 +873,100 @@ mod tests {
             after_lag.push(nal);
         }
         assert_eq!(after_lag, [Some(7), Some(1)]);
+        assert_eq!(
+            requests.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the lag asks for a keyframe once"
+        );
+    }
+
+    #[test]
+    fn test_lag_requests_at_most_one_per_second() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut lag = LagRequests::default();
+        assert!(!lag.poll(t0), "nothing to ask before a lag");
+        assert!(lag.lagged(t0), "the first lag asks at once");
+        assert!(!lag.poll(t0 + ms(10)), "one request per lag");
+
+        // A second lag inside the second waits for its end, then asks once
+        assert!(!lag.lagged(t0 + ms(500)));
+        assert!(!lag.poll(t0 + ms(999)));
+        assert!(lag.poll(t0 + ms(1000)));
+        assert!(!lag.poll(t0 + ms(1100)));
+
+        // A lag after the second asks at once
+        assert!(lag.lagged(t0 + ms(2500)));
+    }
+
+    #[test]
+    fn test_lag_request_waiting_is_dropped_when_an_sps_arrives() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut lag = LagRequests::default();
+        assert!(lag.lagged(t0));
+        assert!(!lag.lagged(t0 + ms(300)));
+        // The periodic IDR (or the one asked for) arrives first: the picture recovers
+        lag.keyframe_arrived();
+        assert!(!lag.poll(t0 + ms(1500)));
+    }
+
+    /// `frame` as if the source had published it `ms` milliseconds ago.
+    fn published_ago(mut frame: EncodedFrame, ms: u64) -> EncodedFrame {
+        frame.published = std::time::Instant::now()
+            .checked_sub(Duration::from_millis(ms))
+            .expect("the clock is far enough from its origin");
+        frame
+    }
+
+    #[tokio::test]
+    async fn test_forward_frames_drops_late_nals_until_the_next_sps() {
+        let (tx, rx) = broadcast::channel(16);
+        for f in [
+            frame(0x67, 0),
+            frame(0x41, 33),
+            // Waited longer than MAX_QUEUE_DELAY: dropped, the gate closes, an IDR is asked for
+            published_ago(frame(0x41, 66), 400),
+            frame(0x41, 100),
+            // A late SPS still opens the gate: it starts a new GOP
+            published_ago(frame(0x67, 133), 400),
+            frame(0x65, 133),
+            // Late, but the request limit (1 s) defers the new request
+            published_ago(frame(0x41, 166), 400),
+            frame(0x41, 200),
+        ] {
+            send(&tx, f);
+        }
+        drop(tx);
+
+        let mut requests = 0;
+        let mut written = Vec::new();
+        let result = forward_frames(
+            rx,
+            || requests += 1,
+            |f: EncodedFrame| {
+                written.push((nal_type(&f.data), f.pts.as_millis()));
+                std::future::ready(Ok::<(), ()>(()))
+            },
+        )
+        .await;
+
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            written,
+            [(Some(7), 0), (Some(1), 33), (Some(7), 133), (Some(5), 133)]
+        );
+        assert_eq!(requests, 1);
+    }
+
+    #[test]
+    fn test_gate_reports_whether_it_is_open() {
+        let mut gate = KeyframeGate::default();
+        assert!(!gate.is_open());
+        gate.should_send(Some(7));
+        assert!(gate.is_open());
+        gate.wait_for_keyframe();
+        assert!(!gate.is_open());
     }
 
     #[tokio::test]
@@ -719,10 +976,14 @@ mod tests {
         send(&tx, frame(0x68, 0));
 
         let mut calls = 0;
-        let result = forward_frames(rx, |_f: EncodedFrame| {
-            calls += 1;
-            std::future::ready(Err::<(), _>("write failed"))
-        })
+        let result = forward_frames(
+            rx,
+            || {},
+            |_f: EncodedFrame| {
+                calls += 1;
+                std::future::ready(Err::<(), _>("write failed"))
+            },
+        )
         .await;
 
         assert_eq!(result, Err("write failed"));
