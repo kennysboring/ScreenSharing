@@ -8,7 +8,10 @@ use axum::{
         Path, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
-    http::StatusCode,
+    http::{
+        HeaderMap, StatusCode,
+        header::{HOST, ORIGIN},
+    },
     response::Response,
 };
 use common::{
@@ -51,11 +54,32 @@ fn admit_viewer(room: &mut Room) -> Admission {
     Admission::Admitted(receiver, id)
 }
 
+/// Whether the page that opened the WebSocket came from this server: its Origin's host[:port]
+/// equals the request's Host (browsers always send Origin on a WebSocket). Stops other sites'
+/// pages from connecting viewers through their visitors' browsers.
+fn same_origin(headers: &HeaderMap) -> bool {
+    let header = |name| headers.get(name).and_then(|v| v.to_str().ok());
+    let (Some(origin), Some(host)) = (header(ORIGIN), header(HOST)) else {
+        return false;
+    };
+    let Some(authority) = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+    else {
+        return false;
+    };
+    !authority.is_empty() && authority.eq_ignore_ascii_case(host)
+}
+
 pub async fn ws_viewer(
     Path(room_id): Path<String>,
     State(state): State<SharedState>,
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
+    if !same_origin(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let admission = {
         // .lock in
         let mut guard = state.lock().unwrap();
@@ -170,6 +194,51 @@ mod tests {
             host_token: Uuid::new_v4(),
             host_absent_since: None,
             created: Instant::now(),
+        }
+    }
+
+    fn headers(origin: Option<&str>, host: Option<&str>) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        if let Some(o) = origin {
+            h.insert(ORIGIN, o.parse().unwrap());
+        }
+        if let Some(v) = host {
+            h.insert(HOST, v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn test_same_origin_accepts_this_server() {
+        for (origin, host) in [
+            ("https://203.0.113.7", "203.0.113.7"),
+            ("http://192.168.1.106:3000", "192.168.1.106:3000"),
+            ("https://[2001:db8::1]:8443", "[2001:db8::1]:8443"),
+            ("https://Example.COM", "example.com"),
+        ] {
+            assert!(same_origin(&headers(Some(origin), Some(host))), "{origin}");
+        }
+    }
+
+    #[test]
+    fn test_same_origin_refuses_other_sites_and_missing_headers() {
+        for (origin, host) in [
+            (Some("https://evil.example"), Some("203.0.113.7")),
+            (Some("https://203.0.113.7:8443"), Some("203.0.113.7")),
+            (
+                Some("https://203.0.113.7.evil.example"),
+                Some("203.0.113.7"),
+            ),
+            (Some("null"), Some("203.0.113.7")),
+            (Some("file://"), Some("203.0.113.7")),
+            (Some("https://"), Some("")),
+            (None, Some("203.0.113.7")),
+            (Some("https://203.0.113.7"), None),
+        ] {
+            assert!(
+                !same_origin(&headers(origin, host)),
+                "{origin:?} / {host:?}"
+            );
         }
     }
 
