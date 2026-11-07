@@ -1,0 +1,17 @@
+# /etc/systemd/system/traffic-cutoff.service
+[Unit]
+Description=Stop coturn when this month's outbound traffic reaches the limit
+
+[Service]
+Type=oneshot
+# Set the interface (ip -br link) and, if needed, the limit
+Environment=TRAFFIC_IFACE=ens5
+Environment=TRAFFIC_LIMIT_GB=90
+ExecStart=/usr/local/lib/screensharing/traffic-cutoff.sh
+StateDirectory=screensharing/traffic
+Environment=TRAFFIC_STATE_DIR=/var/lib/screensharing/traffic
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes

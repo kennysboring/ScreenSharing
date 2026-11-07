@@ -1,0 +1,10 @@
+# /etc/systemd/system/cert-expiry-check.timer
+[Unit]
+Description=Check the TLS certificate's expiry every 6 hours
+
+[Timer]
+OnCalendar=*-*-* 00/6:17:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

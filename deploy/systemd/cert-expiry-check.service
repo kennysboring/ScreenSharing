@@ -1,0 +1,15 @@
+# /etc/systemd/system/cert-expiry-check.service
+[Unit]
+Description=Warn when the TLS certificate expires within 3 days
+
+[Service]
+Type=oneshot
+User=screensharing
+Group=screensharing
+ExecStart=/usr/local/lib/screensharing/cert-expiry-check.sh /etc/screensharing/tls/fullchain.pem
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes

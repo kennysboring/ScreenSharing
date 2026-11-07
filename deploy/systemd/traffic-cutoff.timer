@@ -1,0 +1,10 @@
+# /etc/systemd/system/traffic-cutoff.timer
+[Unit]
+Description=Check the month's outbound traffic every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=timers.target
