@@ -281,7 +281,7 @@ pub fn start_session_video(
     payload_type: PayloadType,
     mut connected_rx: Receiver<()>,
     source: FrameSource,
-    joined: Instant,
+    handshake: crate::handshake::SharedHandshake,
 ) {
     tokio::spawn(async move {
         match tokio::time::timeout(CONNECT_TIMEOUT, connected_rx.recv()).await {
@@ -289,10 +289,9 @@ pub fn start_session_video(
                 // Subscribe only now, so no frames pile up while ICE is negotiating
                 let frames_rx = source.subscribe();
                 // The warm-up at join only helps if this comes within ~1 s of it
-                println!(
-                    "video: subscribed {} ms after the viewer joined",
-                    joined.elapsed().as_millis()
-                );
+                if let Ok(h) = handshake.lock() {
+                    println!("{}", h.line(Instant::now()));
+                }
                 let keyframes = source.keyframe_requester();
                 let pacing = source.pacing();
                 // Holding a sender here would keep the channel from ever closing

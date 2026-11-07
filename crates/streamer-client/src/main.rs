@@ -1,3 +1,4 @@
+mod handshake;
 mod keyframe;
 mod panel;
 mod peer;
@@ -431,6 +432,9 @@ async fn serve(addr: &str, source: &FrameSource, running: &mut Running) -> ExitC
                 .is_err()
             {
                 break;
+            }
+            if let Some(session) = sessions.get(&viewer_id) {
+                handshake::mark(&session.handshake, handshake::Phase::OfferSent);
             }
         }
     }

@@ -1,5 +1,6 @@
 //! WebRTC session with one viewer: creates the offer, applies the answer and the ICE candidates.
 
+use crate::handshake::{self, Handshake, Phase, SharedHandshake};
 use crate::keyframe::{FORWARDER_SLOT, KeyframeRequestForwarder};
 use crate::video::{self, FrameSource};
 use rtc::{
@@ -20,8 +21,9 @@ use webrtc::{
     media_stream::track_local::{TrackLocal, static_rtp::TrackLocalStaticRTP},
     peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-        RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceServer, RTCPeerConnectionIceEvent,
-        RTCPeerConnectionState, RTCSessionDescription, register_default_interceptors,
+        RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceConnectionState, RTCIceServer,
+        RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription,
+        register_default_interceptors,
     },
     rtp_transceiver::RtpSender,
 };
@@ -29,13 +31,20 @@ use webrtc::{
 #[derive(Clone)]
 struct Handler {
     connected_tx: Sender<()>,
+    handshake: SharedHandshake,
 }
 
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
     async fn on_ice_candidate(&self, _event: RTCPeerConnectionIceEvent) {}
+    async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
+        if state == RTCIceConnectionState::Connected {
+            handshake::mark(&self.handshake, Phase::IceConnected);
+        }
+    }
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
         if state == RTCPeerConnectionState::Connected {
+            handshake::mark(&self.handshake, Phase::Connected);
             let _ = self.connected_tx.try_send(());
         }
         println!("connection state: {state}");
@@ -51,8 +60,8 @@ pub struct Session {
     pub connected_rx: Option<Receiver<()>>,
     /// The shared frame source. The session subscribes to it once the connection is up.
     pub source: FrameSource,
-    /// When the viewer joined (the offer was started), to log how long until it subscribes
-    pub joined: tokio::time::Instant,
+    /// When each handshake phase happened since the viewer joined, logged at subscribe
+    pub handshake: SharedHandshake,
 }
 
 impl Session {
@@ -65,6 +74,7 @@ impl Session {
         match self.pc.set_remote_description(desc).await {
             Ok(_) => {
                 println!("answer applied");
+                handshake::mark(&self.handshake, Phase::AnswerApplied);
                 self.answered = true;
 
                 if let Ok(payload_type) = negotiated_payload_type(&self.sender).await {
@@ -74,7 +84,7 @@ impl Session {
                             payload_type,
                             rx,
                             self.source.clone(),
-                            self.joined,
+                            Arc::clone(&self.handshake),
                         );
                     }
                 } else {
@@ -110,7 +120,7 @@ fn h264_fmtp_line(level: u8) -> String {
 pub async fn make_offer(
     source: FrameSource,
 ) -> Result<(String, Session), Box<dyn std::error::Error>> {
-    let joined = tokio::time::Instant::now();
+    let handshake = Handshake::shared(tokio::time::Instant::now());
     let config = RTCConfigurationBuilder::default()
         .with_ice_servers(vec![RTCIceServer {
             urls: vec!["stun:stun.l.google.com:19302".to_owned()],
@@ -151,7 +161,10 @@ pub async fn make_offer(
 
     let pc = PeerConnectionBuilder::new()
         .with_configuration(config)
-        .with_handler(Arc::new(Handler { connected_tx }))
+        .with_handler(Arc::new(Handler {
+            connected_tx,
+            handshake: Arc::clone(&handshake),
+        }))
         .with_udp_addrs(vec!["0.0.0.0:0"])
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
@@ -192,7 +205,7 @@ pub async fn make_offer(
         pending: Vec::new(),
         connected_rx: Some(connected_rx),
         source,
-        joined,
+        handshake,
     };
     Ok((offer_sdp, session))
 }
