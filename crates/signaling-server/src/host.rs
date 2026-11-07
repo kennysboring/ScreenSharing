@@ -33,7 +33,7 @@ pub async fn ws_host(
 
         let room = guard.0.get_mut(&room_id).ok_or(StatusCode::NOT_FOUND)?;
 
-        if room.host_token != token {
+        if !host_token_matches(room.host_token, token) {
             return Err(StatusCode::UNAUTHORIZED);
         }
 
@@ -94,6 +94,11 @@ async fn web_socket_upgrade_host(
     } // .lock out
 }
 
+/// Compared in constant time, so the time taken does not tell how much of a guess was right.
+fn host_token_matches(expected: Uuid, given: Uuid) -> bool {
+    common::secret::ct_eq(expected.as_bytes(), given.as_bytes())
+}
+
 fn extract_token(headers: &HeaderMap) -> Option<Uuid> {
     let authorization = headers.get(AUTHORIZATION)?;
     let string = authorization.to_str().ok()?.strip_prefix("Bearer ")?;
@@ -151,6 +156,16 @@ mod tests {
         sync::{Arc, Mutex},
     };
     use tokio::sync::mpsc::{Sender, channel};
+
+    #[test]
+    fn test_host_token_matches_only_the_same_token() {
+        let token = Uuid::new_v4();
+        assert!(host_token_matches(token, token));
+        assert!(!host_token_matches(token, Uuid::new_v4()));
+        let mut close = *token.as_bytes();
+        close[15] ^= 1;
+        assert!(!host_token_matches(token, Uuid::from_bytes(close)));
+    }
 
     #[test]
     fn test_extract_token_valid_bearer() {

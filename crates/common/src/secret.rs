@@ -60,8 +60,14 @@ impl Secret {
     /// Whether `candidate` is the secret, in time that does not depend on where they differ
     /// (only on the lengths).
     pub fn matches(&self, candidate: &str) -> bool {
-        self.0.as_bytes().ct_eq(candidate.as_bytes()).into()
+        ct_eq(self.0.as_bytes(), candidate.as_bytes())
     }
+}
+
+/// Whether `a` and `b` are equal, in time that does not depend on where they differ (only on
+/// the lengths). For comparing tokens.
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    a.ct_eq(b).into()
 }
 
 /// The secret from the process environment (see the module docs).
@@ -182,6 +188,14 @@ mod tests {
         assert!(!secret.matches(&format!("{GOOD}x")));
         assert!(!secret.matches(&GOOD.replace('0', "1")));
         assert!(!secret.matches(""));
+    }
+
+    #[test]
+    fn test_ct_eq() {
+        assert!(ct_eq(b"abc", b"abc"));
+        assert!(ct_eq(b"", b""));
+        assert!(!ct_eq(b"abc", b"abd"));
+        assert!(!ct_eq(b"abc", b"ab"));
     }
 
     #[test]
