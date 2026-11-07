@@ -394,6 +394,7 @@ async fn run() -> Result<(), String> {
             max_fps: MAX_FPS,
             gop_frames: GOP_FRAMES,
             min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
+            rate_control: vaapi_encoder::rate::RateControl::Cqp,
             has_receivers: Box::new(move || (from..to).contains(&start.elapsed())),
             publish: Box::new(move |nal, pts| {
                 // The lock is only held to record one NAL

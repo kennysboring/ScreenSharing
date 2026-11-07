@@ -9,6 +9,7 @@
 pub mod bitstream;
 pub mod kernel;
 pub mod pacer;
+pub mod rate;
 pub mod schedule;
 pub mod synthetic;
 

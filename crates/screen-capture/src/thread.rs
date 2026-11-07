@@ -49,6 +49,7 @@ use vaapi_encoder::{
     Nal,
     libva::{self, Display, Image, Surface, UsageHint, VAImageFormat},
     pacer::{FramePacer, KEEPALIVE, Reason},
+    rate::RateControl,
     schedule::IdrScheduler,
     vaapi::{Config as EncoderConfig, Encoder},
     vpp::{self, DRM_FORMAT_MOD_LINEAR, DmaBufLayout, DmaBufXrgb, Vpp},
@@ -96,6 +97,7 @@ pub struct EncodeOptions {
     pub max_fps: u32,
     pub gop_frames: u32,
     pub min_forced_idr_interval: Duration,
+    pub rate_control: RateControl,
     /// Whether anyone receives the frames; without receivers nothing is encoded
     pub has_receivers: Box<dyn Fn() -> bool + Send>,
     /// Each NAL with the pts of its picture
@@ -616,6 +618,7 @@ impl State {
                     min_forced_idr_interval: o.min_forced_idr_interval,
                     // What the VPP writes
                     bt709_vui: true,
+                    rate_control: o.rate_control,
                 })
                 .map_err(|e| format!("opening the encoder: {e}"))?;
                 // Imports, VPP and encoder must share one VADisplay to share surfaces

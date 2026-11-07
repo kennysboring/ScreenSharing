@@ -31,14 +31,25 @@ pub fn level_for(width: u32, height: u32, fps: u32) -> Level {
     }
 }
 
-/// SPS and PPS of the stream: Constrained Baseline, CAVLC, one reference frame, POC type 2.
-/// `bt709_vui` declares BT.709 limited range in the SPS VUI. The VA sequence buffer has no colour
-/// fields: Mesa reads them from the packed SPS and writes them in its own SPS.
+/// What the SPS VUI declares.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Vui {
+    /// BT.709 limited range. The VA sequence buffer has no colour fields: Mesa reads them from
+    /// the packed SPS and writes them in its own SPS.
+    pub bt709: bool,
+    /// Frame rate as timing info (num_units_in_tick 1, time_scale 2 x fps, frame rate not
+    /// fixed, since ours varies). Mesa's VA frontend takes its rate control frame rate from
+    /// it, and assumes 30/1 without it.
+    pub fps: Option<u32>,
+}
+
+/// SPS and PPS of the stream: Constrained Baseline, CAVLC, one reference frame, POC type 2,
+/// with the VUI `vui` asks for (none if it asks for nothing).
 pub fn build_headers(
     width: u32,
     height: u32,
     level: Level,
-    bt709_vui: bool,
+    vui: Vui,
 ) -> Result<(Rc<Sps>, Rc<Pps>), Error> {
     // frame_mbs_only and chroma_format must be set before resolution(), which computes the crop
     let mut sps = SpsBuilder::new()
@@ -57,26 +68,36 @@ pub fn build_headers(
     let sps_mut = Rc::get_mut(&mut sps).ok_or("SPS is shared")?;
     sps_mut.constraint_set0_flag = true;
     sps_mut.constraint_set1_flag = true;
-    if bt709_vui {
-        // Only the video signal type: limited range (16-235), BT.709 primaries, transfer and
-        // matrix (H.264 Tables E-3/E-4/E-5 value 1); every other part of the VUI is absent
+    if vui.bt709 || vui.fps.is_some() {
+        // Only what `vui` asks for; every other part of the VUI is absent (no HRD: WebRTC does
+        // not need it, and the driver only writes what our packed SPS carries)
         sps_mut.vui_parameters_present_flag = true;
-        let vui = &mut sps_mut.vui_parameters;
-        vui.aspect_ratio_info_present_flag = false;
-        vui.overscan_info_present_flag = false;
-        vui.video_signal_type_present_flag = true;
-        vui.video_format = 5; // unspecified
-        vui.video_full_range_flag = false;
-        vui.colour_description_present_flag = true;
-        vui.colour_primaries = 1;
-        vui.transfer_characteristics = 1;
-        vui.matrix_coefficients = 1;
-        vui.chroma_loc_info_present_flag = false;
-        vui.timing_info_present_flag = false;
-        vui.nal_hrd_parameters_present_flag = false;
-        vui.vcl_hrd_parameters_present_flag = false;
-        vui.pic_struct_present_flag = false;
-        vui.bitstream_restriction_flag = false;
+        let v = &mut sps_mut.vui_parameters;
+        v.aspect_ratio_info_present_flag = false;
+        v.overscan_info_present_flag = false;
+        v.video_signal_type_present_flag = vui.bt709;
+        if vui.bt709 {
+            // Limited range (16-235), BT.709 primaries, transfer and matrix (H.264 Tables
+            // E-3/E-4/E-5 value 1)
+            v.video_format = 5; // unspecified
+            v.video_full_range_flag = false;
+            v.colour_description_present_flag = true;
+            v.colour_primaries = 1;
+            v.transfer_characteristics = 1;
+            v.matrix_coefficients = 1;
+        }
+        v.chroma_loc_info_present_flag = false;
+        v.timing_info_present_flag = vui.fps.is_some();
+        if let Some(fps) = vui.fps {
+            // A frame is two field ticks: fps = time_scale / (2 x num_units_in_tick)
+            v.num_units_in_tick = 1;
+            v.time_scale = fps.checked_mul(2).ok_or("fps too large for the VUI")?;
+            v.fixed_frame_rate_flag = false;
+        }
+        v.nal_hrd_parameters_present_flag = false;
+        v.vcl_hrd_parameters_present_flag = false;
+        v.pic_struct_present_flag = false;
+        v.bitstream_restriction_flag = false;
     }
     let pps = PpsBuilder::new(Rc::clone(&sps))
         .pic_parameter_set_id(0)
@@ -223,7 +244,7 @@ mod tests {
     #[test]
     fn test_headers_match_the_vce_spike_output() {
         // SPS/PPS that Mesa's VCE backend returned in spikes/encoder for 1920x1080 at level 4.0
-        let (sps, pps) = build_headers(1920, 1080, Level::L4, false).unwrap();
+        let (sps, pps) = build_headers(1920, 1080, Level::L4, Vui::default()).unwrap();
         let mut headers = sps_bytes(&sps).unwrap();
         headers.extend(pps_bytes(&pps).unwrap());
         assert_eq!(
@@ -239,7 +260,11 @@ mod tests {
     fn test_bt709_vui_headers_match_the_driver_output() {
         // SPS/PPS Mesa's VCE backend wrote in spikes/encoder --encode-vpp (out-vpp.h264): it
         // parses the VUI from the packed SPS and writes the same bytes
-        let (sps, pps) = build_headers(1920, 1080, Level::L4, true).unwrap();
+        let vui = Vui {
+            bt709: true,
+            fps: None,
+        };
+        let (sps, pps) = build_headers(1920, 1080, Level::L4, vui).unwrap();
         let mut headers = sps_bytes(&sps).unwrap();
         headers.extend(pps_bytes(&pps).unwrap());
         assert_eq!(
@@ -249,6 +274,49 @@ mod tests {
                 0x20, 0x20, 0x20, 0x40, 0, 0, 0, 1, 0x68, 0xce, 0x38, 0x80
             ]
         );
+    }
+
+    /// The SPS written for `vui`, parsed back.
+    fn parsed_sps(vui: Vui) -> Rc<cros_codecs::codec::h264::parser::Sps> {
+        use cros_codecs::codec::h264::parser::{Nalu, Parser};
+        let (sps, _) = build_headers(1920, 1080, Level::L4, vui).unwrap();
+        let bytes = sps_bytes(&sps).unwrap();
+        let nalu = Nalu::next(&mut std::io::Cursor::new(&bytes[..])).unwrap();
+        let mut parser = Parser::default();
+        Rc::clone(parser.parse_sps(&nalu).unwrap())
+    }
+
+    #[test]
+    fn test_timing_info_round_trips_with_and_without_bt709() {
+        for bt709 in [false, true] {
+            let sps = parsed_sps(Vui {
+                bt709,
+                fps: Some(30),
+            });
+            assert!(sps.vui_parameters_present_flag);
+            let v = &sps.vui_parameters;
+            assert!(v.timing_info_present_flag);
+            assert_eq!((v.num_units_in_tick, v.time_scale), (1, 60), "30 fps");
+            assert!(!v.fixed_frame_rate_flag, "our frame rate varies");
+            assert_eq!(v.video_signal_type_present_flag, bt709);
+            if bt709 {
+                assert_eq!(
+                    (
+                        v.colour_primaries,
+                        v.transfer_characteristics,
+                        v.matrix_coefficients
+                    ),
+                    (1, 1, 1)
+                );
+                assert!(!v.video_full_range_flag);
+            }
+            assert!(!v.nal_hrd_parameters_present_flag && !v.vcl_hrd_parameters_present_flag);
+            // The picture itself is unchanged: 1920x1088 coded, cropped to 1080 rows
+            assert_eq!((sps.width(), sps.height()), (1920, 1088));
+            assert!(sps.frame_cropping_flag);
+            assert_eq!(sps.frame_crop_bottom_offset, 4);
+        }
+        assert!(!parsed_sps(Vui::default()).vui_parameters_present_flag);
     }
 
     #[test]

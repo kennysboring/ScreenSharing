@@ -109,6 +109,7 @@ pub async fn start_screen_source(
             max_fps: SCREEN_FPS,
             gop_frames: gop,
             min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
+            rate_control: vaapi_encoder::rate::RateControl::Cqp,
             has_receivers: Box::new(move || watch.receiver_count() > 0),
             publish: Box::new(move |nal, pts| {
                 // Fails only if the last session left after the pacer checked: nothing to do

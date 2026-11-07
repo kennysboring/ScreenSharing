@@ -187,6 +187,7 @@ pub fn start_vaapi_test_source(
         // The synthetic frame is limited range (luma 16-235) and the screen source sends this
         // same SPS, so the test pattern exercises it
         bt709_vui: true,
+        rate_control: vaapi_encoder::rate::RateControl::Cqp,
     };
     let publish = frames.clone();
     // With no session subscribed the encoder idles; the first subscriber's keyframe request

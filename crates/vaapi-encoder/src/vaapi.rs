@@ -1,5 +1,6 @@
 //! The VA-API encoder (feature `vaapi`): H.264 Constrained Baseline, IPPP with one reference,
-//! CQP, packed SPS/PPS/slice headers so the driver writes SPS/PPS in front of every IDR.
+//! CQP, CBR or VBR ([`RateControl`]), packed SPS/PPS/slice headers so the driver writes SPS/PPS
+//! in front of every IDR.
 //!
 //! Only runs on kernel 6.18 (see [`crate::kernel`]): on 7.2.2+ H.264 encode hangs the RX 580's
 //! VCE.
@@ -7,22 +8,24 @@
 use crate::{
     Error, Nal,
     bitstream::{
-        MAX_FRAME_NUM, QP, build_headers, level_for, nal_type, pps_bytes, slice_header, split_nals,
-        sps_bytes,
+        MAX_FRAME_NUM, QP, Vui, build_headers, level_for, nal_type, pps_bytes, slice_header,
+        split_nals, sps_bytes,
     },
     kernel,
     pacer::{FramePacer, KEEPALIVE},
+    rate::{Mode, RateControl, is_filler},
     schedule::IdrScheduler,
     synthetic,
 };
 use cros_codecs::codec::h264::parser::{Pps, Sps};
 use libva::{
-    BufferType, Config as VaConfig, Context, Display, EncCodedBuffer, EncPackedHeaderParameter,
-    EncPackedHeaderType, EncPictureParameter, EncPictureParameterBufferH264, EncSequenceParameter,
-    EncSequenceParameterBufferH264, EncSliceParameter, EncSliceParameterBufferH264,
-    H264EncFrameCropOffsets, H264EncPicFields, H264EncSeqFields, H264VuiFields, Image,
-    MappedCodedBuffer, Picture, PictureH264, Surface, UsageHint, VAConfigAttrib,
-    VAConfigAttribType, VAEntrypoint, VAImageFormat, VAProfile,
+    BufferType, Config as VaConfig, Context, Display, EncCodedBuffer, EncMiscParameter,
+    EncMiscParameterFrameRate, EncMiscParameterHRD, EncMiscParameterRateControl,
+    EncPackedHeaderParameter, EncPackedHeaderType, EncPictureParameter,
+    EncPictureParameterBufferH264, EncSequenceParameter, EncSequenceParameterBufferH264,
+    EncSliceParameter, EncSliceParameterBufferH264, H264EncFrameCropOffsets, H264EncPicFields,
+    H264EncSeqFields, H264VuiFields, Image, MappedCodedBuffer, Picture, PictureH264, RcFlags,
+    Surface, UsageHint, VAConfigAttrib, VAConfigAttribType, VAEntrypoint, VAImageFormat, VAProfile,
 };
 use std::{
     rc::Rc,
@@ -52,6 +55,7 @@ pub struct Config {
     /// Declare BT.709 limited range in the SPS VUI: what the VPP writes from a capture. Without
     /// it the colour space is unspecified and each browser guesses.
     pub bt709_vui: bool,
+    pub rate_control: RateControl,
 }
 
 impl Config {
@@ -62,7 +66,15 @@ impl Config {
         if !(1..=MAX_FRAME_NUM).contains(&self.gop_frames) {
             return Err(format!("gop_frames must be 1..={MAX_FRAME_NUM}").into());
         }
-        Ok(())
+        self.rate_control.validate()
+    }
+}
+
+fn va_rate_control(mode: Mode) -> u32 {
+    match mode {
+        Mode::Cqp => libva::VA_RC_CQP,
+        Mode::Cbr => libva::VA_RC_CBR,
+        Mode::Vbr => libva::VA_RC_VBR,
     }
 }
 
@@ -109,6 +121,8 @@ pub struct Encoder {
     encoded_idrs: u32,
     /// Our SPS/PPS as NALs, used only if the driver returns an IDR without them
     fallback_headers: Vec<Vec<u8>>,
+    /// Filler data NALs the driver wrote despite bit stuffing being off, dropped
+    filler_dropped: u64,
     display: Rc<Display>,
 }
 
@@ -144,8 +158,13 @@ impl Encoder {
             },
         ];
         display.get_config_attributes(PROFILE, ENTRYPOINT, &mut attrs)?;
-        if attrs[0].value & libva::VA_RC_CQP == 0 {
-            return Err("the driver does not offer CQP rate control".into());
+        let va_rc = va_rate_control(config.rate_control.mode());
+        if attrs[0].value == libva::VA_ATTRIB_NOT_SUPPORTED || attrs[0].value & va_rc == 0 {
+            return Err(format!(
+                "the driver does not offer {:?} rate control",
+                config.rate_control.mode()
+            )
+            .into());
         }
         if attrs[1].value == libva::VA_ATTRIB_NOT_SUPPORTED
             || attrs[1].value & PACKED_HEADERS != PACKED_HEADERS
@@ -156,7 +175,11 @@ impl Encoder {
         let (mb_w, mb_h) = (config.width.div_ceil(16), config.height.div_ceil(16));
         let (coded_w, coded_h) = (mb_w * 16, mb_h * 16);
         let level = level_for(config.width, config.height, config.fps);
-        let (sps, pps) = build_headers(config.width, config.height, level, config.bt709_vui)?;
+        let vui = Vui {
+            bt709: config.bt709_vui,
+            fps: Some(config.fps),
+        };
+        let (sps, pps) = build_headers(config.width, config.height, level, vui)?;
 
         let va_config = display.create_config(
             vec![
@@ -166,7 +189,7 @@ impl Encoder {
                 },
                 VAConfigAttrib {
                     type_: VAConfigAttribType::VAConfigAttribRateControl,
-                    value: libva::VA_RC_CQP,
+                    value: va_rc,
                 },
                 VAConfigAttrib {
                     type_: VAConfigAttribType::VAConfigAttribEncPackedHeaders,
@@ -224,8 +247,14 @@ impl Encoder {
             idr_pic_id: 0,
             encoded_idrs: 0,
             fallback_headers,
+            filler_dropped: 0,
             display,
         })
+    }
+
+    /// Filler data NALs dropped so far (expected 0: bit stuffing is turned off).
+    pub fn filler_dropped(&self) -> u64 {
+        self.filler_dropped
     }
 
     /// The VA display the encoder was opened on: the VPP and imported capture buffers must use
@@ -273,11 +302,29 @@ impl Encoder {
             u32::from(sps.log2_max_pic_order_cnt_lsb_minus4),
             0,
         );
-        // The VUI flags VA has (aspect ratio, timing, bitstream restriction) all stay 0; the
-        // colour description it lacks travels in the packed SPS
-        let vui = sps
-            .vui_parameters_present_flag
-            .then(|| H264VuiFields::new(0, 0, 0, 0, 0, 0, 0, 0));
+        // Of the VUI flags VA has, only timing info is set, as in the packed SPS: Mesa takes the
+        // rate control frame rate from it (30/1 without it). The colour description VA lacks
+        // travels in the packed SPS.
+        let vui = sps.vui_parameters_present_flag.then(|| {
+            H264VuiFields::new(
+                0,
+                u32::from(sps.vui_parameters.timing_info_present_flag),
+                0,
+                0,
+                0,
+                u32::from(sps.vui_parameters.fixed_frame_rate_flag),
+                0,
+                0,
+            )
+        });
+        let (num_units_in_tick, time_scale) = if sps.vui_parameters.timing_info_present_flag {
+            (
+                sps.vui_parameters.num_units_in_tick,
+                sps.vui_parameters.time_scale,
+            )
+        } else {
+            (0, 0)
+        };
         let crop = sps.frame_cropping_flag.then(|| {
             H264EncFrameCropOffsets::new(
                 sps.frame_crop_left_offset,
@@ -292,7 +339,8 @@ impl Encoder {
             self.config.gop_frames, // intra_period
             self.config.gop_frames, // intra_idr_period
             1,                      // ip_period: no B-frames
-            0,                      // bits_per_second: unused with CQP
+            // Mesa ignores it (the RateControl misc buffer sets the rate); kept coherent
+            self.config.rate_control.peak_bits_per_second().unwrap_or(0),
             u32::from(sps.max_num_ref_frames),
             self.mb_w as u16,
             self.mb_h as u16,
@@ -308,9 +356,39 @@ impl Encoder {
             0,
             0,
             0,
-            0,
-            0,
+            num_units_in_tick,
+            time_scale,
         )
+    }
+
+    /// RateControl, HRD and FrameRate misc buffers, in that order: Mesa applies them in the
+    /// order given, RateControl sets the VBV to one second of the target and HRD then replaces
+    /// it; the sequence buffer before them resets the frame rate from the VUI.
+    fn rate_control_buffers(&self) -> Vec<EncMiscParameter> {
+        let Some(p) = self.config.rate_control.params(self.config.fps) else {
+            return Vec::new();
+        };
+        let flags = RcFlags::new(0, 0, u32::from(p.disable_bit_stuffing), 0, 0, 0, 0, 0, 0);
+        vec![
+            EncMiscParameter::RateControl(EncMiscParameterRateControl::new(
+                p.bits_per_second,
+                p.target_percentage,
+                0, // window_size: unused by Mesa
+                0, // initial_qp: unused by Mesa
+                p.min_qp,
+                0, // basic_unit_size
+                flags,
+                0,
+                p.max_qp,
+                0,
+                0,
+            )),
+            EncMiscParameter::HRD(EncMiscParameterHRD::new(
+                p.initial_fullness_bits,
+                p.vbv_bits,
+            )),
+            EncMiscParameter::FrameRate(EncMiscParameterFrameRate::new(p.framerate, 0)),
+        ]
     }
 
     /// Encodes the frame in the input surface. P-frames refer to the previous frame's
@@ -408,9 +486,13 @@ impl Encoder {
         let context = &self.context;
         let mut picture = Picture::new(u64::from(index), Rc::clone(context), &self.surfaces[0]);
         if idr {
+            // Sent again on every IDR: the sequence buffer resets the rate control frame rate
             picture.add_buffer(context.create_buffer(BufferType::EncSequenceParameter(
                 EncSequenceParameter::H264(self.seq_param()),
             ))?);
+            for misc in self.rate_control_buffers() {
+                picture.add_buffer(context.create_buffer(BufferType::EncMiscParameter(misc))?);
+            }
         }
         picture.add_buffer(context.create_buffer(BufferType::EncPictureParameter(
             EncPictureParameter::H264(pic),
@@ -441,6 +523,13 @@ impl Encoder {
             let mapped = MappedCodedBuffer::new(&self.coded)?;
             for segment in mapped.segments() {
                 for nal in split_nals(segment.buf) {
+                    if is_filler(nal) {
+                        if self.filler_dropped == 0 {
+                            eprintln!("vaapi: the driver wrote filler data; dropping it");
+                        }
+                        self.filler_dropped += 1;
+                        continue;
+                    }
                     nals.push(Nal {
                         data: nal.to_vec(),
                         // One slice per picture: the slice ends it
