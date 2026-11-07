@@ -656,7 +656,9 @@ mod tests {
         assert_eq!(types, [Some(7), Some(8), Some(5)]); // SPS, PPS, IDR
     }
 
-    #[tokio::test]
+    /// On virtual time: the runtime jumps to the next timer whenever every task waits, so the
+    /// gap is exactly the ticker's period and does not depend on the machine's load.
+    #[tokio::test(start_paused = true)]
     async fn test_source_paces_timed_frames() {
         let (tx, mut rx) = broadcast::channel(30);
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -665,14 +667,14 @@ mod tests {
         start_test_source(tx, path.to_str().unwrap().to_owned());
 
         // Arrival time of the next timed frame, skipping the untimed SPS/PPS
-        async fn next_timed(rx: &mut broadcast::Receiver<EncodedFrame>) -> std::time::Instant {
+        async fn next_timed(rx: &mut broadcast::Receiver<EncodedFrame>) -> Instant {
             loop {
                 let frame = tokio::time::timeout(Duration::from_secs(2), rx.recv())
                     .await
                     .expect("source should send a frame in time")
                     .expect("channel should stay open");
                 if frame.last_in_frame {
-                    return std::time::Instant::now();
+                    return Instant::now();
                 }
             }
         }
@@ -683,11 +685,7 @@ mod tests {
         let second = next_timed(&mut rx).await;
         let third = next_timed(&mut rx).await;
 
-        let gap = third - second;
-        assert!(
-            (Duration::from_millis(20)..=Duration::from_millis(80)).contains(&gap),
-            "timed frames should be about 33 ms apart, got {gap:?}"
-        );
+        assert_eq!(third - second, H26X_FRAME_DURATION);
     }
 
     #[tokio::test]
