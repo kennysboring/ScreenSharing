@@ -43,16 +43,24 @@ pub struct TurnConfig {
 
 impl TurnConfig {
     /// From the variables' values: secret and URLs together, or nothing (`None`).
+    /// `credentials`: the systemd credentials directory, if any (see common::secret).
     pub fn load(
         secret: Option<&OsStr>,
         secret_file: Option<&OsStr>,
         urls: Option<&OsStr>,
+        credentials: Option<&OsStr>,
     ) -> Result<Option<Self>, String> {
         let secret_set = secret.is_some() || secret_file.is_some();
         match (secret_set, urls) {
             (false, None) => Ok(None),
             (true, Some(urls)) => Ok(Some(Self {
-                secret: load_named(secret, secret_file, TURN_SECRET_ENV, TURN_SECRET_FILE_ENV)?,
+                secret: load_named(
+                    secret,
+                    secret_file,
+                    TURN_SECRET_ENV,
+                    TURN_SECRET_FILE_ENV,
+                    credentials,
+                )?,
                 urls: parse_urls(urls)?,
             })),
             _ => Err(format!(
@@ -151,8 +159,17 @@ mod tests {
         );
     }
 
+    /// `TurnConfig::load` outside systemd.
+    fn load(
+        secret: Option<&OsStr>,
+        file: Option<&OsStr>,
+        urls: Option<&OsStr>,
+    ) -> Result<Option<TurnConfig>, String> {
+        TurnConfig::load(secret, file, urls, None)
+    }
+
     fn config() -> TurnConfig {
-        TurnConfig::load(
+        load(
             Some(OsStr::new(SECRET)),
             None,
             Some(OsStr::new(
@@ -191,11 +208,11 @@ mod tests {
 
     #[test]
     fn test_load_needs_both_or_neither_and_valid_urls() {
-        assert!(TurnConfig::load(None, None, None).unwrap().is_none());
+        assert!(load(None, None, None).unwrap().is_none());
         let urls = Some(OsStr::new("turn:203.0.113.7:3478"));
-        assert!(TurnConfig::load(Some(OsStr::new(SECRET)), None, None).is_err());
-        assert!(TurnConfig::load(None, None, urls).is_err());
-        assert!(TurnConfig::load(Some(OsStr::new("short")), None, urls).is_err());
+        assert!(load(Some(OsStr::new(SECRET)), None, None).is_err());
+        assert!(load(None, None, urls).is_err());
+        assert!(load(Some(OsStr::new("short")), None, urls).is_err());
         for bad in [
             "",
             "stun:203.0.113.7",
@@ -205,11 +222,11 @@ mod tests {
             "turn:a,,turn:b",
         ] {
             assert!(
-                TurnConfig::load(Some(OsStr::new(SECRET)), None, Some(OsStr::new(bad))).is_err(),
+                load(Some(OsStr::new(SECRET)), None, Some(OsStr::new(bad))).is_err(),
                 "{bad}"
             );
         }
-        let e = TurnConfig::load(Some(OsStr::new(SECRET)), None, None).unwrap_err();
+        let e = load(Some(OsStr::new(SECRET)), None, None).unwrap_err();
         assert!(!e.contains(SECRET));
     }
 

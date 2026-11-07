@@ -6,6 +6,11 @@
 //! [`ROOM_SECRET_FILE_ENV`]. The file must be a regular file (not a symlink) owned by the user,
 //! with no permission for group or others (0600 or 0400). There is no default: without a
 //! secret the server and the streamer refuse to start.
+//!
+//! Under systemd, a secret given with LoadCredential= sits in the service's credentials
+//! directory ([`CREDENTIALS_DIRECTORY_ENV`]): read-only, readable only by the service's user and
+//! root, but its files may belong to root with an ACL for the user. There the owner and
+//! permission checks are skipped; the file must still be a regular file, not a symlink.
 
 use std::{
     ffi::OsStr,
@@ -16,6 +21,9 @@ use std::{
     path::Path,
 };
 use subtle::ConstantTimeEq;
+
+/// Set by systemd for a service with credentials: the directory holding them.
+pub const CREDENTIALS_DIRECTORY_ENV: &str = "CREDENTIALS_DIRECTORY";
 
 /// Environment variable holding the secret itself.
 pub const ROOM_SECRET_ENV: &str = "SCREENSHARING_ROOM_SECRET";
@@ -73,12 +81,24 @@ pub fn from_env() -> Result<Secret, String> {
     load(
         std::env::var_os(ROOM_SECRET_ENV).as_deref(),
         std::env::var_os(ROOM_SECRET_FILE_ENV).as_deref(),
+        std::env::var_os(CREDENTIALS_DIRECTORY_ENV).as_deref(),
     )
 }
 
-/// The room secret from the two variables' values: exactly one must be set.
-pub fn load(value: Option<&OsStr>, file: Option<&OsStr>) -> Result<Secret, String> {
-    load_named(value, file, ROOM_SECRET_ENV, ROOM_SECRET_FILE_ENV)
+/// The room secret from the two variables' values: exactly one must be set. `credentials`:
+/// the value of [`CREDENTIALS_DIRECTORY_ENV`], if any.
+pub fn load(
+    value: Option<&OsStr>,
+    file: Option<&OsStr>,
+    credentials: Option<&OsStr>,
+) -> Result<Secret, String> {
+    load_named(
+        value,
+        file,
+        ROOM_SECRET_ENV,
+        ROOM_SECRET_FILE_ENV,
+        credentials,
+    )
 }
 
 /// A secret from the values of the variables named `value_env` (the secret) and `file_env` (a
@@ -88,6 +108,7 @@ pub fn load_named(
     file: Option<&OsStr>,
     value_env: &str,
     file_env: &str,
+    credentials: Option<&OsStr>,
 ) -> Result<Secret, String> {
     match (value, file) {
         (Some(_), Some(_)) => Err(format!("set only one of {value_env} and {file_env}")),
@@ -100,13 +121,29 @@ pub fn load_named(
                 .ok_or_else(|| format!("{value_env} is not valid UTF-8"))?;
             Secret::new(value.to_owned())
         }
-        (None, Some(path)) => Secret::new(read_secret_file(Path::new(path))?),
+        (None, Some(path)) => Secret::new(read_secret_file(
+            Path::new(path),
+            credentials.map(Path::new),
+        )?),
+    }
+}
+
+/// Whether `path` is a file directly in the systemd credentials directory `credentials`.
+fn in_credentials_dir(path: &Path, credentials: Option<&Path>) -> bool {
+    let (Some(credentials), Some(parent)) = (credentials, path.parent()) else {
+        return false;
+    };
+    match (credentials.canonicalize(), parent.canonicalize()) {
+        (Ok(credentials), Ok(parent)) => credentials == parent,
+        _ => false,
     }
 }
 
 /// Reads a secret file: no symlink, a regular file owned by this user, no permission for group
-/// or others. One trailing newline is removed.
-fn read_secret_file(path: &Path) -> Result<String, String> {
+/// or others (except in the systemd credentials directory, see the module docs). One trailing
+/// newline is removed.
+fn read_secret_file(path: &Path, credentials: Option<&Path>) -> Result<String, String> {
+    let from_systemd = in_credentials_dir(path, credentials);
     let shown = path.display();
     let mut file = File::options()
         .read(true)
@@ -120,12 +157,12 @@ fn read_secret_file(path: &Path) -> Result<String, String> {
         return Err(format!("room secret file {shown} is not a regular file"));
     }
     // SAFETY: geteuid has no preconditions and cannot fail
-    if meta.uid() != unsafe { libc::geteuid() } {
+    if !from_systemd && meta.uid() != unsafe { libc::geteuid() } {
         return Err(format!(
             "room secret file {shown} is not owned by this user"
         ));
     }
-    if meta.mode() & 0o077 != 0 {
+    if !from_systemd && meta.mode() & 0o077 != 0 {
         return Err(format!(
             "room secret file {shown} can be read by others (permissions {:o}): use chmod 600",
             meta.mode() & 0o777
@@ -182,7 +219,7 @@ mod tests {
         let secret = Secret::new(GOOD.to_owned()).unwrap();
         assert_eq!(format!("{secret:?}"), "Secret(<redacted>)");
         let short = "a-short-secret-value";
-        let e = load(Some(OsStr::new(short)), None).unwrap_err();
+        let e = load(Some(OsStr::new(short)), None, None).unwrap_err();
         assert!(!e.contains(short), "{e}");
     }
 
@@ -206,9 +243,19 @@ mod tests {
 
     #[test]
     fn test_load_needs_exactly_one_source() {
-        assert!(load(None, None).is_err());
-        assert!(load(Some(OsStr::new(GOOD)), Some(OsStr::new("/nonexistent"))).is_err());
-        assert_eq!(load(Some(OsStr::new(GOOD)), None).unwrap().expose(), GOOD);
+        assert!(load(None, None, None).is_err());
+        assert!(
+            load(
+                Some(OsStr::new(GOOD)),
+                Some(OsStr::new("/nonexistent")),
+                None
+            )
+            .is_err()
+        );
+        assert_eq!(
+            load(Some(OsStr::new(GOOD)), None, None).unwrap().expose(),
+            GOOD
+        );
     }
 
     #[test]
@@ -217,13 +264,42 @@ mod tests {
         let path = dir.join("secret");
         write(&path, &format!("{GOOD}\n"), 0o600);
         assert_eq!(
-            load(None, Some(path.as_os_str())).unwrap().expose(),
+            load(None, Some(path.as_os_str()), None).unwrap().expose(),
             GOOD,
             "the trailing newline is dropped"
         );
         write(&path, &format!("{GOOD}\r\n"), 0o400);
-        assert_eq!(load(None, Some(path.as_os_str())).unwrap().expose(), GOOD);
+        assert_eq!(
+            load(None, Some(path.as_os_str()), None).unwrap().expose(),
+            GOOD
+        );
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn test_systemd_credentials_skip_the_owner_and_mode_checks_only_there() {
+        let creds = temp_dir("credentials");
+        let path = creds.join("room-secret");
+        // Readable by group, as with systemd's ACL for the service user
+        write(&path, GOOD, 0o440);
+        let c = Some(creds.as_os_str());
+        assert_eq!(
+            load(None, Some(path.as_os_str()), c).unwrap().expose(),
+            GOOD
+        );
+        // The same file outside the credentials directory is refused
+        assert!(load(None, Some(path.as_os_str()), None).is_err());
+        let other = temp_dir("not-credentials");
+        assert!(
+            load(None, Some(path.as_os_str()), Some(other.as_os_str())).is_err(),
+            "another directory is not the credentials one"
+        );
+        // A symlink in the credentials directory is still refused
+        let link = creds.join("link");
+        symlink(&path, &link).unwrap();
+        assert!(load(None, Some(link.as_os_str()), c).is_err());
+        fs::remove_dir_all(creds).unwrap();
+        fs::remove_dir_all(other).unwrap();
     }
 
     #[test]
@@ -232,16 +308,19 @@ mod tests {
         let path = dir.join("secret");
         for mode in [0o644, 0o640, 0o604, 0o660] {
             write(&path, GOOD, mode);
-            let e = load(None, Some(path.as_os_str())).unwrap_err();
+            let e = load(None, Some(path.as_os_str()), None).unwrap_err();
             assert!(e.contains("chmod 600"), "{mode:o}: {e}");
             assert!(!e.contains(GOOD));
         }
         write(&path, GOOD, 0o600);
         let link = dir.join("link");
         symlink(&path, &link).unwrap();
-        assert!(load(None, Some(link.as_os_str())).is_err(), "symlink");
-        assert!(load(None, Some(dir.as_os_str())).is_err(), "directory");
-        assert!(load(None, Some(dir.join("missing").as_os_str())).is_err());
+        assert!(load(None, Some(link.as_os_str()), None).is_err(), "symlink");
+        assert!(
+            load(None, Some(dir.as_os_str()), None).is_err(),
+            "directory"
+        );
+        assert!(load(None, Some(dir.join("missing").as_os_str()), None).is_err());
         fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -20,7 +20,9 @@ use crate::{
     tls::{ACME_WEBROOT_ENV, TLS_CERT_ENV, TLS_KEY_ENV, TlsPaths, tls_paths},
     turn::{TURN_SECRET_ENV, TURN_SECRET_FILE_ENV, TURN_URLS_ENV, TurnConfig},
 };
-use common::secret::{self, ROOM_SECRET_ENV, ROOM_SECRET_FILE_ENV, Secret};
+use common::secret::{
+    self, CREDENTIALS_DIRECTORY_ENV, ROOM_SECRET_ENV, ROOM_SECRET_FILE_ENV, Secret,
+};
 use std::{
     ffi::{OsStr, OsString},
     net::SocketAddr,
@@ -59,14 +61,17 @@ impl Config {
     /// From `var`, which returns a variable's value (tests pass a map).
     pub fn load(var: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
         let get = |name: &str| var(name);
+        let credentials = get(CREDENTIALS_DIRECTORY_ENV);
         let room_secret = secret::load(
             get(ROOM_SECRET_ENV).as_deref(),
             get(ROOM_SECRET_FILE_ENV).as_deref(),
+            credentials.as_deref(),
         )?;
         let turn = TurnConfig::load(
             get(TURN_SECRET_ENV).as_deref(),
             get(TURN_SECRET_FILE_ENV).as_deref(),
             get(TURN_URLS_ENV).as_deref(),
+            credentials.as_deref(),
         )?;
         let tls = tls_paths(get(TLS_CERT_ENV).as_deref(), get(TLS_KEY_ENV).as_deref())?;
         let acme_webroot = get(ACME_WEBROOT_ENV).map(PathBuf::from);
