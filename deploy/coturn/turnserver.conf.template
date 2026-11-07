@@ -43,10 +43,12 @@ no-multicast-peers
 # 1000000 B/s = 8 Mbit/s per session; 3000000 B/s = 24 Mbit/s for all sessions together
 max-bps=1000000
 bps-capacity=3000000
-# At most 10 allocations at once; 2 per username (each viewer gets its own)
-total-quota=10
-user-quota=2
+# Allocations at once: 8 per username (each viewer gets its own; a browser opens one per TURN
+# URL and per local network interface, and 2 already failed in a local test), 40 in total.
+# The cost bound is bps-capacity above.
+total-quota=40
+user-quota=8
 
-# No admin interface; logs to syslog (they show usernames, which carry no secret, and IPs)
-no-cli
+# No admin interface: coturn 4.18 leaves the CLI off unless --cli is given (no-cli is
+# deprecated there). Logs go to syslog; they show usernames, which carry no secret, and IPs.
 syslog
