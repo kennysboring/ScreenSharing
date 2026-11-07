@@ -51,6 +51,8 @@ pub struct Session {
     pub connected_rx: Option<Receiver<()>>,
     /// The shared frame source. The session subscribes to it once the connection is up.
     pub source: FrameSource,
+    /// When the viewer joined (the offer was started), to log how long until it subscribes
+    pub joined: tokio::time::Instant,
 }
 
 impl Session {
@@ -72,6 +74,7 @@ impl Session {
                             payload_type,
                             rx,
                             self.source.clone(),
+                            self.joined,
                         );
                     }
                 } else {
@@ -107,6 +110,7 @@ fn h264_fmtp_line(level: u8) -> String {
 pub async fn make_offer(
     source: FrameSource,
 ) -> Result<(String, Session), Box<dyn std::error::Error>> {
+    let joined = tokio::time::Instant::now();
     let config = RTCConfigurationBuilder::default()
         .with_ice_servers(vec![RTCIceServer {
             urls: vec!["stun:stun.l.google.com:19302".to_owned()],
@@ -188,6 +192,7 @@ pub async fn make_offer(
         pending: Vec::new(),
         connected_rx: Some(connected_rx),
         source,
+        joined,
     };
     Ok((offer_sdp, session))
 }

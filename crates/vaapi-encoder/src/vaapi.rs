@@ -252,6 +252,21 @@ impl Encoder {
         })
     }
 
+    /// Encodes the input surface as an IDR and discards the output; returns how long it took.
+    ///
+    /// An encode after the encoder sat idle for ~1 s or more costs ~112 ms instead of ~11 ms
+    /// (measured with `capture-probe --idle-sweep`; likely the VCE powering down). Called
+    /// when a viewer is about to join an idle encoder, the cost is paid before its first frame.
+    ///
+    /// Only while nobody receives the stream: the next real frame must be an IDR, since the
+    /// P-frames after this one would refer to a picture nobody got. A pacer resuming from
+    /// idle starts with an IDR. Only `idr_pic_id` moves on.
+    pub fn warm_up(&mut self) -> Result<Duration, Error> {
+        let start = Instant::now();
+        self.encode(0, true)?;
+        Ok(start.elapsed())
+    }
+
     /// Filler data NALs dropped so far (expected 0: bit stuffing is turned off).
     pub fn filler_dropped(&self) -> u64 {
         self.filler_dropped

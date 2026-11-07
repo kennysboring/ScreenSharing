@@ -4,7 +4,7 @@ use rtc::{media::io::h26x_reader::H26xSampleReader, rtp_transceiver::PayloadType
 use std::{fs::File, io::BufReader, sync::Arc, time::Duration};
 use tokio::{
     sync::{broadcast, mpsc::Receiver},
-    time::{Interval, interval},
+    time::{Instant, Interval, interval},
 };
 use webrtc::media_stream::{
     Track,
@@ -52,6 +52,10 @@ pub const TEST_VIDEO_H264_LEVEL: u8 = 0x1f;
 /// test encoder, a PipeWire channel for the screen).
 pub type RequestKeyframe = Arc<dyn Fn() + Send + Sync>;
 
+/// How a source warms its idle encoder up for a viewer about to join (see
+/// [`FrameSource::viewer_joining`]).
+pub type WarmUp = Arc<dyn Fn() + Send + Sync>;
+
 /// Asks the frame source for an IDR. The source rate limits the requests; only a live encoder
 /// can honor them, so for the test file this does nothing.
 #[derive(Clone)]
@@ -72,6 +76,7 @@ impl KeyframeRequester {
 pub struct FrameSource {
     frames: broadcast::Sender<EncodedFrame>,
     keyframes: KeyframeRequester,
+    warm_up: Option<WarmUp>,
     h264_level: u8,
 }
 
@@ -99,7 +104,27 @@ impl FrameSource {
         Self {
             frames,
             keyframes: KeyframeRequester(request),
+            warm_up: None,
             h264_level,
+        }
+    }
+
+    /// A source whose encoder can be warmed up ([`Self::viewer_joining`]).
+    #[cfg_attr(not(feature = "screen"), allow(dead_code))]
+    pub fn with_warm_up(mut self, warm_up: WarmUp) -> Self {
+        self.warm_up = Some(warm_up);
+        self
+    }
+
+    /// A viewer joined, before its session subscribes. If nobody receives the frames, the
+    /// encoder sits idle and its next encode would cost ~110 ms (the VCE powers down after
+    /// ~1 s idle), holding up the capture: warm it up now. With receivers it is busy and
+    /// warm already, and a discarded encode would break their stream, so nothing happens.
+    pub fn viewer_joining(&self) {
+        if let Some(warm_up) = &self.warm_up
+            && self.frames.receiver_count() == 0
+        {
+            warm_up();
         }
     }
 
@@ -221,12 +246,18 @@ pub fn start_session_video(
     payload_type: PayloadType,
     mut connected_rx: Receiver<()>,
     source: FrameSource,
+    joined: Instant,
 ) {
     tokio::spawn(async move {
         match tokio::time::timeout(CONNECT_TIMEOUT, connected_rx.recv()).await {
             Ok(Some(())) => {
                 // Subscribe only now, so no frames pile up while ICE is negotiating
                 let frames_rx = source.subscribe();
+                // The warm-up at join only helps if this comes within ~1 s of it
+                println!(
+                    "video: subscribed {} ms after the viewer joined",
+                    joined.elapsed().as_millis()
+                );
                 let keyframes = source.keyframe_requester();
                 // Holding a sender here would keep the channel from ever closing
                 drop(source);
@@ -696,6 +727,37 @@ mod tests {
         assert_eq!(result, Err("write failed"));
         assert_eq!(calls, 1, "nothing is written after the first failure");
         drop(tx);
+    }
+
+    #[test]
+    fn test_viewer_joining_warms_up_only_without_receivers() {
+        let (frames, _) = broadcast::channel::<EncodedFrame>(1);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let source = FrameSource::new(frames, None, TEST_VIDEO_H264_LEVEL).with_warm_up(Arc::new(
+            move || {
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            },
+        ));
+        let count = || calls.load(std::sync::atomic::Ordering::Relaxed);
+
+        source.viewer_joining();
+        assert_eq!(count(), 1, "nobody receives: warm up");
+
+        let first = source.subscribe();
+        source.viewer_joining();
+        assert_eq!(count(), 1, "a session receives: the encoder is busy");
+
+        drop(first);
+        source.clone().viewer_joining();
+        assert_eq!(count(), 2, "the last session left: idle again");
+    }
+
+    #[test]
+    fn test_viewer_joining_without_warm_up_does_nothing() {
+        let (frames, _) = broadcast::channel::<EncodedFrame>(1);
+        // The file and VA-API test sources: nothing to warm up, nothing to fail
+        FrameSource::new(frames, None, TEST_VIDEO_H264_LEVEL).viewer_joining();
     }
 
     #[test]

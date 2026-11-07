@@ -70,6 +70,9 @@ pub enum Command {
     PortalClosed,
     /// A session asks for an IDR (it just subscribed, or its browser sent a PLI/FIR)
     Keyframe,
+    /// A viewer is joining while nobody receives: encode once and discard it, so the ~110 ms
+    /// an encode costs after ~1 s idle is paid now and not on the viewer's first frame
+    WarmUp,
 }
 
 /// Sends commands to the capture thread.
@@ -88,6 +91,10 @@ impl CaptureControl {
 
     pub fn request_keyframe(&self) {
         let _ = self.0.send(Command::Keyframe);
+    }
+
+    pub fn warm_up(&self) {
+        let _ = self.0.send(Command::WarmUp);
     }
 }
 
@@ -776,6 +783,33 @@ impl State {
         // comparing only the damaged regions, option 2) depends on the damage-rectangle run.
         if let Some(encoding) = &mut self.encoding {
             encoding.pacer.frame_arrived(pts);
+        }
+    }
+
+    /// [`Command::WarmUp`]: a discarded encode, only while the pacer is idle. Then its next
+    /// frame is an IDR, so no P-frame refers to the discarded one; once a receiver is seen
+    /// that would no longer hold, so a late request is skipped. Not counted in the encode
+    /// statistics.
+    fn warm_up(&mut self) {
+        let Some(encoding) = &self.encoding else {
+            return;
+        };
+        if !encoding.pacer.is_idle() {
+            eprintln!("capture: warm-up skipped: already encoding");
+            return;
+        }
+        let Some(Picture {
+            target: Target::Encoder(encoder),
+            ..
+        }) = &mut self.picture
+        else {
+            eprintln!("capture: warm-up skipped: no encoder yet");
+            return;
+        };
+        match encoder.warm_up() {
+            Ok(time) => eprintln!("capture: warm-up encode took {:.1} ms", ms(time)),
+            // The next real encode reports the failure and stops the capture
+            Err(e) => eprintln!("capture: warm-up encode failed: {e}"),
         }
     }
 
@@ -1544,6 +1578,7 @@ fn run(
                         encoding.pacer.request_keyframe();
                     }
                 }
+                Command::WarmUp => st.warm_up(),
             }
         }
     });

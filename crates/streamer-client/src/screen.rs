@@ -180,9 +180,11 @@ pub async fn start_screen_source(
         level / 10,
         level % 10
     );
+    let warm = control.clone();
     let request: RequestKeyframe = Arc::new(move || control.request_keyframe());
     Ok((
-        FrameSource::with_requester(frames, Some(request), level),
+        FrameSource::with_requester(frames, Some(request), level)
+            .with_warm_up(Arc::new(move || warm.warm_up())),
         capture,
     ))
 }

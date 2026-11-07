@@ -317,6 +317,8 @@ async fn serve(addr: &str, source: &FrameSource, running: &mut Running) -> ExitC
         } //.lock out
 
         if let Some(viewer_id) = joined {
+            // Before the session subscribes, while the encoder may still be idle
+            source.viewer_joining();
             let Some(offer_json) = start_session(viewer_id, &mut sessions, source).await else {
                 continue;
             };
