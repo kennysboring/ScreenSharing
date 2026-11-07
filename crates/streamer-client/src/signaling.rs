@@ -1,6 +1,6 @@
 //! Talks to the signaling server: creates the room and builds the host WebSocket request.
 
-use common::CreateRoomResponse;
+use common::{CreateRoomResponse, secret::Secret};
 use reqwest::{
     Client, StatusCode,
     header::{AUTHORIZATION, HeaderValue},
@@ -32,8 +32,18 @@ pub fn build_ws_request(addr: &str, room: &CreateRoomResponse) -> Result<Request
     Ok(request)
 }
 
-pub async fn create_room(client: &Client, url: &str) -> Result<CreateRoomResponse, String> {
-    let response = match client.post(url).send().await {
+/// Creates a room, authenticated with the room secret (reqwest marks the header sensitive).
+pub async fn create_room(
+    client: &Client,
+    url: &str,
+    room_secret: &Secret,
+) -> Result<CreateRoomResponse, String> {
+    let response = match client
+        .post(url)
+        .bearer_auth(room_secret.expose())
+        .send()
+        .await
+    {
         Ok(response) => response,
         Err(e) => return Err(format!("Server is not responding. Error: {e}")),
     };
@@ -44,6 +54,11 @@ pub async fn create_room(client: &Client, url: &str) -> Result<CreateRoomRespons
             .await
             .map_err(|e| format!("Error: {e}")),
         StatusCode::SERVICE_UNAVAILABLE => Err("all rooms are full, try again later".to_string()),
+        StatusCode::UNAUTHORIZED => Err(
+            "the server refused the room secret (401): check SCREENSHARING_ROOM_SECRET or \
+             SCREENSHARING_ROOM_SECRET_FILE"
+                .to_string(),
+        ),
         other_status => Err(format!("Error: unexpected status: {other_status}")),
     }
 }
@@ -138,26 +153,63 @@ mod tests {
         status_line: &'static str,
         content_type: &'static str,
         body: &'static str,
-    ) -> (String, tokio::task::JoinHandle<()>) {
+    ) -> (String, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("should bind mock server");
         let addr = listener.local_addr().expect("should get local address");
         let url = format!("http://{addr}/rooms");
 
+        // Returns the request it received (its head is enough for the tests)
         let handle = tokio::spawn(async move {
+            let mut request = String::new();
             if let Ok((mut socket, _)) = listener.accept().await {
-                let mut buf = [0u8; 1024];
-                let _ = socket.read(&mut buf).await;
+                let mut buf = [0u8; 4096];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                request = String::from_utf8_lossy(&buf[..n]).into_owned();
                 let response = format!(
                     "HTTP/1.1 {status_line}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
                 );
                 let _ = socket.write_all(response.as_bytes()).await;
             }
+            request
         });
 
         (url, handle)
+    }
+
+    const SECRET: &str = "test-room-secret-0123456789abcdefghij";
+
+    fn secret() -> Secret {
+        Secret::new(SECRET.to_owned()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_create_room_sends_the_secret_as_bearer() {
+        let (url, handle) = spawn_mock_http_server(
+            "200 OK",
+            "application/json",
+            r#"{"roomId":"room-123","hostToken":"token-456"}"#,
+        )
+        .await;
+        let client = Client::new();
+        assert!(create_room(&client, &url, &secret()).await.is_ok());
+        let request = handle.await.unwrap().to_ascii_lowercase();
+        assert!(request.starts_with("post /rooms "), "{request}");
+        assert!(
+            request.contains(&format!("authorization: bearer {SECRET}")),
+            "{request}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_create_room_refused_secret_401() {
+        let (url, _handle) = spawn_mock_http_server("401 Unauthorized", "text/plain", "").await;
+        let client = Client::new();
+        let e = create_room(&client, &url, &secret()).await.unwrap_err();
+        assert!(e.contains("refused the room secret"), "{e}");
+        assert!(!e.contains(SECRET));
     }
 
     #[tokio::test]
@@ -170,7 +222,7 @@ mod tests {
         .await;
 
         let client = Client::new();
-        let result = create_room(&client, &url).await;
+        let result = create_room(&client, &url, &secret()).await;
 
         assert_eq!(
             result.unwrap(),
@@ -187,7 +239,7 @@ mod tests {
             spawn_mock_http_server("503 Service Unavailable", "text/plain", "").await;
 
         let client = Client::new();
-        let result = create_room(&client, &url).await;
+        let result = create_room(&client, &url, &secret()).await;
 
         assert_eq!(result.unwrap_err(), "all rooms are full, try again later");
     }
@@ -197,7 +249,7 @@ mod tests {
         let (url, _handle) = spawn_mock_http_server("404 Not Found", "text/plain", "").await;
 
         let client = Client::new();
-        let result = create_room(&client, &url).await;
+        let result = create_room(&client, &url, &secret()).await;
 
         assert_eq!(
             result.unwrap_err(),
@@ -211,7 +263,7 @@ mod tests {
             spawn_mock_http_server("200 OK", "application/json", "not-valid-json").await;
 
         let client = Client::new();
-        let result = create_room(&client, &url).await;
+        let result = create_room(&client, &url, &secret()).await;
 
         assert!(result.is_err());
         assert!(result.unwrap_err().starts_with("Error: "));
@@ -221,7 +273,7 @@ mod tests {
     async fn test_create_room_connection_failure() {
         let client = Client::new();
         // Connect to a port that nothing is listening on
-        let result = create_room(&client, "http://127.0.0.1:1/rooms").await;
+        let result = create_room(&client, "http://127.0.0.1:1/rooms", &secret()).await;
 
         assert!(result.is_err());
         assert!(

@@ -9,6 +9,7 @@ mod send_pacer;
 mod signaling;
 mod video;
 
+use common::secret::Secret;
 use common::{HostToServer, ServerToHost, SignalMessage, ViewerId};
 use futures_util::{SinkExt, StreamExt};
 use panel::{Panel, Phase, SharedPanel, apply_server_message, run_panel};
@@ -293,6 +294,15 @@ async fn main() -> ExitCode {
         eprintln!("{msg}");
         return ExitCode::FAILURE;
     }
+    // Checked before the source starts, so a missing secret does not open the portal dialog.
+    // Never printed.
+    let room_secret = match common::secret::from_env() {
+        Ok(secret) => secret,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // Started first so a source that cannot run (a VA-API error, the wrong kernel, a cancelled
     // portal dialog) stops the program before a room is created. No session listens yet, so
@@ -306,7 +316,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let code = serve(&options.addr, &source, &mut running).await;
+    let code = serve(&options.addr, &room_secret, &source, &mut running).await;
     // Every way out (Ctrl+C, the server closing, an error) stops the capture and closes the
     // portal session, so the compositor stops sharing
     running.stop().await;
@@ -315,7 +325,12 @@ async fn main() -> ExitCode {
 
 /// Creates the room and serves viewers until the server closes, Ctrl+C, or the screen capture
 /// ends on its own (an error exit).
-async fn serve(addr: &str, source: &FrameSource, running: &mut Running) -> ExitCode {
+async fn serve(
+    addr: &str,
+    room_secret: &Secret,
+    source: &FrameSource,
+    running: &mut Running,
+) -> ExitCode {
     let panel: SharedPanel = Arc::new(Mutex::new(Panel {
         phase: Phase::Creating,
         viewers: HashSet::new(),
@@ -326,7 +341,7 @@ async fn serve(addr: &str, source: &FrameSource, running: &mut Running) -> ExitC
 
     let client = Client::new();
 
-    let room = match create_room(&client, &http_url).await {
+    let room = match create_room(&client, &http_url, room_secret).await {
         Ok(room) => {
             println!("http://{addr}/room/{}", room.room_id);
             room

@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+pub mod secret;
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[serde(
     tag = "type",

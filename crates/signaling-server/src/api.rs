@@ -1,9 +1,14 @@
 //! Plain HTTP routes: health check, room creation and the viewer page.
 
 use crate::rooms::{Room, SharedState};
-use axum::{Json, extract::State, http::StatusCode, response::Html};
-use common::CreateRoomResponse;
-use std::{collections::HashMap, time::Instant};
+use axum::{
+    Extension, Json,
+    extract::State,
+    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
+    response::Html,
+};
+use common::{CreateRoomResponse, secret::Secret};
+use std::{collections::HashMap, sync::Arc, time::Instant};
 use uuid::Uuid;
 
 const MAX_ROOMS: usize = 10;
@@ -12,9 +17,24 @@ pub async fn health_check() -> &'static str {
     "alive"
 }
 
+/// The `Authorization: Bearer <value>` value, if the header is exactly that.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+}
+
+/// Creates a room, only for a client that sends the room secret.
 pub async fn create_room(
     State(state): State<SharedState>,
+    Extension(secret): Extension<Arc<Secret>>,
+    headers: HeaderMap,
 ) -> Result<Json<CreateRoomResponse>, StatusCode> {
+    if !bearer(&headers).is_some_and(|value| secret.matches(value)) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
     let room_id: String = Uuid::new_v4().to_string();
     let host_token: Uuid = Uuid::new_v4();
 
@@ -48,4 +68,77 @@ pub async fn create_room(
 
 pub async fn get_html() -> Html<&'static str> {
     Html(include_str!("../static/index.html"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rooms::AllRooms;
+    use axum::http::HeaderValue;
+    use std::sync::Mutex;
+
+    const SECRET: &str = "test-room-secret-0123456789abcdefghij";
+
+    fn setup() -> (SharedState, Arc<Secret>) {
+        let state: SharedState = Arc::new(Mutex::new(AllRooms(HashMap::new())));
+        let secret = Arc::new(Secret::new(SECRET.to_owned()).unwrap());
+        (state, secret)
+    }
+
+    fn headers(authorization: Option<&str>) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        if let Some(value) = authorization {
+            headers.insert(AUTHORIZATION, HeaderValue::from_str(value).unwrap());
+        }
+        headers
+    }
+
+    async fn create(state: &SharedState, secret: &Arc<Secret>, auth: Option<&str>) -> StatusCode {
+        match create_room(
+            State(Arc::clone(state)),
+            Extension(Arc::clone(secret)),
+            headers(auth),
+        )
+        .await
+        {
+            Ok(_) => StatusCode::OK,
+            Err(status) => status,
+        }
+    }
+
+    fn rooms(state: &SharedState) -> usize {
+        state.lock().unwrap().0.len()
+    }
+
+    #[tokio::test]
+    async fn test_create_room_accepts_the_secret() {
+        let (state, secret) = setup();
+        let auth = format!("Bearer {SECRET}");
+        assert_eq!(create(&state, &secret, Some(&auth)).await, StatusCode::OK);
+        assert_eq!(rooms(&state), 1);
+    }
+
+    #[tokio::test]
+    async fn test_create_room_refuses_without_the_secret() {
+        let (state, secret) = setup();
+        let wrong = format!("Bearer {SECRET}x");
+        let lowercase = format!("bearer {SECRET}");
+        let no_scheme = SECRET.to_owned();
+        for auth in [
+            None,
+            Some(""),
+            Some("Bearer "),
+            Some(wrong.as_str()),
+            Some(lowercase.as_str()),
+            Some(no_scheme.as_str()),
+            Some("Bearer test-room-secret"),
+        ] {
+            assert_eq!(
+                create(&state, &secret, auth).await,
+                StatusCode::UNAUTHORIZED,
+                "{auth:?}"
+            );
+        }
+        assert_eq!(rooms(&state), 0, "a refused request creates nothing");
+    }
 }

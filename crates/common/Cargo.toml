@@ -5,6 +5,10 @@ edition = "2024"
 
 [dependencies]
 serde = { workspace = true }
+# Constant-time comparison of the room secret
+subtle = "2.6"
+# O_NOFOLLOW and geteuid for the room secret file
+libc = "0.2"
 
 [dev-dependencies]
 serde_json = { workspace = true }

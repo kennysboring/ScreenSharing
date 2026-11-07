@@ -4,7 +4,7 @@ mod rooms;
 mod viewer;
 
 use axum::{
-    Router,
+    Extension, Router,
     routing::{get, post},
 };
 use rooms::{AllRooms, SharedState, sweep_expired_rooms};
@@ -14,7 +14,15 @@ use std::{
 };
 
 #[tokio::main]
-async fn main() {
+async fn main() -> std::process::ExitCode {
+    // Required: without it anyone could create rooms. Never printed.
+    let room_secret = match common::secret::from_env() {
+        Ok(secret) => Arc::new(secret),
+        Err(e) => {
+            eprintln!("signaling-server: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
     let mutex: SharedState = Arc::new(Mutex::new(AllRooms(HashMap::new())));
 
     tokio::spawn(sweep_expired_rooms(Arc::clone(&mutex)));
@@ -25,9 +33,11 @@ async fn main() {
         .route("/room/{room_id}", get(api::get_html))
         .route("/ws/host/{room_id}", get(host::ws_host))
         .route("/ws/viewer/{room_id}", get(viewer::ws_viewer))
+        .layer(Extension(room_secret))
         .with_state(mutex);
 
     let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
 
     axum::serve(listener, app).await.unwrap();
+    std::process::ExitCode::SUCCESS
 }
