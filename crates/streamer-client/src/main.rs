@@ -13,7 +13,7 @@ mod video;
 use common::secret::Secret;
 use common::{HostToServer, ServerToHost, SignalMessage, ViewerId};
 use futures_util::{SinkExt, StreamExt};
-use panel::{Panel, Phase, SharedPanel, apply_server_message, run_panel};
+use panel::{PANEL_URL, Panel, Phase, SharedPanel, apply_server_message, run_panel};
 use peer::{Session, make_offer};
 use signaling::{ServerAddr, build_ws_request, connect_host, create_room, http_client};
 use std::{
@@ -23,7 +23,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::broadcast;
-use tokio_tungstenite::tungstenite::{Error::Http, Message};
+use tokio_tungstenite::tungstenite::Message;
 use video::{EncodedFrame, FrameSource, TEST_VIDEO_H264_LEVEL, TEST_VIDEO_PATH, start_test_source};
 use webrtc::peer_connection::RTCIceCandidateInit;
 
@@ -360,7 +360,9 @@ async fn serve(
 
     let room = match create_room(&client, &server.rooms_url(), room_secret).await {
         Ok(room) => {
-            println!("{}", server.room_link(&room.room_id));
+            // The link holds the room id, the only key to the room: shown on the local panel,
+            // never written to the terminal or a log
+            println!("room created; the viewer link is on the local panel: {PANEL_URL}");
             room
         }
         Err(e) => {
@@ -379,15 +381,8 @@ async fn serve(
 
     let ws_stream = match connect_host(request, tls.as_ref()).await {
         Ok(stream) => stream,
-        Err(Http(resp)) => {
-            eprintln!(
-                "Server rejected the WebSocket handshake. HTTP status: {}",
-                resp.status()
-            );
-            return ExitCode::FAILURE;
-        }
         Err(e) => {
-            eprintln!("Error: {e}");
+            eprintln!("{}", signaling::connect_error(&e));
             return ExitCode::FAILURE;
         }
     };
@@ -517,8 +512,9 @@ async fn start_session(
 ) -> Option<String> {
     let (sdp, session) = match make_offer(source.clone()).await {
         Ok(pair) => pair,
-        Err(e) => {
-            eprintln!("Error: {e}");
+        // Not printed: WebRTC errors can quote the SDP
+        Err(_) => {
+            eprintln!("could not create the offer for a viewer");
             return None;
         }
     };

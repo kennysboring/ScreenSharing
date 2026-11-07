@@ -39,13 +39,17 @@ pub struct Panel {
 
 pub type SharedPanel = Arc<Mutex<Panel>>;
 
+/// Only on this machine: the panel shows the viewer link, which holds the room id.
+const PANEL_ADDR: &str = "127.0.0.1:8787";
+pub const PANEL_URL: &str = "http://127.0.0.1:8787";
+
 pub async fn run_panel(panel: SharedPanel) {
     let app = Router::new()
         .route("/api/status", get(panel_status))
         .route("/", get(panel_page))
         .with_state(panel);
 
-    let listener = match tokio::net::TcpListener::bind("127.0.0.1:8787").await {
+    let listener = match tokio::net::TcpListener::bind(PANEL_ADDR).await {
         Ok(l) => l,
         Err(e) => {
             eprintln!("Error: could not bind the port: {e}");

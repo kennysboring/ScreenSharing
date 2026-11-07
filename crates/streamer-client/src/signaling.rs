@@ -122,6 +122,19 @@ pub async fn connect_host(
         .map(|(stream, _)| stream)
 }
 
+/// A failed host WebSocket connection, for the terminal. tungstenite's "unable to connect"
+/// carries the whole URL, which holds the room id: that case gets a fixed message.
+pub fn connect_error(e: &tungstenite::Error) -> String {
+    match e {
+        tungstenite::Error::Url(_) => "could not connect to the signaling server".to_owned(),
+        tungstenite::Error::Http(response) => format!(
+            "Server rejected the WebSocket handshake. HTTP status: {}",
+            response.status()
+        ),
+        other => format!("WebSocket connection failed: {other}"),
+    }
+}
+
 pub fn build_ws_request(server: &ServerAddr, room: &CreateRoomResponse) -> Result<Request, String> {
     let mut request = server
         .ws_host_url(&room.room_id)
@@ -179,6 +192,17 @@ mod tests {
 
     fn addr(text: &str) -> ServerAddr {
         ServerAddr::parse(text).expect("valid address")
+    }
+
+    #[test]
+    fn test_connect_error_never_shows_the_url() {
+        use tungstenite::error::UrlError;
+        let e = tungstenite::Error::Url(UrlError::UnableToConnect(
+            "wss://203.0.113.7/ws/host/room-abc-123".to_owned(),
+        ));
+        assert!(e.to_string().contains("room-abc-123"), "the raw error does");
+        let text = connect_error(&e);
+        assert!(!text.contains("room-abc-123"), "{text}");
     }
 
     #[test]

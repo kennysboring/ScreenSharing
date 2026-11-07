@@ -95,7 +95,8 @@ impl Session {
                     let _ = self.pc.add_ice_candidate(candidate).await;
                 }
             }
-            Err(e) => println!("failed to apply the answer: {e}"),
+            // Not printed: parse errors can quote the answer's SDP (the viewer's candidates)
+            Err(_) => println!("failed to apply the viewer's answer"),
         }
     }
 
