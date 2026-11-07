@@ -86,11 +86,21 @@ pub enum ServerToViewer {
     HostUnavailable,
 }
 
-#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+/// `host_token` is a secret: Debug shows it as `<redacted>`.
+#[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateRoomResponse {
     pub room_id: String,
     pub host_token: String,
+}
+
+impl std::fmt::Debug for CreateRoomResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateRoomResponse")
+            .field("room_id", &self.room_id)
+            .field("host_token", &"<redacted>")
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -527,6 +537,21 @@ mod tests {
         let json = r#"{"type":"hostUnavailable","reason":"host disconnected"}"#;
         let deserialized: ServerToViewer = serde_json::from_str(json).unwrap();
         assert_eq!(deserialized, ServerToViewer::HostUnavailable);
+    }
+
+    #[test]
+    fn test_create_room_response_debug_hides_the_token() {
+        let response = CreateRoomResponse {
+            room_id: "room-abc-123".to_string(),
+            host_token: "secret-token-456".to_string(),
+        };
+        for text in [format!("{response:?}"), format!("{response:#?}")] {
+            assert!(!text.contains("secret-token-456"), "{text}");
+            assert!(
+                text.contains("<redacted>") && text.contains("room-abc-123"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

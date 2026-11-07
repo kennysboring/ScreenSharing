@@ -20,8 +20,10 @@ pub fn build_ws_request(addr: &str, room: &CreateRoomResponse) -> Result<Request
         .into_client_request()
         .map_err(|e| format!("Failed to create WebSocket request: {e}"))?;
 
-    let authorization_value = HeaderValue::from_str(&format!("Bearer {}", room.host_token))
+    let mut authorization_value = HeaderValue::from_str(&format!("Bearer {}", room.host_token))
         .map_err(|_| "Invalid Authorization: Bearer <token>".to_string())?;
+    // Debug of the request then shows the header as "Sensitive", not the token
+    authorization_value.set_sensitive(true);
 
     request
         .headers_mut()
@@ -88,6 +90,18 @@ mod tests {
             req.headers().get(AUTHORIZATION),
             Some(&HeaderValue::from_static("Bearer token-xyz-456"))
         );
+    }
+
+    #[test]
+    fn test_build_ws_request_debug_hides_the_token() {
+        let room = CreateRoomResponse {
+            room_id: "room-abc-123".to_string(),
+            host_token: "token-xyz-456".to_string(),
+        };
+        let req = build_ws_request("127.0.0.1:3000", &room).expect("should build ws request");
+        assert!(req.headers()[AUTHORIZATION].is_sensitive());
+        let text = format!("{req:?}");
+        assert!(!text.contains("token-xyz-456"), "{text}");
     }
 
     #[test]
