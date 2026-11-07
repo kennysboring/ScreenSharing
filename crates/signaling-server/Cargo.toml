@@ -10,5 +10,13 @@ tokio = { workspace = true }
 uuid = { workspace = true }
 futures-util = { workspace = true }
 serde_json  = { workspace = true }
-# The HTTP server: custom connection acceptor (per-IP limit) and header read timeout; TLS later
-axum-server = { version = "0.9", default-features = false }
+# The HTTP server: custom connection acceptor (per-IP limit), header read timeout, and TLS
+# without axum-server's default provider (aws-lc): the config is built with ring in tls.rs
+axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+
+[dev-dependencies]
+# Test certificates, a TLS client, and calling the routers directly
+rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tower = { version = "0.5", features = ["util"] }
