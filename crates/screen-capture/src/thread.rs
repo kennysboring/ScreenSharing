@@ -121,6 +121,18 @@ pub struct CaptureOptions {
     /// write one PNG (a new file, checked like `dump_frame`) with them outlined
     #[cfg(feature = "diagnostics")]
     pub show_damage: Option<PathBuf>,
+    /// Diagnostics: read the tearing pattern from every captured DMA-BUF (after its implicit
+    /// fence) and report torn, repeated and skipped frames and the latency against this
+    /// generator log (`n,commit_ns`)
+    #[cfg(feature = "diagnostics")]
+    pub check_pattern: Option<PathBuf>,
+    /// Diagnostics: write one line per captured picture (N, pts, verdict, fence) to this new
+    /// file at the end (with `check_pattern`)
+    #[cfg(feature = "diagnostics")]
+    pub pattern_frames: Option<PathBuf>,
+    /// Diagnostics: count intervals between consecutive captured frames' pts (no readback)
+    #[cfg(feature = "diagnostics")]
+    pub count_pts_gaps: bool,
 }
 
 /// Statistics every second, nothing else: callers set what they need and fill the rest with
@@ -136,6 +148,12 @@ impl Default for CaptureOptions {
             count_identical: false,
             #[cfg(feature = "diagnostics")]
             show_damage: None,
+            #[cfg(feature = "diagnostics")]
+            check_pattern: None,
+            #[cfg(feature = "diagnostics")]
+            pattern_frames: None,
+            #[cfg(feature = "diagnostics")]
+            count_pts_gaps: false,
         }
     }
 }
@@ -313,6 +331,43 @@ struct DamageView {
 #[cfg(feature = "diagnostics")]
 const DAMAGE_FRAMES_TO_PRINT: u32 = 5;
 
+/// DMA_BUF_IOCTL_SYNC (`_IOW('b', 0, struct dma_buf_sync)`) and its flags.
+#[cfg(feature = "diagnostics")]
+const DMA_BUF_IOCTL_SYNC: libc::c_ulong = 0x4008_6200;
+#[cfg(feature = "diagnostics")]
+const DMA_BUF_SYNC_READ: u64 = 1;
+#[cfg(feature = "diagnostics")]
+const DMA_BUF_SYNC_END: u64 = 1 << 2;
+
+#[cfg(feature = "diagnostics")]
+#[repr(C)]
+struct DmaBufSync {
+    flags: u64,
+}
+
+#[cfg(feature = "diagnostics")]
+const LOCATE_BACKOFF_MIN: Duration = Duration::from_millis(200);
+#[cfg(feature = "diagnostics")]
+const LOCATE_BACKOFF_MAX: Duration = Duration::from_secs(2);
+
+/// Diagnostics: the tearing pattern read from the captured DMA-BUFs.
+#[cfg(feature = "diagnostics")]
+struct PatternCapture {
+    log: PathBuf,
+    checker: crate::pattern_check::PatternChecker,
+    last_locate: Option<Instant>,
+    /// Wait before the next search: doubles after each failed one (a search reads the whole
+    /// picture and is slow), back to the minimum once the pattern is found
+    locate_backoff: Duration,
+    /// Buffers whose implicit (write) fence had not signalled yet when they reached us,
+    /// checked without waiting before the VPP
+    window_fence_pending: u64,
+    frames_csv: Option<PathBuf>,
+    window_readback: Duration,
+    window_reads: u32,
+    errors: u64,
+}
+
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
 }
@@ -333,6 +388,10 @@ struct State {
     identical: Option<Identical>,
     #[cfg(feature = "diagnostics")]
     damage_view: Option<DamageView>,
+    #[cfg(feature = "diagnostics")]
+    pattern: Option<PatternCapture>,
+    #[cfg(feature = "diagnostics")]
+    pts_gaps: Option<crate::pts_gaps::PtsGaps>,
 }
 
 /// What a dequeued buffer holds.
@@ -359,6 +418,9 @@ struct Converted {
     /// Diagnostics: the frame's damage rectangles
     #[cfg(feature = "diagnostics")]
     regions: Vec<Rect>,
+    /// Diagnostics: the buffer's fd and layout, to read it on the CPU
+    #[cfg(feature = "diagnostics")]
+    dmabuf: (RawFd, DmaBufLayout),
 }
 
 /// Reads the first (only) data plane and the metadata of a dequeued buffer, checking
@@ -455,6 +517,29 @@ unsafe fn read_buffer(buffer: *mut pw::sys::pw_buffer) -> Result<Incoming, Strin
         regions,
         header_pts,
     })
+}
+
+/// Diagnostics: whether the buffer's implicit write fence is still pending, without waiting
+/// (`poll` with a zero timeout). `None` if the buffer has no usable DMA-BUF fd.
+///
+/// # Safety
+/// As [`read_buffer`].
+#[cfg(feature = "diagnostics")]
+unsafe fn peek_fence(buffer: *mut pw::sys::pw_buffer) -> Option<bool> {
+    // SAFETY: the caller guarantees `buffer` is a live dequeued pw_buffer; pointers are checked
+    let spa_buffer = unsafe { (*buffer).buffer.as_ref() }?;
+    if spa_buffer.n_datas < 1 || spa_buffer.datas.is_null() {
+        return None;
+    }
+    let data = unsafe { &*spa_buffer.datas };
+    let fd = RawFd::try_from(data.fd).ok().filter(|fd| *fd >= 0)?;
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one valid pollfd; the fd stays open while the buffer is dequeued
+    Some(unsafe { libc::poll(&mut pfd, 1, 0) } <= 0)
 }
 
 /// Imports a PipeWire DMA-BUF as a VA surface, with its own copy of the fd.
@@ -610,6 +695,8 @@ impl State {
                 .as_deref()
                 .map(|r| damage::valid_regions(r).to_vec())
                 .unwrap_or_default(),
+            #[cfg(feature = "diagnostics")]
+            dmabuf: (fd, layout),
         }))
     }
 
@@ -756,6 +843,95 @@ impl State {
         Ok(())
     }
 
+    /// Diagnostics: reads the tearing pattern from the frame's DMA-BUF. The buffer is still
+    /// dequeued. `poll(POLLIN)` waits for its implicit write fence (DMA_BUF_IOCTL_SYNC only
+    /// handles cache coherency), then the mapping is read between SYNC_START and SYNC_END.
+    #[cfg(feature = "diagnostics")]
+    fn check_pattern(&mut self, converted: &Converted, fence_before_vpp: Option<bool>) {
+        let Some(p) = self.pattern.as_mut() else {
+            return;
+        };
+        p.window_fence_pending += u64::from(fence_before_vpp == Some(true));
+        let start = Instant::now();
+        let (fd, l) = converted.dmabuf;
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // The VPP has already read the buffer (and synced), so its write fence is signalled by
+        // now: this returns at once; it only guards the CPU read
+        // SAFETY: `pfd` is one valid pollfd; the fd stays open while the buffer is dequeued
+        unsafe { libc::poll(&mut pfd, 1, 200) };
+        let len = l.size as usize;
+        // SAFETY: a read-only shared mapping of the dma-buf, unmapped below
+        let ptr = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            p.errors += 1;
+            if p.errors == 1 {
+                eprintln!(
+                    "capture: cannot map the DMA-BUF: {}",
+                    io::Error::last_os_error()
+                );
+            }
+            return;
+        }
+        let sync = |flags: u64| {
+            // SAFETY: DMA_BUF_IOCTL_SYNC takes a pointer to a dma_buf_sync
+            unsafe { libc::ioctl(fd, DMA_BUF_IOCTL_SYNC as _, &DmaBufSync { flags }) }
+        };
+        if sync(DMA_BUF_SYNC_READ) != 0 {
+            p.errors += 1;
+        }
+        // SAFETY: the mapping is `len` bytes and lives until the munmap below
+        let data = unsafe { std::slice::from_raw_parts(ptr as *const u8, len) };
+        let (w, h, stride, offset) = (l.width, l.height, l.stride as usize, l.offset as usize);
+        let at = |data: &[u8], base: usize, x: u32, y: u32| {
+            (x < w && y < h)
+                .then(|| {
+                    data.get(base + y as usize * stride + x as usize * 4 + 1)
+                        .copied()
+                })
+                .flatten()
+        };
+        if p.checker.needs_locate()
+            && p.last_locate
+                .is_none_or(|t| t.elapsed() >= p.locate_backoff)
+        {
+            p.last_locate = Some(Instant::now());
+            // The search reads much of the picture: from RAM, not the device mapping
+            let end = (offset + stride * h as usize).min(len);
+            let copy = data[offset.min(end)..end].to_vec();
+            p.checker.locate(&|x, y| at(&copy, 0, x, y), w, h);
+            p.locate_backoff = if p.checker.needs_locate() {
+                (p.locate_backoff * 2).min(LOCATE_BACKOFF_MAX)
+            } else {
+                LOCATE_BACKOFF_MIN
+            };
+        }
+        let pts_ns = converted.header_pts.and_then(|ns| u64::try_from(ns).ok());
+        p.checker.check(
+            &|x, y| at(data, offset, x, y),
+            pts_ns,
+            None,
+            fence_before_vpp,
+        );
+        sync(DMA_BUF_SYNC_READ | DMA_BUF_SYNC_END);
+        // SAFETY: `ptr` and `len` come from the mmap above; `data` is not used after this
+        unsafe { libc::munmap(ptr, len) };
+        p.window_readback += start.elapsed();
+        p.window_reads += 1;
+    }
+
     /// Diagnostics: records the frame's damage rectangles (and prints a few).
     #[cfg(feature = "diagnostics")]
     fn record_damage(&mut self, regions: &[Rect]) {
@@ -870,6 +1046,27 @@ impl State {
                 i.window_changed
             );
             i.reset_window();
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(p) = &mut self.pattern {
+            let readback = if p.window_reads > 0 {
+                ms(p.window_readback) / f64::from(p.window_reads)
+            } else {
+                0.0
+            };
+            eprintln!(
+                "capture:   pattern: {} | fence pending before the VPP {} | readback avg \
+                 {readback:.2} ms",
+                p.checker.take_window(),
+                p.window_fence_pending
+            );
+            p.window_fence_pending = 0;
+            p.window_readback = Duration::ZERO;
+            p.window_reads = 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(gaps) = &mut self.pts_gaps {
+            eprintln!("capture:   {}", gaps.take_window());
         }
     }
 
@@ -1004,6 +1201,32 @@ impl State {
                 );
             }
         }
+        #[cfg(feature = "diagnostics")]
+        if let Some(p) = &self.pattern {
+            let commits = match crate::pattern_check::load_commit_log(&p.log) {
+                Ok(commits) => Some(commits),
+                Err(e) => {
+                    eprintln!("capture: pattern log {}: {e}", p.log.display());
+                    None
+                }
+            };
+            for line in p.checker.report(commits.as_ref()) {
+                eprintln!("capture: pattern {line}");
+            }
+            eprintln!("capture: pattern read errors {}", p.errors);
+            if let Some(path) = &p.frames_csv {
+                match p.checker.write_records(path) {
+                    Ok(()) => eprintln!("capture: pattern frames written to {}", path.display()),
+                    Err(e) => eprintln!("capture: pattern frames {}: {e}", path.display()),
+                }
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        if let Some(gaps) = &self.pts_gaps {
+            for line in gaps.report() {
+                eprintln!("capture: pts {line}");
+            }
+        }
     }
 }
 
@@ -1121,6 +1344,20 @@ fn run(
         #[cfg(feature = "diagnostics")]
         identical: options.count_identical.then(Identical::default),
         #[cfg(feature = "diagnostics")]
+        pattern: options.check_pattern.map(|log| PatternCapture {
+            log,
+            checker: crate::pattern_check::PatternChecker::new(),
+            last_locate: None,
+            locate_backoff: LOCATE_BACKOFF_MIN,
+            window_fence_pending: 0,
+            frames_csv: options.pattern_frames,
+            window_readback: Duration::ZERO,
+            window_reads: 0,
+            errors: 0,
+        }),
+        #[cfg(feature = "diagnostics")]
+        pts_gaps: options.count_pts_gaps.then(crate::pts_gaps::PtsGaps::new),
+        #[cfg(feature = "diagnostics")]
         damage_view: options.show_damage.map(|png| DamageView {
             png: Some(png),
             printed: 0,
@@ -1209,12 +1446,28 @@ fn run(
                 {
                     let mut st = state.borrow_mut();
                     st.stats.superseded += superseded;
+                    // Diagnostics: is the implicit fence still pending as the buffer reaches
+                    // us? Checked without waiting, so the VPP below runs as in production
+                    #[cfg(feature = "diagnostics")]
+                    let fence_before_vpp = if st.pattern.is_some() {
+                        // SAFETY: `newest` is dequeued and only queued back after this
+                        unsafe { peek_fence(newest) }
+                    } else {
+                        None
+                    };
                     // SAFETY: `newest` is dequeued and only queued back after this
                     match unsafe { st.convert(newest) } {
                         Ok(Some(converted)) => {
                             st.frame_arrived(&converted);
                             #[cfg(feature = "diagnostics")]
                             {
+                                if let (Some(gaps), Some(pts)) = (
+                                    st.pts_gaps.as_mut(),
+                                    converted.header_pts.and_then(|ns| u64::try_from(ns).ok()),
+                                ) {
+                                    gaps.add(pts);
+                                }
+                                st.check_pattern(&converted, fence_before_vpp);
                                 st.record_damage(&converted.regions);
                                 if let Err(e) = st.check_identical(converted.damage) {
                                     stop(&mut st, StopReason::Failed(e));

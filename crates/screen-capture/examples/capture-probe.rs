@@ -13,7 +13,17 @@
 //! - `--count-identical N`: N seconds reading every frame back after the VPP, counting frames
 //!   identical to the previous one;
 //! - `--show-damage /path/outside/git/damage.png`: prints the damage rectangles of a few frames,
-//!   counts the distinct ones, and writes one frame with them outlined.
+//!   counts the distinct ones, and writes one frame with them outlined;
+//! - `--check-pattern GEN.csv`: reads the tearing pattern (spikes/tearing-pattern) from every
+//!   captured DMA-BUF and reports torn, repeated and skipped frames and the latency against the
+//!   generator's log;
+//! - `--verify-h264 FILE.h264 [--pattern-log GEN.csv]`: no capture, no GPU. Decodes a file
+//!   written by `--encode` with ffmpeg on the CPU and checks the same pattern in every frame
+//!   (pts and publish times come from FILE.h264.pts.csv);
+//! - `--frames-csv FILE.csv` (with `--check-pattern` or `--verify-h264`): one line per picture
+//!   (N, pts, publish time, verdict, fence pending before the VPP) written to a new file;
+//! - `--pts-gaps`: counts intervals between consecutive captured frames' pts, without reading
+//!   the buffers (to compare runs with and without `--check-pattern`).
 
 use screen_capture::{
     dump, portal,
@@ -46,6 +56,16 @@ struct Args {
     show_damage: Option<PathBuf>,
     encode: Option<PathBuf>,
     viewer: (Duration, Duration),
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    check_pattern: Option<PathBuf>,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    verify_h264: Option<PathBuf>,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pattern_log: Option<PathBuf>,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    frames_csv: Option<PathBuf>,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pts_gaps: bool,
 }
 
 fn positive(value: Option<String>, what: &str) -> Result<u64, String> {
@@ -74,6 +94,11 @@ fn parse_args() -> Result<Args, String> {
         show_damage: None,
         encode: None,
         viewer: (Duration::from_secs(3), Duration::from_secs(20)),
+        check_pattern: None,
+        verify_h264: None,
+        pattern_log: None,
+        frames_csv: None,
+        pts_gaps: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -93,6 +118,33 @@ fn parse_args() -> Result<Args, String> {
                 args.show_damage = Some(
                     it.next()
                         .ok_or("--show-damage needs a PNG file path")?
+                        .into(),
+                );
+            }
+            "--check-pattern" => {
+                diagnostics_only("--check-pattern")?;
+                args.check_pattern = Some(
+                    it.next()
+                        .ok_or("--check-pattern needs the generator's CSV log")?
+                        .into(),
+                );
+            }
+            "--verify-h264" => {
+                diagnostics_only("--verify-h264")?;
+                args.verify_h264 = Some(it.next().ok_or("--verify-h264 needs a file")?.into());
+            }
+            "--pts-gaps" => {
+                diagnostics_only("--pts-gaps")?;
+                args.pts_gaps = true;
+            }
+            "--frames-csv" => {
+                diagnostics_only("--frames-csv")?;
+                args.frames_csv = Some(it.next().ok_or("--frames-csv needs a file path")?.into());
+            }
+            "--pattern-log" => {
+                args.pattern_log = Some(
+                    it.next()
+                        .ok_or("--pattern-log needs the generator's CSV log")?
                         .into(),
                 );
             }
@@ -117,6 +169,8 @@ fn parse_args() -> Result<Args, String> {
 /// What the probe's encode sink saw.
 struct Output {
     file: BufWriter<File>,
+    /// `frame,pts_ns,publish_ns` per encoded frame, for --verify-h264
+    times: BufWriter<File>,
     frames: u64,
     idrs: u64,
     bytes: u64,
@@ -133,6 +187,10 @@ impl Output {
             self.idrs += 1;
         }
         if nal.last_in_frame {
+            let line = format!("{},{},{}\n", self.frames, pts.as_nanos(), monotonic_ns());
+            if let Err(e) = self.times.write_all(line.as_bytes()) {
+                self.write_error.get_or_insert(e.to_string());
+            }
             self.frames += 1;
             if self.last_pts.is_some_and(|last| pts <= last) {
                 self.pts_violations += 1;
@@ -151,8 +209,117 @@ impl Output {
     }
 }
 
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid timespec to write into
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec.max(0) as u64 * 1_000_000_000 + ts.tv_nsec.max(0) as u64
+}
+
+fn times_path(h264: &std::path::Path) -> PathBuf {
+    let mut name = h264.as_os_str().to_owned();
+    name.push(".pts.csv");
+    PathBuf::from(name)
+}
+
+/// `--verify-h264`: decodes the file with ffmpeg on the CPU (never the GPU) and checks the
+/// tearing pattern in every frame.
+#[cfg(feature = "diagnostics")]
+fn verify_h264(
+    file: &std::path::Path,
+    log: Option<&std::path::Path>,
+    frames_csv: Option<&std::path::Path>,
+) -> Result<(), String> {
+    use screen_capture::pattern_check::{PatternChecker, load_commit_log};
+    use std::{
+        io::Read,
+        process::{Command, Stdio},
+    };
+
+    let times: Vec<(Option<u64>, Option<u64>)> = std::fs::read_to_string(times_path(file))
+        .map(|text| {
+            text.lines()
+                .skip(1)
+                .map(|line| {
+                    let mut fields = line.split(',').skip(1).map(|f| f.trim().parse().ok());
+                    (fields.next().flatten(), fields.next().flatten())
+                })
+                .collect()
+        })
+        .unwrap_or_else(|e| {
+            eprintln!(
+                "verify: no {} ({e}): no latency",
+                times_path(file).display()
+            );
+            Vec::new()
+        });
+    let probe = Command::new("ffprobe")
+        .args(["-v", "error", "-select_streams", "v:0", "-show_entries"])
+        .args(["stream=width,height", "-of", "csv=p=0"])
+        .arg(file)
+        .output()
+        .map_err(|e| format!("ffprobe: {e}"))?;
+    let size = String::from_utf8_lossy(&probe.stdout);
+    let (w, h) = size
+        .trim()
+        .split_once(',')
+        .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+        .ok_or_else(|| format!("ffprobe gave no size for {}", file.display()))?;
+    let mut ffmpeg = Command::new("ffmpeg")
+        .args(["-v", "error", "-hwaccel", "none", "-i"])
+        .arg(file)
+        .args(["-f", "rawvideo", "-pix_fmt", "gray", "-"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("ffmpeg: {e}"))?;
+    let mut out = ffmpeg.stdout.take().ok_or("ffmpeg has no stdout")?;
+    let mut frame = vec![0u8; (w * h) as usize];
+    let mut checker = PatternChecker::new();
+    let mut index = 0usize;
+    while out.read_exact(&mut frame).is_ok() {
+        let luma = |x: u32, y: u32| (x < w && y < h).then(|| frame[(y * w + x) as usize]);
+        if checker.needs_locate() {
+            checker.locate(&luma, w, h);
+        }
+        let (pts, publish) = times.get(index).copied().unwrap_or((None, None));
+        checker.check(&luma, pts, publish, None);
+        index += 1;
+    }
+    let status = ffmpeg.wait().map_err(|e| format!("ffmpeg: {e}"))?;
+    if !status.success() {
+        eprintln!("verify: ffmpeg exited with {status}");
+    }
+    eprintln!("verify: {index} decoded frames of {w}x{h}");
+    let commits = match log.map(load_commit_log) {
+        Some(Ok(commits)) => Some(commits),
+        Some(Err(e)) => return Err(format!("pattern log: {e}")),
+        None => None,
+    };
+    for line in checker.report(commits.as_ref()) {
+        eprintln!("verify: {line}");
+    }
+    if let Some(path) = frames_csv {
+        checker
+            .write_records(path)
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        eprintln!("verify: frames written to {}", path.display());
+    }
+    Ok(())
+}
+
 async fn run() -> Result<(), String> {
     let args = parse_args()?;
+    #[cfg(feature = "diagnostics")]
+    if let Some(file) = &args.verify_h264 {
+        return verify_h264(
+            file,
+            args.pattern_log.as_deref(),
+            args.frames_csv.as_deref(),
+        );
+    }
     // Same lock as the encoder: this machine's GPU only runs this work on 6.18 LTS
     let release = kernel::running_release().map_err(|e| format!("kernel release: {e}"))?;
     if !kernel::encode_allowed(&release) {
@@ -177,11 +344,18 @@ async fn run() -> Result<(), String> {
 
     let output = match &args.encode {
         Some(path) => {
-            let file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(path)
-                .map_err(|e| format!("{}: {e}", path.display()))?;
+            let create = |path: &std::path::Path| {
+                OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(path)
+                    .map_err(|e| format!("{}: {e}", path.display()))
+            };
+            let file = create(path)?;
+            let mut times = BufWriter::new(create(&times_path(path))?);
+            times
+                .write_all(b"frame,pts_ns,publish_ns\n")
+                .map_err(|e| e.to_string())?;
             eprintln!(
                 "probe: encoding to {} (frames go to the VCE); viewer from {} s to {} s",
                 path.display(),
@@ -190,6 +364,7 @@ async fn run() -> Result<(), String> {
             );
             Some(Arc::new(Mutex::new(Output {
                 file: BufWriter::new(file),
+                times,
                 frames: 0,
                 idrs: 0,
                 bytes: 0,
@@ -240,6 +415,12 @@ async fn run() -> Result<(), String> {
             count_identical: args.count_identical,
             #[cfg(feature = "diagnostics")]
             show_damage: args.show_damage,
+            #[cfg(feature = "diagnostics")]
+            check_pattern: args.check_pattern,
+            #[cfg(feature = "diagnostics")]
+            pattern_frames: args.frames_csv,
+            #[cfg(feature = "diagnostics")]
+            count_pts_gaps: args.pts_gaps,
         },
     )
     .map_err(|e| format!("starting the capture thread: {e}"))?;
@@ -276,7 +457,7 @@ async fn run() -> Result<(), String> {
         let mut o = output
             .lock()
             .map_err(|_| "the encode sink lock is poisoned")?;
-        if let Err(e) = o.file.flush() {
+        if let Err(e) = o.file.flush().and_then(|()| o.times.flush()) {
             o.write_error.get_or_insert(e.to_string());
         }
         let span = match (o.first_pts, o.last_pts) {

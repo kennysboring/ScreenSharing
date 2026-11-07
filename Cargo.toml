@@ -8,7 +8,7 @@ members = [
     "crates/screen-capture"
 ]
 # Experiments with system dependencies (libpipewire, libva, libclang) stay out of workspace builds
-exclude = ["spikes/capture", "spikes/encoder"]
+exclude = ["spikes/capture", "spikes/encoder", "spikes/tearing-pattern"]
 
 [workspace.dependencies]
 common = { path = "crates/common" }

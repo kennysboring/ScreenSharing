@@ -1,0 +1,14 @@
+[package]
+name = "tearing-pattern"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Window, shm buffers and frame callbacks over Wayland
+smithay-client-toolkit = { version = "0.21", default-features = false }
+wayland-client = "0.31"
+# The pattern itself (pure part of the crate, no features)
+screen-capture = { path = "../../crates/screen-capture" }
+# CLOCK_MONOTONIC for the commit timestamps
+libc = "0.2"

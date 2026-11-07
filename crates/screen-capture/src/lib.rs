@@ -8,6 +8,11 @@
 
 pub mod damage;
 pub mod dump;
+pub mod pattern;
+#[cfg(any(test, feature = "diagnostics"))]
+pub mod pattern_check;
+#[cfg(any(test, feature = "diagnostics"))]
+pub mod pts_gaps;
 pub mod shutdown;
 pub mod surfaces;
 pub mod token;
