@@ -19,9 +19,11 @@ pub const MIN_BITS_PER_SECOND: u32 = 100_000;
 /// VBV (decoder buffer) size, as time at the peak rate. Large enough for a ~130 KB IDR at
 /// 4 Mbit/s; a smaller one squeezes the IDR, a larger one makes bigger bursts.
 pub const VBV: Duration = Duration::from_millis(500);
-/// QP range for screen content: the floor stops a still screen in CBR from spending bits on
-/// an ever lower QP, the ceiling keeps text readable while things move.
-pub const MIN_QP: u32 = 20;
+/// QP range for screen content: the floor stops a still screen from spending bits on an ever
+/// lower QP, the ceiling keeps text readable while things move. With a floor of 20 a still
+/// screen took ~2-2.3 Mbit/s in CBR and VBR at 4 Mbit/s, held at 20; 26 is the fixed QP the
+/// CQP mode used.
+pub const MIN_QP: u32 = 26;
 pub const MAX_QP: u32 = 42;
 /// VBR target as a percentage of the peak.
 pub const VBR_TARGET_PERCENT: u32 = 70;
@@ -146,7 +148,7 @@ mod tests {
             Some(RcParams {
                 bits_per_second: 4_000_000,
                 target_percentage: 100,
-                min_qp: 20,
+                min_qp: 26,
                 max_qp: 42,
                 disable_bit_stuffing: true,
                 vbv_bits: 2_000_000,
