@@ -278,6 +278,15 @@ struct Stats {
     pts_unusable: u64,
     window_encode: EncodeStats,
     total_encode: EncodeStats,
+    /// Header pts of the last converted frame, to measure the interval between frames. A long
+    /// interval is a hole in the capture (no frame reached us) only with a compositor that
+    /// delivers at a steady rate, as KWin does (60 fps even on a still screen). One that only
+    /// delivers when the screen changes leaves long, legitimate intervals on a still screen.
+    last_header_pts: Option<i64>,
+    window_pts_gap_max: Duration,
+    window_pts_gaps_long: u64,
+    total_pts_gap_max: Duration,
+    total_pts_gaps_long: u64,
 }
 
 impl Stats {
@@ -291,8 +300,32 @@ impl Stats {
         self.window_pts_lag_max = Duration::ZERO;
         self.window_pts_used = 0;
         self.window_encode = EncodeStats::default();
+        self.window_pts_gap_max = Duration::ZERO;
+        self.window_pts_gaps_long = 0;
+    }
+
+    /// The header pts (ns) of the next converted frame: tracks the interval since the last one.
+    fn record_pts(&mut self, pts_ns: i64) {
+        let gap = self
+            .last_header_pts
+            .and_then(|last| pts_ns.checked_sub(last))
+            .and_then(|gap| u64::try_from(gap).ok())
+            .filter(|&gap| gap > 0)
+            .map(Duration::from_nanos);
+        self.last_header_pts = Some(pts_ns);
+        let Some(gap) = gap else { return };
+        self.window_pts_gap_max = self.window_pts_gap_max.max(gap);
+        self.total_pts_gap_max = self.total_pts_gap_max.max(gap);
+        let long = u64::from(gap > LONG_PTS_GAP);
+        self.window_pts_gaps_long += long;
+        self.total_pts_gaps_long += long;
     }
 }
+
+/// Intervals between captured frames longer than this are counted in the statistics (a hole
+/// in the capture with a steady-rate compositor such as KWin; normal on a still screen with
+/// one that only delivers changes)
+const LONG_PTS_GAP: Duration = Duration::from_millis(100);
 
 /// Diagnostics: frames identical to the previous one (by hash after the VPP), by damage class.
 #[cfg(feature = "diagnostics")]
@@ -656,6 +689,9 @@ impl State {
         stats.total_damage.add(damage);
         stats.window_no_header += u64::from(header_pts.is_none());
         stats.total_no_header += u64::from(header_pts.is_none());
+        if let Some(pts) = header_pts {
+            stats.record_pts(pts);
+        }
         // Some producers leave maxsize at 0 for DMA-BUFs: then the picture's own extent
         let size = if maxsize > 0 {
             maxsize
@@ -984,8 +1020,11 @@ impl State {
             0.0
         };
         eprintln!(
-            "capture: {fps:5.1} fps | VPP avg {vpp_avg:.2} ms, max {:.2} ms | cache {} hits, {} \
-             misses, {} surfaces, {} buffers added | superseded {}, empty {}, corrupted {}",
+            "capture: {fps:5.1} fps | pts gap max {:.1} ms, over 100 ms {} | VPP avg \
+             {vpp_avg:.2} ms, max {:.2} ms | cache {} hits, {} misses, {} surfaces, {} buffers \
+             added | superseded {}, empty {}, corrupted {}",
+            ms(s.window_pts_gap_max),
+            s.window_pts_gaps_long,
             ms(s.window_vpp_max),
             self.cache.hits(),
             self.cache.misses(),
@@ -1148,10 +1187,13 @@ impl State {
             0.0
         };
         eprintln!(
-            "capture: total {} frames in {:.1} s, VPP avg {vpp_avg:.2} ms | cache {} hits, {} \
-             misses | superseded {}, empty {}, corrupted {}",
+            "capture: total {} frames in {:.1} s, pts gap max {:.1} ms, over 100 ms {} | VPP \
+             avg {vpp_avg:.2} ms | cache {} hits, {} misses | superseded {}, empty {}, corrupted \
+             {}",
             s.frames,
             elapsed.as_secs_f64(),
+            ms(s.total_pts_gap_max),
+            s.total_pts_gaps_long,
             self.cache.hits(),
             self.cache.misses(),
             s.superseded,
@@ -1546,4 +1588,38 @@ fn run(
     let mut st = state.borrow_mut();
     st.print_totals();
     std::mem::take(&mut st.shutdown).into_outcome()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MS: i64 = 1_000_000;
+
+    #[test]
+    fn test_pts_gaps_in_the_statistics() {
+        let mut s = Stats::default();
+        let mut t = 5_000 * MS;
+        s.record_pts(t);
+        for gap in [17, 16, 120, 17, 483] {
+            t += gap * MS;
+            s.record_pts(t);
+        }
+        s.record_pts(t); // a repeated pts is not a gap
+        assert_eq!(s.window_pts_gap_max, Duration::from_millis(483));
+        assert_eq!(s.window_pts_gaps_long, 2);
+        s.reset_window();
+        assert_eq!(
+            (s.window_pts_gap_max, s.window_pts_gaps_long),
+            (Duration::ZERO, 0)
+        );
+        t += 30 * MS;
+        s.record_pts(t);
+        assert_eq!(s.window_pts_gap_max, Duration::from_millis(30));
+        assert_eq!(s.total_pts_gap_max, Duration::from_millis(483));
+        assert_eq!(s.total_pts_gaps_long, 2);
+        // A pts that goes back (another clock after a restart) is not counted
+        s.record_pts(t - 1_000 * MS);
+        assert_eq!(s.total_pts_gaps_long, 2);
+    }
 }
