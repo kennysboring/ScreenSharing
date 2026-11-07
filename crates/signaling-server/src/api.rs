@@ -4,8 +4,11 @@ use crate::rooms::{Room, SharedState};
 use axum::{
     Extension, Json,
     extract::State,
-    http::{HeaderMap, StatusCode, header::AUTHORIZATION},
-    response::Html,
+    http::{
+        HeaderMap, StatusCode,
+        header::{AUTHORIZATION, CACHE_CONTROL, REFERRER_POLICY},
+    },
+    response::{Html, IntoResponse},
 };
 use common::{CreateRoomResponse, secret::Secret};
 use std::{collections::HashMap, sync::Arc, time::Instant};
@@ -67,8 +70,16 @@ pub async fn create_room(
     Ok(Json(response))
 }
 
-pub async fn get_html() -> Html<&'static str> {
-    Html(include_str!("../static/index.html"))
+/// The viewer page. Its URL holds the room id, the only key to the room: no Referer carries it
+/// to other sites, and no cache keeps the page.
+pub async fn get_html() -> impl IntoResponse {
+    (
+        [
+            (REFERRER_POLICY, "no-referrer"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        Html(include_str!("../static/index.html")),
+    )
 }
 
 #[cfg(test)]
@@ -109,6 +120,21 @@ mod tests {
 
     fn rooms(state: &SharedState) -> usize {
         state.lock().unwrap().0.len()
+    }
+
+    #[tokio::test]
+    async fn test_viewer_page_headers() {
+        let response = get_html().await.into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let headers = response.headers();
+        assert_eq!(headers[REFERRER_POLICY], "no-referrer");
+        assert_eq!(headers[CACHE_CONTROL], "no-store");
+        assert!(
+            headers[axum::http::header::CONTENT_TYPE]
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
     }
 
     #[tokio::test]
