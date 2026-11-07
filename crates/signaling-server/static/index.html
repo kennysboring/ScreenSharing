@@ -348,7 +348,6 @@
 
       ws.onopen = () => {
         hasConnectedOnce = true;
-        reconnectDelay = 1000; // Reset the wait after a successful connection
         updateStatus('waiting for the host...', 'connecting');
       };
 
@@ -376,6 +375,8 @@
             if (data.message && typeof data.message === 'object') {
               const signal = data.message;
               if (signal.type === 'offer' && signal.sdp) {
+                // The host is there: the next reconnection, if any, starts fast again
+                reconnectDelay = 1000;
                 handleOffer(signal.sdp);
               } else if (signal.type === 'ice') {
                 handleIceCandidate(signal);
@@ -402,6 +403,12 @@
         // 4000: the room reached its maximum lifetime; reconnecting cannot help
         if (event.code === 4000) {
           updateStatus('room expired', 'error');
+          return;
+        }
+        // 4001: no host yet; try again later, with a growing wait
+        if (event.code === 4001) {
+          updateStatus('waiting for the host...', 'connecting');
+          scheduleReconnect();
           return;
         }
         if (!hasConnectedOnce) {

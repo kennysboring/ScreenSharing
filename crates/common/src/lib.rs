@@ -98,6 +98,8 @@ pub enum ServerToViewer {
 
 /// WebSocket close code and reason when a room expires (4000-4999 are for applications).
 pub const CLOSE_ROOM_EXPIRED: (u16, &str) = (4000, "room expired");
+/// WebSocket close code and reason for a viewer refused because the room has no host.
+pub const CLOSE_HOST_UNAVAILABLE: (u16, &str) = (4001, "host unavailable");
 
 /// `host_token` is a secret: Debug shows it as `<redacted>`.
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
