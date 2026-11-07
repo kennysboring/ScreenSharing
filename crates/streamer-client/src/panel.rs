@@ -1,6 +1,13 @@
 //! Local control panel: shows the room state and the viewer count at http://127.0.0.1:8787.
 
-use axum::{Json, Router, extract::State, response::Html, routing::get};
+use axum::{
+    Json, Router,
+    extract::{Request, State},
+    http::{StatusCode, header::HOST},
+    middleware::{self, Next},
+    response::{Html, Response},
+    routing::get,
+};
 use common::{ServerToHost, ViewerId};
 use serde::Serialize;
 use std::{
@@ -43,11 +50,36 @@ pub type SharedPanel = Arc<Mutex<Panel>>;
 const PANEL_ADDR: &str = "127.0.0.1:8787";
 pub const PANEL_URL: &str = "http://127.0.0.1:8787";
 
-pub async fn run_panel(panel: SharedPanel) {
-    let app = Router::new()
+/// The Host values the panel answers. Anything else is refused: a page that points its own
+/// domain at 127.0.0.1 (DNS rebinding) sends its domain as Host, and could otherwise read the
+/// viewer link from the visitor's browser. No CORS headers are sent either.
+const ALLOWED_HOSTS: [&str; 2] = ["127.0.0.1:8787", "localhost:8787"];
+
+fn host_allowed(request: &Request) -> bool {
+    request
+        .headers()
+        .get(HOST)
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|h| ALLOWED_HOSTS.iter().any(|a| a.eq_ignore_ascii_case(h)))
+}
+
+async fn only_local_host(request: Request, next: Next) -> Result<Response, StatusCode> {
+    if !host_allowed(&request) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Ok(next.run(request).await)
+}
+
+fn panel_router(panel: SharedPanel) -> Router {
+    Router::new()
         .route("/api/status", get(panel_status))
         .route("/", get(panel_page))
-        .with_state(panel);
+        .layer(middleware::from_fn(only_local_host))
+        .with_state(panel)
+}
+
+pub async fn run_panel(panel: SharedPanel) {
+    let app = panel_router(panel);
 
     let listener = match tokio::net::TcpListener::bind(PANEL_ADDR).await {
         Ok(l) => l,
@@ -100,6 +132,64 @@ pub fn apply_server_message(panel: &mut Panel, msg: ServerToHost) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Body;
+    use tower::ServiceExt;
+
+    async fn get_with_host(host: Option<&str>, path: &str) -> Response {
+        let panel: SharedPanel = Arc::new(Mutex::new(Panel {
+            phase: Phase::Live {
+                viewer_link: "https://203.0.113.7/room/room-abc".to_string(),
+            },
+            viewers: HashSet::new(),
+        }));
+        let mut request = Request::get(path);
+        if let Some(host) = host {
+            request = request.header(HOST, host);
+        }
+        panel_router(panel)
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_panel_answers_only_its_local_host() {
+        for host in ["127.0.0.1:8787", "localhost:8787", "LOCALHOST:8787"] {
+            for path in ["/", "/api/status"] {
+                let response = get_with_host(Some(host), path).await;
+                assert_eq!(response.status(), StatusCode::OK, "{host} {path}");
+                assert!(
+                    !response
+                        .headers()
+                        .contains_key("access-control-allow-origin"),
+                    "no CORS"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_panel_refuses_a_dns_rebinding_host() {
+        for host in [
+            Some("attacker.example:8787"),
+            Some("attacker.example"),
+            Some("127.0.0.1"),
+            Some("127.0.0.1:8788"),
+            Some("0.0.0.0:8787"),
+            Some("[::1]:8787"),
+            None,
+        ] {
+            let response = get_with_host(host, "/api/status").await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{host:?}");
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .unwrap();
+            assert!(
+                !String::from_utf8_lossy(&body).contains("room-abc"),
+                "the link must not leak"
+            );
+        }
+    }
 
     fn new_test_panel() -> Panel {
         Panel {
