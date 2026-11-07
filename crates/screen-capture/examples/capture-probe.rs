@@ -3,11 +3,16 @@
 //!
 //! cargo run --release -p screen-capture --features capture --example capture-probe -- \
 //!     [--seconds N] [--dump-frame /path/outside/git/frame.png] [--forget-screen] \
-//!     [--encode /path/outside/git/out.h264 [--viewer FROM-TO]]
+//!     [--encode /path/outside/git/out.h264 [--viewer FROM-TO] [--join-lead MS]
+//!      [--rate-control cqp|cbr|vbr] [--bitrate BPS]]
 //!
 //! `--encode` (3c) submits frames to the VCE: run it only on 6.18 LTS with your work saved. It
 //! simulates one viewer between FROM and TO seconds (default 3-20): idle before and after, an
-//! IDR when it joins, a 30 fps cap and 1 s keepalives while it watches.
+//! IDR when it joins, a 30 fps cap and 1 s keepalives while it watches. MS milliseconds before
+//! it subscribes (default 500, 0 for none), the viewer "joins": the encoder is warmed up, as
+//! the streamer does when a viewer joins and its connection is being set up. `--rate-control`
+//! picks the mode (default cqp); `--bitrate` is the CBR rate or the VBR peak (default 4000000).
+//! The diagnostics build ends with the frame sizes, the rates and a VBV check.
 //!
 //! Diagnostics build (`--features capture,diagnostics`):
 //! - `--count-identical N`: N seconds reading every frame back after the VPP, counting frames
@@ -23,7 +28,10 @@
 //! - `--frames-csv FILE.csv` (with `--check-pattern` or `--verify-h264`): one line per picture
 //!   (N, pts, publish time, verdict, fence pending before the VPP) written to a new file;
 //! - `--pts-gaps`: counts intervals between consecutive captured frames' pts, without reading
-//!   the buffers (to compare runs with and without `--check-pattern`).
+//!   the buffers (to compare runs with and without `--check-pattern`);
+//! - `--idle-sweep`: no portal, no capture, nothing written. Encodes synthetic frames after
+//!   pauses of 0.25 to 4 s (see `screen_capture::idle_sweep`) and reports each encode's time.
+//!   Submits frames to the VCE: 6.18 LTS only, with your work saved.
 
 use screen_capture::{
     dump, portal,
@@ -39,7 +47,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use vaapi_encoder::{Nal, bitstream::nal_type, kernel};
+use vaapi_encoder::{Nal, bitstream::nal_type, kernel, rate::RateControl};
 
 /// The screen source's encoding settings (the same 3d will use)
 const MAX_FPS: u32 = 30;
@@ -56,6 +64,8 @@ struct Args {
     show_damage: Option<PathBuf>,
     encode: Option<PathBuf>,
     viewer: (Duration, Duration),
+    join_lead: Duration,
+    rate_control: RateControl,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     check_pattern: Option<PathBuf>,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -66,6 +76,8 @@ struct Args {
     frames_csv: Option<PathBuf>,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pts_gaps: bool,
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    idle_sweep: bool,
 }
 
 fn positive(value: Option<String>, what: &str) -> Result<u64, String> {
@@ -94,12 +106,17 @@ fn parse_args() -> Result<Args, String> {
         show_damage: None,
         encode: None,
         viewer: (Duration::from_secs(3), Duration::from_secs(20)),
+        join_lead: Duration::from_millis(500),
+        rate_control: RateControl::Cqp,
         check_pattern: None,
         verify_h264: None,
         pattern_log: None,
         frames_csv: None,
         pts_gaps: false,
+        idle_sweep: false,
     };
+    let mut mode: Option<String> = None;
+    let mut bitrate: u32 = 4_000_000;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -148,8 +165,26 @@ fn parse_args() -> Result<Args, String> {
                         .into(),
                 );
             }
+            "--idle-sweep" => {
+                diagnostics_only("--idle-sweep")?;
+                args.idle_sweep = true;
+            }
             "--encode" => {
                 args.encode = Some(it.next().ok_or("--encode needs a file path")?.into());
+            }
+            "--rate-control" => mode = Some(it.next().ok_or("--rate-control needs a mode")?),
+            "--bitrate" => {
+                bitrate = it
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or("--bitrate needs bits per second")?;
+            }
+            "--join-lead" => {
+                args.join_lead = it
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .map(Duration::from_millis)
+                    .ok_or("--join-lead needs milliseconds")?;
             }
             "--viewer" => {
                 let range = it.next().ok_or("--viewer needs FROM-TO seconds")?;
@@ -163,6 +198,17 @@ fn parse_args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
+    args.rate_control = match mode.as_deref() {
+        None | Some("cqp") => RateControl::Cqp,
+        Some("cbr") => RateControl::Cbr {
+            bits_per_second: bitrate,
+        },
+        Some("vbr") => RateControl::Vbr {
+            peak_bits_per_second: bitrate,
+        },
+        Some(other) => return Err(format!("--rate-control {other}: use cqp, cbr or vbr")),
+    };
+    args.rate_control.validate().map_err(|e| e.to_string())?;
     Ok(args)
 }
 
@@ -179,14 +225,23 @@ struct Output {
     /// Frames whose pts was not strictly after the previous frame's
     pts_violations: u64,
     write_error: Option<String>,
+    /// (pts, IDR, bytes) per picture
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    pictures: Vec<(Duration, bool, usize)>,
+    /// The picture being received: IDR, bytes so far
+    picture: (bool, usize),
 }
 
 impl Output {
     fn take(&mut self, nal: &Nal, pts: Duration) {
         if nal_type(&nal.data) == Some(5) {
             self.idrs += 1;
+            self.picture.0 = true;
         }
+        self.picture.1 += nal.data.len();
         if nal.last_in_frame {
+            let (idr, bytes) = std::mem::take(&mut self.picture);
+            self.pictures.push((pts, idr, bytes));
             let line = format!("{},{},{}\n", self.frames, pts.as_nanos(), monotonic_ns());
             if let Err(e) = self.times.write_all(line.as_bytes()) {
                 self.write_error.get_or_insert(e.to_string());
@@ -328,6 +383,10 @@ async fn run() -> Result<(), String> {
             kernel::SAFE_KERNEL_PREFIX
         ));
     }
+    #[cfg(feature = "diagnostics")]
+    if args.idle_sweep {
+        return idle_sweep();
+    }
     for path in [&args.dump_frame, &args.show_damage, &args.encode]
         .into_iter()
         .flatten()
@@ -357,10 +416,12 @@ async fn run() -> Result<(), String> {
                 .write_all(b"frame,pts_ns,publish_ns\n")
                 .map_err(|e| e.to_string())?;
             eprintln!(
-                "probe: encoding to {} (frames go to the VCE); viewer from {} s to {} s",
+                "probe: encoding to {} (frames go to the VCE); viewer from {} s to {} s, \
+                 joining {} ms before",
                 path.display(),
                 args.viewer.0.as_secs(),
-                args.viewer.1.as_secs()
+                args.viewer.1.as_secs(),
+                args.join_lead.min(args.viewer.0).as_millis()
             );
             Some(Arc::new(Mutex::new(Output {
                 file: BufWriter::new(file),
@@ -371,6 +432,8 @@ async fn run() -> Result<(), String> {
                 first_pts: None,
                 last_pts: None,
                 pts_violations: 0,
+                pictures: Vec::new(),
+                picture: (false, 0),
                 write_error: None,
             })))
         }
@@ -394,7 +457,7 @@ async fn run() -> Result<(), String> {
             max_fps: MAX_FPS,
             gop_frames: GOP_FRAMES,
             min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
-            rate_control: vaapi_encoder::rate::RateControl::Cqp,
+            rate_control: args.rate_control,
             has_receivers: Box::new(move || (from..to).contains(&start.elapsed())),
             publish: Box::new(move |nal, pts| {
                 // The lock is only held to record one NAL
@@ -429,7 +492,16 @@ async fn run() -> Result<(), String> {
     // The simulated viewer asks for a keyframe when it subscribes, as a session does
     if output.is_some() {
         let control = control.clone();
+        let lead = args.join_lead.min(from);
         tokio::spawn(async move {
+            if !lead.is_zero() {
+                tokio::time::sleep_until((start + from - lead).into()).await;
+                eprintln!(
+                    "probe: viewer joining, {} ms before it subscribes: warm-up",
+                    lead.as_millis()
+                );
+                control.warm_up();
+            }
             tokio::time::sleep_until((start + from).into()).await;
             eprintln!("probe: viewer subscribes");
             control.request_keyframe();
@@ -480,12 +552,144 @@ async fn run() -> Result<(), String> {
         if let Some(e) = &o.write_error {
             eprintln!("probe: writing the file failed: {e}");
         }
+        #[cfg(feature = "diagnostics")]
+        report_frame_sizes(&o.pictures, args.rate_control);
     }
     match joined {
         Ok(Ok(outcome)) => outcome.map_err(|reason| reason.to_string()),
         Ok(Err(_)) => Err("the capture thread panicked".to_owned()),
         Err(e) => Err(format!("waiting for the capture thread: {e}")),
     }
+}
+
+/// Frame sizes, rates and the VBV check of an `--encode` run.
+#[cfg(feature = "diagnostics")]
+fn report_frame_sizes(pictures: &[(Duration, bool, usize)], rate_control: RateControl) {
+    use screen_capture::frame_stats::{self, Frame, Sizes};
+    let frames: Vec<Frame> = pictures
+        .iter()
+        .map(|&(pts, idr, bytes)| Frame { pts, idr, bytes })
+        .collect();
+    let interval = Duration::from_secs(1) / MAX_FPS;
+    eprintln!("probe: rate control {rate_control:?}");
+    eprintln!(
+        "probe: IDR sizes: {}",
+        Sizes::of(frames.iter().filter(|f| f.idr).map(|f| f.bytes))
+    );
+    eprintln!(
+        "probe: P sizes: {}",
+        Sizes::of(frames.iter().filter(|f| !f.idr).map(|f| f.bytes))
+    );
+    eprintln!(
+        "probe: average {:.0} kbit/s, peak in 1 s {:.0} kbit, peak in 0.5 s {:.0} kbit",
+        frame_stats::average_bps(&frames, interval) / 1000.0,
+        frame_stats::peak_bits(&frames, Duration::from_secs(1)) as f64 / 1000.0,
+        frame_stats::peak_bits(&frames, Duration::from_millis(500)) as f64 / 1000.0
+    );
+    if let Some(p) = rate_control.params(MAX_FPS) {
+        // The VBV asked for, and larger ones: which one the encoder really kept to
+        for buffer in [500, 1000, 2000].map(Duration::from_millis) {
+            let bits = (f64::from(p.bits_per_second) * buffer.as_secs_f64()) as u64;
+            let check = frame_stats::vbv_check(&frames, u64::from(p.bits_per_second), bits);
+            eprintln!(
+                "probe: buffer of {:.1} s ({:.0} kbit) at {:.0} kbit/s{}: {} frames larger than \
+                 it held, lowest level {:.0} kbit",
+                buffer.as_secs_f64(),
+                bits as f64 / 1000.0,
+                f64::from(p.bits_per_second) / 1000.0,
+                if bits == u64::from(p.vbv_bits) {
+                    " (the VBV asked for)"
+                } else {
+                    ""
+                },
+                check.underflows,
+                check.lowest_bits as f64 / 1000.0
+            );
+        }
+    }
+}
+
+/// `--idle-sweep`: the time of one encode after each pause in [`idle_sweep::schedule`]. Each
+/// pause follows a burst of encodes at 30 fps that starts with an IDR (so frame_num never
+/// wraps); the frame after the pause is a P-frame, uploaded before the pause so nothing touches
+/// the GPU during it. The outputs are discarded.
+#[cfg(feature = "diagnostics")]
+fn idle_sweep() -> Result<(), String> {
+    use screen_capture::idle_sweep::{self, BURST, BURST_INTERVAL, PAUSES, REPEATS};
+    use vaapi_encoder::{
+        rate::RateControl,
+        vaapi::{Config, Encoder},
+    };
+
+    let ms = |d: Duration| d.as_secs_f64() * 1e3;
+    eprintln!(
+        "probe: idle sweep: synthetic 1920x1080 frames, no capture, nothing written (frames go \
+         to the VCE)"
+    );
+    let mut encoder = Encoder::open(&Config {
+        width: 1920,
+        height: 1080,
+        fps: MAX_FPS,
+        gop_frames: GOP_FRAMES,
+        min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
+        bt709_vui: true,
+        rate_control: RateControl::Cqp,
+    })
+    .map_err(|e| format!("opening the encoder: {e}"))?;
+    // Powers the VCE up, so the first burst measures the 30 fps cadence
+    let time = encoder.warm_up().map_err(|e| e.to_string())?;
+    eprintln!("probe: warm-up encode took {:.1} ms", ms(time));
+    let mut index = 0u32;
+    fn timed(encoder: &mut Encoder, index: &mut u32, idr: bool) -> Result<Duration, String> {
+        let start = Instant::now();
+        encoder
+            .encode(*index, idr)
+            .map_err(|e| format!("encoding frame {index}: {e}"))?;
+        *index += 1;
+        Ok(start.elapsed())
+    }
+
+    let order = idle_sweep::schedule(&PAUSES, REPEATS);
+    let mut burst = Vec::new();
+    let mut samples = Vec::new();
+    for (i, &pause) in order.iter().enumerate() {
+        for n in 0..BURST {
+            let tick = Instant::now();
+            encoder.upload_synthetic(index).map_err(|e| e.to_string())?;
+            burst.push(timed(&mut encoder, &mut index, n == 0)?);
+            if n + 1 < BURST {
+                std::thread::sleep(BURST_INTERVAL.saturating_sub(tick.elapsed()));
+            }
+        }
+        let idle_from = Instant::now();
+        encoder.upload_synthetic(index).map_err(|e| e.to_string())?;
+        std::thread::sleep(pause.saturating_sub(idle_from.elapsed()));
+        let idle = idle_from.elapsed();
+        let time = timed(&mut encoder, &mut index, false)?;
+        eprintln!(
+            "probe: {:>2}/{}: pause {:>4.0} ms (idle {:.1} ms): encode {:.2} ms",
+            i + 1,
+            order.len(),
+            ms(pause),
+            ms(idle),
+            ms(time)
+        );
+        samples.push((pause, time));
+    }
+
+    let burst_median = idle_sweep::median(&burst).unwrap_or_default();
+    let burst_max = burst.iter().max().copied().unwrap_or_default();
+    eprintln!(
+        "probe: at 30 fps (bursts, first one an IDR): {} encodes, median {:.2} ms, max {:.2} ms",
+        burst.len(),
+        ms(burst_median),
+        ms(burst_max)
+    );
+    for summary in idle_sweep::summarize(&samples) {
+        eprintln!("probe: {summary}");
+    }
+    eprintln!("probe: {} filler NALs dropped", encoder.filler_dropped());
+    Ok(())
 }
 
 #[tokio::main]

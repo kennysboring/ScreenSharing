@@ -247,6 +247,9 @@ struct EncodeStats {
     /// Bytes of the IDR frames (SPS and PPS included)
     idr_bytes: u64,
     time: Duration,
+    max_time: Duration,
+    /// The first encode's time (warm-up encodes are not counted)
+    first_time: Option<Duration>,
 }
 
 impl EncodeStats {
@@ -862,6 +865,8 @@ impl State {
             s.bytes += bytes as u64;
             s.idr_bytes += if frame.idr { bytes as u64 } else { 0 };
             s.time += time;
+            s.max_time = s.max_time.max(time);
+            s.first_time.get_or_insert(time);
         }
         for nal in nals {
             (encoding.options.publish)(nal, frame.pts);
@@ -1089,12 +1094,13 @@ impl State {
             };
             eprintln!(
                 "capture:   encode: {} frames ({} IDR, avg {:.1} KB, {} keepalive), avg \
-                 {encode_avg:.2} ms, {:.0} kbit/s, {} | pts lag avg {lag_avg:.2} ms, max {:.2} \
-                 ms, unusable {}",
+                 {encode_avg:.2} ms, max {:.2} ms, {:.0} kbit/s, {} | pts lag avg {lag_avg:.2} \
+                 ms, max {:.2} ms, unusable {}",
                 e.frames,
                 e.idrs,
                 e.idr_avg_kb(),
                 e.keepalives,
+                ms(e.max_time),
                 e.bytes as f64 * 8.0 / 1000.0 / window.as_secs_f64(),
                 if encoding.pacer.is_idle() {
                     "idle"
@@ -1243,14 +1249,25 @@ impl State {
         );
         if self.encoding.is_some() {
             let e = &s.total_encode;
+            // Of the current encoder (a resize opens a new one)
+            let filler = match &self.picture {
+                Some(Picture {
+                    target: Target::Encoder(encoder),
+                    ..
+                }) => encoder.filler_dropped(),
+                _ => 0,
+            };
             eprintln!(
                 "capture: total encoded {} frames ({} IDR, avg {:.1} KB, {} keepalive), {} bytes, \
-                 pts unusable {}",
+                 first encode {:.2} ms, max {:.2} ms, filler NALs dropped {filler}, pts unusable \
+                 {}",
                 e.frames,
                 e.idrs,
                 e.idr_avg_kb(),
                 e.keepalives,
                 e.bytes,
+                e.first_time.map_or(0.0, ms),
+                ms(e.max_time),
                 s.pts_unusable
             );
         }

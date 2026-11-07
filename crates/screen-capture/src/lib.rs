@@ -8,6 +8,10 @@
 
 pub mod damage;
 pub mod dump;
+#[cfg(any(test, feature = "diagnostics"))]
+pub mod frame_stats;
+#[cfg(any(test, feature = "diagnostics"))]
+pub mod idle_sweep;
 pub mod pattern;
 #[cfg(any(test, feature = "diagnostics"))]
 pub mod pattern_check;
