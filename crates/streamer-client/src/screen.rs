@@ -71,7 +71,9 @@ pub async fn start_screen_source(
     frames: broadcast::Sender<EncodedFrame>,
     gop_seconds: u32,
     forget_screen: bool,
+    rate_control: vaapi_encoder::rate::RateControl,
 ) -> Result<(FrameSource, ScreenCapture), String> {
+    rate_control.validate().map_err(|e| e.to_string())?;
     let gop = gop_frames(gop_seconds, SCREEN_FPS)?;
     // The encoder refuses too, but checking first spares the portal dialog
     let release = kernel::running_release().map_err(|e| format!("kernel release: {e}"))?;
@@ -109,7 +111,7 @@ pub async fn start_screen_source(
             max_fps: SCREEN_FPS,
             gop_frames: gop,
             min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
-            rate_control: vaapi_encoder::rate::RateControl::Cqp,
+            rate_control,
             has_receivers: Box::new(move || watch.receiver_count() > 0),
             publish: Box::new(move |nal, pts| {
                 // Fails only if the last session left after the pacer checked: nothing to do
@@ -176,9 +178,10 @@ pub async fn start_screen_source(
     let level = level_for(width, height, SCREEN_FPS) as u8;
     eprintln!(
         "screen: {width}x{height}, up to {SCREEN_FPS} fps, H.264 level {}.{}, IDR every \
-         {gop_seconds} s",
+         {gop_seconds} s, rate control {}",
         level / 10,
-        level % 10
+        level % 10,
+        describe(rate_control)
     );
     let warm = control.clone();
     let request: RequestKeyframe = Arc::new(move || control.request_keyframe());
@@ -187,4 +190,21 @@ pub async fn start_screen_source(
             .with_warm_up(Arc::new(move || warm.warm_up())),
         capture,
     ))
+}
+
+/// `VBR, peak 4000 kbit/s` and the like, for the startup line.
+fn describe(rate_control: vaapi_encoder::rate::RateControl) -> String {
+    use vaapi_encoder::rate::{RateControl, VBR_TARGET_PERCENT};
+    match rate_control {
+        RateControl::Cqp => "CQP (fixed QP)".to_owned(),
+        RateControl::Cbr { bits_per_second } => {
+            format!("CBR {} kbit/s", bits_per_second / 1000)
+        }
+        RateControl::Vbr {
+            peak_bits_per_second,
+        } => format!(
+            "VBR, peak {} kbit/s, target {VBR_TARGET_PERCENT}%",
+            peak_bits_per_second / 1000
+        ),
+    }
 }

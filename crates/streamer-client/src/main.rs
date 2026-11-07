@@ -32,7 +32,55 @@ use webrtc::peer_connection::RTCIceCandidateInit;
 const FRAME_CHANNEL_CAPACITY: usize = 30;
 
 const USAGE: &str = "usage: streamer-client <host:port> [--source file|vaapi-test|screen] \
-                     [--gop-seconds N] [--forget-screen]";
+                     [--gop-seconds N] [--forget-screen] [--rate-control cqp|cbr|vbr] \
+                     [--bitrate N[k|M]]";
+
+/// Rate control of the encoding sources, before the encoder crate's type (it only builds with
+/// the `vaapi` feature).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RateMode {
+    /// Fixed QP: the size follows the content
+    Cqp,
+    /// Constant bit rate (`--bitrate`)
+    Cbr,
+    /// Variable bit rate with `--bitrate` as the peak (the default: measured smoother than CBR,
+    /// within its peak and VBV, on a moving screen)
+    Vbr,
+}
+
+/// Default rate of CBR and peak of VBR.
+#[cfg_attr(not(feature = "vaapi"), allow(dead_code))]
+const DEFAULT_BITRATE: u32 = 4_000_000;
+/// Accepted rates; the same as `vaapi_encoder::rate` (level 4 Constrained Baseline: 20 Mbit/s).
+const MIN_BITRATE: u32 = 100_000;
+const MAX_BITRATE: u32 = 20_000_000;
+
+#[cfg(feature = "vaapi")]
+const _: () = assert!(
+    MIN_BITRATE == vaapi_encoder::rate::MIN_BITS_PER_SECOND
+        && MAX_BITRATE == vaapi_encoder::rate::MAX_BITS_PER_SECOND
+);
+
+/// `4000000`, `4000k` or `4M` bits per second, within the accepted range.
+fn parse_bitrate(text: &str) -> Result<u32, String> {
+    let (digits, unit) = match text.as_bytes().last() {
+        Some(b'k' | b'K') => (&text[..text.len() - 1], 1_000),
+        Some(b'M' | b'm') => (&text[..text.len() - 1], 1_000_000),
+        _ => (text, 1),
+    };
+    let bps = digits
+        .parse::<u32>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(|| format!("--bitrate {text:?}: use bits per second, like 4000000 or 4M"))?;
+    if !(MIN_BITRATE..=MAX_BITRATE).contains(&bps) {
+        return Err(format!(
+            "--bitrate {bps}: must be {MIN_BITRATE}..={MAX_BITRATE} bit/s (the H.264 level \
+             allows 20 Mbit/s)"
+        ));
+    }
+    Ok(bps)
+}
 
 /// Where the video frames come from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,10 +103,31 @@ struct Options {
     gop_seconds: Option<u32>,
     /// Ask the portal for the screen again instead of restoring the stored choice
     forget_screen: bool,
+    /// Rate control of the encoding sources (default VBR)
+    rate_mode: Option<RateMode>,
+    /// Bits per second: the CBR rate or the VBR peak (default [`DEFAULT_BITRATE`])
+    bitrate: Option<u32>,
 }
 
-/// Reads `<host:port> [--source file|vaapi-test|screen] [--gop-seconds N] [--forget-screen]`
-/// (the first item is the program name).
+impl Options {
+    /// The encoder's rate control for these options.
+    #[cfg(feature = "vaapi")]
+    fn rate_control(&self) -> vaapi_encoder::rate::RateControl {
+        use vaapi_encoder::rate::RateControl;
+        let bps = self.bitrate.unwrap_or(DEFAULT_BITRATE);
+        match self.rate_mode.unwrap_or(RateMode::Vbr) {
+            RateMode::Cqp => RateControl::Cqp,
+            RateMode::Cbr => RateControl::Cbr {
+                bits_per_second: bps,
+            },
+            RateMode::Vbr => RateControl::Vbr {
+                peak_bits_per_second: bps,
+            },
+        }
+    }
+}
+
+/// Reads the command line ([`USAGE`]; the first item is the program name).
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     let mut args = args.into_iter().skip(1);
     let addr = args.next().ok_or(USAGE)?;
@@ -67,6 +136,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
         source: SourceKind::File,
         gop_seconds: None,
         forget_screen: false,
+        rate_mode: None,
+        bitrate: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -86,16 +157,41 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
                 options.gop_seconds = Some(seconds);
             }
             "--forget-screen" => options.forget_screen = true,
+            "--rate-control" => {
+                options.rate_mode = Some(match args.next().as_deref() {
+                    Some("cqp") => RateMode::Cqp,
+                    Some("cbr") => RateMode::Cbr,
+                    Some("vbr") => RateMode::Vbr,
+                    other => return Err(format!("unknown rate control {other:?}\n{USAGE}")),
+                });
+            }
+            "--bitrate" => {
+                let text = args
+                    .next()
+                    .ok_or_else(|| format!("--bitrate needs bits per second\n{USAGE}"))?;
+                options.bitrate = Some(parse_bitrate(&text)?);
+            }
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
     if options.forget_screen && options.source != SourceKind::Screen {
         return Err("--forget-screen only applies to --source screen".to_owned());
     }
-    if options.gop_seconds.is_some() && options.source == SourceKind::File {
-        return Err(
-            "--gop-seconds only applies to the encoding sources (vaapi-test, screen)".to_owned(),
-        );
+    if options.source == SourceKind::File {
+        for (given, name) in [
+            (options.gop_seconds.is_some(), "--gop-seconds"),
+            (options.rate_mode.is_some(), "--rate-control"),
+            (options.bitrate.is_some(), "--bitrate"),
+        ] {
+            if given {
+                return Err(format!(
+                    "{name} only applies to the encoding sources (vaapi-test, screen)"
+                ));
+            }
+        }
+    }
+    if options.rate_mode == Some(RateMode::Cqp) && options.bitrate.is_some() {
+        return Err("--bitrate does not apply to --rate-control cqp (fixed QP)".to_owned());
     }
     Ok(options)
 }
@@ -149,7 +245,8 @@ async fn start_source(
         #[cfg(feature = "vaapi")]
         SourceKind::VaapiTest => {
             let gop = options.gop_seconds.unwrap_or(video::VAAPI_TEST_GOP_SECONDS);
-            video::start_vaapi_test_source(frames, gop).map(|source| (source, Running::default()))
+            video::start_vaapi_test_source(frames, gop, options.rate_control())
+                .map(|source| (source, Running::default()))
         }
         #[cfg(not(feature = "vaapi"))]
         SourceKind::VaapiTest => {
@@ -159,8 +256,13 @@ async fn start_source(
         #[cfg(feature = "screen")]
         SourceKind::Screen => {
             let gop = options.gop_seconds.unwrap_or(screen::SCREEN_GOP_SECONDS);
-            let (source, capture) =
-                screen::start_screen_source(frames, gop, options.forget_screen).await?;
+            let (source, capture) = screen::start_screen_source(
+                frames,
+                gop,
+                options.forget_screen,
+                options.rate_control(),
+            )
+            .await?;
             Ok((
                 source,
                 Running {
@@ -407,7 +509,104 @@ mod tests {
             source,
             gop_seconds: None,
             forget_screen: false,
+            rate_mode: None,
+            bitrate: None,
         }
+    }
+
+    #[test]
+    fn test_parse_args_reads_the_rate_control() {
+        assert_eq!(
+            parse(&[
+                "127.0.0.1:3000",
+                "--source",
+                "screen",
+                "--rate-control",
+                "cbr",
+                "--bitrate",
+                "6M"
+            ]),
+            Ok(Options {
+                rate_mode: Some(RateMode::Cbr),
+                bitrate: Some(6_000_000),
+                ..options(SourceKind::Screen)
+            })
+        );
+        assert_eq!(
+            parse(&[
+                "127.0.0.1:3000",
+                "--source",
+                "vaapi-test",
+                "--rate-control",
+                "cqp"
+            ]),
+            Ok(Options {
+                rate_mode: Some(RateMode::Cqp),
+                ..options(SourceKind::VaapiTest)
+            })
+        );
+    }
+
+    #[test]
+    fn test_parse_args_rejects_bad_rate_options() {
+        for bad in [
+            &["--source", "screen", "--rate-control", "abr"][..],
+            &["--source", "screen", "--rate-control"],
+            &["--source", "screen", "--bitrate"],
+            &["--source", "screen", "--bitrate", "21M"],
+            &[
+                "--source",
+                "screen",
+                "--rate-control",
+                "cqp",
+                "--bitrate",
+                "4M",
+            ],
+            &["--rate-control", "vbr"],
+            &["--bitrate", "4M"],
+        ] {
+            let args: Vec<&str> = std::iter::once("127.0.0.1:3000")
+                .chain(bad.iter().copied())
+                .collect();
+            assert!(parse(&args).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn test_parse_bitrate() {
+        assert_eq!(parse_bitrate("4000000"), Ok(4_000_000));
+        assert_eq!(parse_bitrate("2500k"), Ok(2_500_000));
+        assert_eq!(parse_bitrate("4M"), Ok(4_000_000));
+        assert_eq!(parse_bitrate("20M"), Ok(MAX_BITRATE));
+        assert_eq!(parse_bitrate("100k"), Ok(MIN_BITRATE));
+        for bad in [
+            "", "M", "4.5M", "-4M", "99999", "20000001", "5000M", "4G", "x",
+        ] {
+            assert!(parse_bitrate(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(feature = "vaapi")]
+    #[test]
+    fn test_rate_control_defaults_to_vbr_at_4_mbit() {
+        use vaapi_encoder::rate::RateControl;
+        assert_eq!(
+            options(SourceKind::Screen).rate_control(),
+            RateControl::Vbr {
+                peak_bits_per_second: 4_000_000
+            }
+        );
+        assert_eq!(
+            Options {
+                rate_mode: Some(RateMode::Cbr),
+                bitrate: Some(2_000_000),
+                ..options(SourceKind::Screen)
+            }
+            .rate_control(),
+            RateControl::Cbr {
+                bits_per_second: 2_000_000
+            }
+        );
     }
 
     #[test]

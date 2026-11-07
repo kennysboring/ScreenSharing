@@ -193,12 +193,13 @@ pub fn gop_frames(seconds: u32, fps: u32) -> Result<u32, String> {
 const VAAPI_TEST_FPS: u32 = 30;
 
 /// Starts the VA-API encoder thread on synthetic 1080p frames: a periodic IDR every
-/// `gop_seconds` and at most one requested IDR per second. Fails if the encoder cannot be
-/// opened, including on a kernel other than 6.18.
+/// `gop_seconds`, at most one requested IDR per second, and `rate_control`. Fails if the
+/// encoder cannot be opened, including on a kernel other than 6.18.
 #[cfg(feature = "vaapi")]
 pub fn start_vaapi_test_source(
     frames: broadcast::Sender<EncodedFrame>,
     gop_seconds: u32,
+    rate_control: vaapi_encoder::rate::RateControl,
 ) -> Result<FrameSource, String> {
     let gop_frames = gop_frames(gop_seconds, VAAPI_TEST_FPS)?;
     let (keyframe_tx, keyframe_rx) = std::sync::mpsc::channel();
@@ -212,7 +213,7 @@ pub fn start_vaapi_test_source(
         // The synthetic frame is limited range (luma 16-235) and the screen source sends this
         // same SPS, so the test pattern exercises it
         bt709_vui: true,
-        rate_control: vaapi_encoder::rate::RateControl::Cqp,
+        rate_control,
     };
     let publish = frames.clone();
     // With no session subscribed the encoder idles; the first subscriber's keyframe request
