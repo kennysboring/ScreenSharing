@@ -5,7 +5,8 @@ edition = "2024"
 
 [dependencies]
 reqwest  = { workspace = true }
-tokio-tungstenite  = { workspace = true }
+# rustls for wss://; the TLS config itself is ours (tls.rs), shared with reqwest
+tokio-tungstenite  = { workspace = true, features = ["rustls-tls-webpki-roots"] }
 futures-util  = { workspace = true }
 tokio  = { workspace = true }
 serde_json  = { workspace = true }
@@ -17,6 +18,9 @@ rtc = { workspace = true }
 async-trait = { workspace = true }
 rand = { workspace = true }
 bytes = { workspace = true }
+# One client TLS config for https:// and wss://, with the ring provider reqwest already uses
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
 # VA-API encoder; needs libva headers and libclang to build (see crates/vaapi-encoder)
 vaapi-encoder = { path = "../vaapi-encoder", optional = true }
 # Screen capture through the ScreenCast portal and PipeWire (see crates/screen-capture)
@@ -25,6 +29,9 @@ screen-capture = { path = "../screen-capture", optional = true }
 [dev-dependencies]
 # Virtual time (start_paused) for the tests of timed code
 tokio = { workspace = true, features = ["test-util"] }
+# A test CA and IP certificates, and local TLS servers, for the https/wss tests
+rcgen = "0.14"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 
 [features]
 # `--source vaapi-test`: live H.264 encode of synthetic frames on the GPU (kernel 6.18 only)

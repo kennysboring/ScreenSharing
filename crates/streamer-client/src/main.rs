@@ -7,6 +7,7 @@ mod rtp;
 mod screen;
 mod send_pacer;
 mod signaling;
+mod tls;
 mod video;
 
 use common::secret::Secret;
@@ -14,8 +15,7 @@ use common::{HostToServer, ServerToHost, SignalMessage, ViewerId};
 use futures_util::{SinkExt, StreamExt};
 use panel::{Panel, Phase, SharedPanel, apply_server_message, run_panel};
 use peer::{Session, make_offer};
-use reqwest::Client;
-use signaling::{build_ws_request, create_room, validate_addr};
+use signaling::{ServerAddr, build_ws_request, connect_host, create_room, http_client};
 use std::{
     collections::{HashMap, HashSet},
     env::args,
@@ -23,10 +23,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::sync::broadcast;
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Error::Http, Message},
-};
+use tokio_tungstenite::tungstenite::{Error::Http, Message};
 use video::{EncodedFrame, FrameSource, TEST_VIDEO_H264_LEVEL, TEST_VIDEO_PATH, start_test_source};
 use webrtc::peer_connection::RTCIceCandidateInit;
 
@@ -34,7 +31,8 @@ use webrtc::peer_connection::RTCIceCandidateInit;
 /// (about 1 s at 30 fps). A lagging session drops frames and waits for the next keyframe.
 const FRAME_CHANNEL_CAPACITY: usize = 30;
 
-const USAGE: &str = "usage: streamer-client <host:port> [--source file|vaapi-test|screen] \
+const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port> \
+                     [--source file|vaapi-test|screen] \
                      [--gop-seconds N] [--forget-screen] [--rate-control cqp|cbr|vbr] \
                      [--bitrate N[k|M]]";
 
@@ -290,10 +288,13 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    if let Err(msg) = validate_addr(&options.addr) {
-        eprintln!("{msg}");
-        return ExitCode::FAILURE;
-    }
+    let server = match ServerAddr::parse(&options.addr) {
+        Ok(server) => server,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
     // Checked before the source starts, so a missing secret does not open the portal dialog.
     // Never printed.
     let room_secret = match common::secret::from_env() {
@@ -316,7 +317,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let code = serve(&options.addr, &room_secret, &source, &mut running).await;
+    let code = serve(&server, &room_secret, &source, &mut running).await;
     // Every way out (Ctrl+C, the server closing, an error) stops the capture and closes the
     // portal session, so the compositor stops sharing
     running.stop().await;
@@ -326,7 +327,7 @@ async fn main() -> ExitCode {
 /// Creates the room and serves viewers until the server closes, Ctrl+C, or the screen capture
 /// ends on its own (an error exit).
 async fn serve(
-    addr: &str,
+    server: &ServerAddr,
     room_secret: &Secret,
     source: &FrameSource,
     running: &mut Running,
@@ -337,13 +338,29 @@ async fn serve(
     }));
     tokio::spawn(run_panel(Arc::clone(&panel)));
 
-    let http_url = format!("http://{addr}/rooms");
+    // https and wss share one TLS config (public roots only)
+    let tls = if server.tls {
+        match tls::client_config(&[]) {
+            Ok(config) => Some(config),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+    let client = match http_client(tls.as_ref()) {
+        Ok(client) => client,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
-    let client = Client::new();
-
-    let room = match create_room(&client, &http_url, room_secret).await {
+    let room = match create_room(&client, &server.rooms_url(), room_secret).await {
         Ok(room) => {
-            println!("http://{addr}/room/{}", room.room_id);
+            println!("{}", server.room_link(&room.room_id));
             room
         }
         Err(e) => {
@@ -352,7 +369,7 @@ async fn serve(
         }
     };
 
-    let request = match build_ws_request(addr, &room) {
+    let request = match build_ws_request(server, &room) {
         Ok(req) => req,
         Err(e) => {
             eprintln!("{e}");
@@ -360,8 +377,8 @@ async fn serve(
         }
     };
 
-    let (ws_stream, _) = match connect_async(request).await {
-        Ok(pair) => pair,
+    let ws_stream = match connect_host(request, tls.as_ref()).await {
+        Ok(stream) => stream,
         Err(Http(resp)) => {
             eprintln!(
                 "Server rejected the WebSocket handshake. HTTP status: {}",
@@ -375,7 +392,7 @@ async fn serve(
         }
     };
 
-    let viewer_link = format!("http://{addr}/room/{}", room.room_id);
+    let viewer_link = server.room_link(&room.room_id);
     {
         // .lock in
         let mut guard = panel.lock().unwrap();
