@@ -9,16 +9,23 @@
 //!
 //! Under systemd, a secret given with LoadCredential= sits in the service's credentials
 //! directory ([`CREDENTIALS_DIRECTORY_ENV`]): read-only, readable only by the service's user and
-//! root, but its files may belong to root with an ACL for the user. There the owner and
-//! permission checks are skipped; the file must still be a regular file, not a symlink.
+//! root, but its files may belong to root with an ACL for the user. For a file directly in that
+//! directory (its parent, resolved, is the directory) the owner and permission checks are
+//! skipped. The file is then opened relative to the opened directory (openat) without
+//! following a symlink, so what is read is an entry of that directory and nothing else. Every
+//! other path keeps the strict rules.
 
 use std::{
-    ffi::OsStr,
+    ffi::{CString, OsStr},
     fmt,
     fs::File,
-    io::Read,
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    path::Path,
+    io::{self, Read},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+        io::{AsRawFd, FromRawFd},
+    },
+    path::{Path, PathBuf},
 };
 use subtle::ConstantTimeEq;
 
@@ -128,28 +135,55 @@ pub fn load_named(
     }
 }
 
-/// Whether `path` is a file directly in the systemd credentials directory `credentials`.
-fn in_credentials_dir(path: &Path, credentials: Option<&Path>) -> bool {
-    let (Some(credentials), Some(parent)) = (credentials, path.parent()) else {
-        return false;
+/// When `path` names a file directly in the systemd credentials directory `credentials`: that
+/// directory, resolved, and the file's name.
+fn in_credentials_dir<'a>(
+    path: &'a Path,
+    credentials: Option<&Path>,
+) -> Option<(PathBuf, &'a OsStr)> {
+    let credentials = credentials?.canonicalize().ok()?;
+    let name = path.file_name()?;
+    let parent = path.parent()?.canonicalize().ok()?;
+    (parent == credentials).then_some((credentials, name))
+}
+
+/// Opens `name` inside the directory `dir` without following a symlink at either step.
+fn open_in_dir(dir: &Path, name: &OsStr) -> io::Result<File> {
+    let dir = File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(dir)?;
+    let name = CString::new(name.as_bytes()).map_err(io::Error::other)?;
+    // SAFETY: dir is an open directory, name a NUL-terminated string that lives across the call
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
     };
-    match (credentials.canonicalize(), parent.canonicalize()) {
-        (Ok(credentials), Ok(parent)) => credentials == parent,
-        _ => false,
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
     }
+    // SAFETY: openat returned a new file descriptor that nothing else owns
+    Ok(unsafe { File::from_raw_fd(fd) })
 }
 
 /// Reads a secret file: no symlink, a regular file owned by this user, no permission for group
 /// or others (except in the systemd credentials directory, see the module docs). One trailing
 /// newline is removed.
 fn read_secret_file(path: &Path, credentials: Option<&Path>) -> Result<String, String> {
-    let from_systemd = in_credentials_dir(path, credentials);
     let shown = path.display();
-    let mut file = File::options()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| format!("room secret file {shown}: {e}"))?;
+    let in_credentials = in_credentials_dir(path, credentials);
+    let from_systemd = in_credentials.is_some();
+    let opened = match &in_credentials {
+        Some((dir, name)) => open_in_dir(dir, name),
+        None => File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path),
+    };
+    let mut file = opened.map_err(|e| format!("room secret file {shown}: {e}"))?;
     let meta = file
         .metadata()
         .map_err(|e| format!("room secret file {shown}: {e}"))?;
@@ -300,6 +334,69 @@ mod tests {
         assert!(load(None, Some(link.as_os_str()), c).is_err());
         fs::remove_dir_all(creds).unwrap();
         fs::remove_dir_all(other).unwrap();
+    }
+
+    #[test]
+    fn test_the_credentials_exception_never_reaches_outside_the_directory() {
+        let creds = temp_dir("credentials-paths");
+        let outside = temp_dir("credentials-outside");
+        let c = Some(creds.as_os_str());
+
+        // A group-readable file outside, reached through a symlink in the credentials directory
+        let target = outside.join("secret");
+        write(&target, GOOD, 0o440);
+        let link = creds.join("points-outside");
+        symlink(&target, &link).unwrap();
+        assert!(
+            load(None, Some(link.as_os_str()), c).is_err(),
+            "symlink to outside"
+        );
+
+        // A subdirectory of the credentials directory gets the strict rules
+        fs::create_dir(creds.join("sub")).unwrap();
+        let nested = creds.join("sub").join("secret");
+        write(&nested, GOOD, 0o440);
+        assert!(
+            load(None, Some(nested.as_os_str()), c).is_err(),
+            "subdirectory"
+        );
+
+        // A symlinked subdirectory that leads outside: its parent resolves outside, strict rules
+        symlink(&outside, creds.join("out")).unwrap();
+        let through = creds.join("out").join("secret");
+        assert!(
+            load(None, Some(through.as_os_str()), c).is_err(),
+            "dir symlink"
+        );
+
+        // Paths that resolve to a file really inside are accepted: `..` and a symlinked parent
+        let inside = creds.join("room-secret");
+        write(&inside, GOOD, 0o440);
+        let dotted = creds.join("sub").join("..").join("room-secret");
+        assert_eq!(
+            load(None, Some(dotted.as_os_str()), c).unwrap().expose(),
+            GOOD
+        );
+        let alias = outside.join("creds-alias");
+        symlink(&creds, &alias).unwrap();
+        let via_alias = alias.join("room-secret");
+        assert_eq!(
+            load(None, Some(via_alias.as_os_str()), c).unwrap().expose(),
+            GOOD
+        );
+        // CREDENTIALS_DIRECTORY given through a symlink is resolved too
+        assert_eq!(
+            load(None, Some(inside.as_os_str()), Some(alias.as_os_str()))
+                .unwrap()
+                .expose(),
+            GOOD
+        );
+        // Strict rules for the same group-readable file with no credentials directory
+        let e = load(None, Some(inside.as_os_str()), None).unwrap_err();
+        assert!(e.contains("chmod 600"), "{e}");
+
+        fs::remove_dir_all(creds).unwrap();
+        fs::remove_dir_all(outside).unwrap();
     }
 
     #[test]
