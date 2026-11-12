@@ -282,6 +282,7 @@ pub fn start_session_video(
     mut connected_rx: Receiver<()>,
     source: FrameSource,
     handshake: crate::handshake::SharedHandshake,
+    closing: Closing,
 ) {
     tokio::spawn(async move {
         match tokio::time::timeout(CONNECT_TIMEOUT, connected_rx.recv()).await {
@@ -329,9 +330,12 @@ pub fn start_session_video(
                     };
                     let track = Arc::clone(&track);
                     let stats = Arc::clone(&stats);
+                    let closing = Arc::clone(&closing);
                     let published = frame.published;
                     async move {
-                        let packets = packets?;
+                        // The packetizer's error is not kept: only its kind is reported
+                        let packets =
+                            packets.map_err(|_| SinkError::Failed("RTP packetizing".to_owned()))?;
                         let (count, mut bytes) = (packets.len(), 0);
                         for (i, packet) in packets.into_iter().enumerate() {
                             if let Some(&at) = times.get(i) {
@@ -340,7 +344,10 @@ pub fn start_session_video(
                             // TODO(abs-send-time): stamp the extension here, when the packet
                             // leaves the pacer, not when it was built
                             bytes += RTP_HEADER_SIZE + packet.payload.len();
-                            track.write_rtp(packet).await.map_err(|e| e.to_string())?;
+                            track
+                                .write_rtp(packet)
+                                .await
+                                .map_err(|e| write_error(&closing, &e))?;
                         }
                         let now = std::time::Instant::now();
                         let delay = now.saturating_duration_since(published);
@@ -351,21 +358,67 @@ pub fn start_session_video(
                         if let Some(line) = line {
                             println!("{line}");
                         }
-                        Ok::<(), String>(())
+                        Ok::<(), SinkError>(())
                     }
                 };
-                // The error is not printed: a failed write carries the whole RTP packet
-                if forward_frames(frames_rx, || on_lag.request(), write)
-                    .await
-                    .is_err()
-                {
-                    println!("Error sending video");
+                let result = forward_frames(frames_rx, || on_lag.request(), write).await;
+                if let Some(line) = end_message(&result) {
+                    println!("{line}");
                 }
             }
             Ok(None) => println!("Connection closed before it was established"),
             Err(_) => println!("Connection timed out while waiting to connect"),
         }
     });
+}
+
+/// Set when a session is going away: the viewer left (set before the peer connection is
+/// closed) or the connection dropped. A failed write is then the expected end, not an error.
+pub type Closing = Arc<std::sync::atomic::AtomicBool>;
+
+/// Why a session's sink stopped.
+#[derive(Debug, PartialEq, Eq)]
+enum SinkError {
+    /// The session was closing: the viewer left
+    Closed,
+    /// Anything else, as the kind of failure only: webrtc's error text for a write to a
+    /// stopped connection carries the whole RTP packet (about 2 KB), so it is never printed
+    Failed(String),
+}
+
+/// The sink error for a failed RTP write: expected when the session is closing.
+fn write_error(closing: &std::sync::atomic::AtomicBool, e: &webrtc::error::Error) -> SinkError {
+    if closing.load(std::sync::atomic::Ordering::Relaxed) {
+        SinkError::Closed
+    } else {
+        SinkError::Failed(write_error_kind(e))
+    }
+}
+
+/// What kind of write failure `e` is, without its text. webrtc 0.21's write_rtp fails with
+/// Error::Other, either "track is not binding yet" (unbound) or the Debug of a send error on
+/// the connection's closed driver channel (which holds the packet).
+fn write_error_kind(e: &webrtc::error::Error) -> String {
+    let text = e.to_string();
+    if text.starts_with("track is not binding") {
+        "RTP write: track unbound".to_owned()
+    } else if text.contains("SendError") {
+        "RTP write: connection driver stopped".to_owned()
+    } else {
+        let debug = format!("{e:?}");
+        let variant = debug.split(['(', ' ', '{']).next().unwrap_or("unknown");
+        format!("RTP write: webrtc error {variant}")
+    }
+}
+
+/// The line to print when a session's video ends with `result`: one informative line when the
+/// viewer left, the kind of failure otherwise, nothing on a clean end.
+fn end_message(result: &Result<(), SinkError>) -> Option<String> {
+    match result {
+        Ok(()) => None,
+        Err(SinkError::Closed) => Some("video: viewer left".to_owned()),
+        Err(SinkError::Failed(kind)) => Some(format!("Error sending video: {kind}")),
+    }
 }
 
 /// Shortest time between two keyframe requests of one session after falling behind.
@@ -964,6 +1017,89 @@ mod tests {
         assert!(gate.is_open());
         gate.wait_for_keyframe();
         assert!(!gate.is_open());
+    }
+
+    /// Writes frames; the third write fails with `error`, as webrtc's does once the
+    /// connection's driver is gone. `closing`: whether the session was marked closing first.
+    async fn send_until_failure(
+        closing: bool,
+        error: webrtc::error::Error,
+    ) -> (Result<(), SinkError>, usize) {
+        let (tx, rx) = broadcast::channel(16);
+        for f in [
+            frame(0x67, 0),
+            frame(0x65, 0),
+            frame(0x41, 33),
+            frame(0x41, 66),
+        ] {
+            send(&tx, f);
+        }
+        drop(tx);
+        let flag: Closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let error = std::sync::Mutex::new(Some(error));
+        let mut writes = 0;
+        let result = forward_frames(
+            rx,
+            || {},
+            |_f: EncodedFrame| {
+                writes += 1;
+                let outcome = if writes == 3 {
+                    // The viewer leaves: main marks the session, then closes the connection
+                    if closing {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    let e = error.lock().unwrap().take().unwrap();
+                    Err(write_error(&flag, &e))
+                } else {
+                    Ok(())
+                };
+                std::future::ready(outcome)
+            },
+        )
+        .await;
+        (result, writes)
+    }
+
+    /// webrtc's error for a write to a stopped connection: the send error's Debug, with the
+    /// packet in it
+    fn driver_stopped() -> webrtc::error::Error {
+        webrtc::error::Error::Other(
+            "SendError { .. SenderRtp(RtpSenderId(1), Packet { payload: b\"SECRET-PAYLOAD\" }) }"
+                .to_owned(),
+        )
+    }
+
+    #[tokio::test]
+    async fn test_a_session_that_closes_while_sending_ends_without_an_error() {
+        let (result, writes) = send_until_failure(true, driver_stopped()).await;
+        assert_eq!(result, Err(SinkError::Closed));
+        assert_eq!(writes, 3, "the loop ends at the failed write");
+        assert_eq!(end_message(&result).as_deref(), Some("video: viewer left"));
+        // A closed track fails the same way
+        let unbound = webrtc::error::Error::Other("track is not binding yet".to_owned());
+        assert_eq!(
+            send_until_failure(true, unbound).await.0,
+            Err(SinkError::Closed)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_write_error_while_open_is_reported_without_its_text() {
+        let (result, writes) = send_until_failure(false, driver_stopped()).await;
+        assert_eq!(writes, 3, "the loop still ends at the first error");
+        let line = end_message(&result).unwrap();
+        assert_eq!(
+            line,
+            "Error sending video: RTP write: connection driver stopped"
+        );
+        assert!(!line.contains("SECRET-PAYLOAD"));
+
+        let (result, _) = send_until_failure(false, webrtc::error::Error::ErrBindFailed).await;
+        assert_eq!(
+            end_message(&result).as_deref(),
+            Some("Error sending video: RTP write: webrtc error ErrBindFailed")
+        );
+        assert_eq!(end_message(&Ok(())), None);
     }
 
     #[tokio::test]

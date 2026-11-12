@@ -33,6 +33,17 @@ use webrtc::{
 struct Handler {
     connected_tx: Sender<()>,
     handshake: SharedHandshake,
+    closing: video::Closing,
+}
+
+/// Connection states after which a failed write is the session ending, not an error.
+fn is_ending(state: RTCPeerConnectionState) -> bool {
+    matches!(
+        state,
+        RTCPeerConnectionState::Disconnected
+            | RTCPeerConnectionState::Failed
+            | RTCPeerConnectionState::Closed
+    )
 }
 
 #[async_trait::async_trait]
@@ -47,6 +58,10 @@ impl PeerConnectionEventHandler for Handler {
         if state == RTCPeerConnectionState::Connected {
             handshake::mark(&self.handshake, Phase::Connected);
             let _ = self.connected_tx.try_send(());
+        }
+        if is_ending(state) {
+            self.closing
+                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         println!("connection state: {state}");
     }
@@ -63,6 +78,8 @@ pub struct Session {
     pub source: FrameSource,
     /// When each handshake phase happened since the viewer joined, logged at subscribe
     pub handshake: SharedHandshake,
+    /// Set when the session is going away (see video::Closing)
+    pub closing: video::Closing,
 }
 
 impl Session {
@@ -86,6 +103,7 @@ impl Session {
                             rx,
                             self.source.clone(),
                             Arc::clone(&self.handshake),
+                            Arc::clone(&self.closing),
                         );
                     }
                 } else {
@@ -143,6 +161,7 @@ pub async fn make_offer(
     turn: &[IceServer],
 ) -> Result<(String, Session), Box<dyn std::error::Error>> {
     let handshake = Handshake::shared(tokio::time::Instant::now());
+    let closing: video::Closing = Arc::default();
     let config = RTCConfigurationBuilder::default()
         .with_ice_servers(rtc_ice_servers(turn))
         .build();
@@ -183,6 +202,7 @@ pub async fn make_offer(
         .with_handler(Arc::new(Handler {
             connected_tx,
             handshake: Arc::clone(&handshake),
+            closing: Arc::clone(&closing),
         }))
         .with_udp_addrs(vec!["0.0.0.0:0"])
         .with_media_engine(media_engine)
@@ -225,6 +245,7 @@ pub async fn make_offer(
         connected_rx: Some(connected_rx),
         source,
         handshake,
+        closing,
     };
     Ok((offer_sdp, session))
 }
@@ -247,6 +268,17 @@ mod tests {
     use super::*;
     use tokio::sync::broadcast;
     use webrtc::media_stream::Track;
+
+    #[test]
+    fn test_ending_states() {
+        use RTCPeerConnectionState as S;
+        for state in [S::Disconnected, S::Failed, S::Closed] {
+            assert!(is_ending(state), "{state}");
+        }
+        for state in [S::New, S::Connecting, S::Connected] {
+            assert!(!is_ending(state), "{state}");
+        }
+    }
 
     #[test]
     fn test_ice_servers_are_stun_plus_the_turn_ones() {

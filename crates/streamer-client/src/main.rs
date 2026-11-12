@@ -447,6 +447,10 @@ async fn serve(
 
         if let ServerToHost::ViewerLeft { viewer_id } = &msg {
             if let Some(session) = sessions.remove(viewer_id) {
+                // Before closing: the video task's next write fails, and that is its end
+                session
+                    .closing
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
                 let _ = session.pc.close().await;
             }
             println!("active sessions: {}", sessions.len());
