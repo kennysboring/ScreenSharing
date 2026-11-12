@@ -88,6 +88,29 @@ file target/x86_64-unknown-linux-musl/release/signaling-server   # "statically l
 8. `systemctl enable --now cert-expiry-check.timer traffic-cutoff.timer`.
 9. Test from a phone on mobile data, then watch the first month's bill.
 
+## TURN credentials: what coturn 4.18 does (measured)
+
+Tested on coturn 4.18.0 (Docker) with credentials from the signaling server and a minimal TURN
+client:
+
+- An expired credential cannot create a new allocation ("time-limited username timestamp is
+  in the past").
+- An allocation created before the credential expired is **not** dropped when it expires:
+  refreshes, new permissions and data keep working, even after the nonce goes stale and
+  coturn asks to re-authenticate (438): it accepts the expired credential again. An
+  allocation can therefore live on indefinitely while its client refreshes it.
+- Refreshing an allocation with a different, valid credential fails with 441 (Wrong
+  Credentials): a session's credential cannot be swapped.
+
+So the 6-hour validity limits how long a credential can **start** allocations, not how long
+they last. Any viewer page receives a credential, so whoever copies one can keep a relay open.
+
+**Decision: accept the limits rather than restart coturn every day.** A daily restart would
+drop legitimate sessions too. What bounds the cost instead: `max-bps` (8 Mbit/s per session),
+`bps-capacity` (24 Mbit/s in total), `user-quota`/`total-quota`, `denied-peer-ip` (no private
+targets), and the 90 GB monthly traffic cutoff. Revisit if the traffic graphs show relaying
+that no room explains.
+
 ## If something fails
 
 - **Renewal:** `cert-expiry-check.service` fails and logs a warning with under 3 days left.
