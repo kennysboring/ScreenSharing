@@ -7,7 +7,13 @@ use common::IceServer;
 use rtc::{
     interceptor::{Registry, Slot},
     media_stream::MediaStreamTrack,
-    peer_connection::configuration::media_engine::MIME_TYPE_H264,
+    peer_connection::configuration::{
+        interceptor_registry::{
+            configure_rtcp_reports, configure_simulcast_extension_headers,
+            configure_twcc_receiver_only,
+        },
+        media_engine::MIME_TYPE_H264,
+    },
     rtp_transceiver::{
         PayloadType,
         rtp_sender::{
@@ -23,7 +29,7 @@ use webrtc::{
     peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceConnectionState, RTCIceServer,
-        RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription,
+        RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription, StatsSelector,
         register_default_interceptors,
     },
     rtp_transceiver::RtpSender,
@@ -110,6 +116,8 @@ impl Session {
                     println!("no codec negotiated");
                 }
 
+                spawn_retransmission_report(Arc::clone(&self.pc), Arc::clone(&self.closing));
+
                 for candidate in std::mem::take(&mut self.pending) {
                     let _ = self.pc.add_ice_candidate(candidate).await;
                 }
@@ -137,6 +145,67 @@ fn h264_fmtp_line(level: u8) -> String {
     format!("level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e0{level:02x}")
 }
 
+/// For tests only (the degraded-network test's comparison without NACK), not a streamer
+/// option: set to `1`, sessions offer no generic NACK and nothing answers one; PLI and FIR
+/// keyframe requests stay.
+pub const TEST_DISABLE_NACK_ENV: &str = "SCREENSHARING_TEST_DISABLE_NACK";
+
+/// Whether [`TEST_DISABLE_NACK_ENV`] is set to `1`.
+fn nack_disabled_for_test() -> bool {
+    std::env::var_os(TEST_DISABLE_NACK_ENV).is_some_and(|v| v == "1")
+}
+
+/// webrtc-rs's default interceptors. With `nack`, as they are: generic NACK offered and answered
+/// from a 1024-packet send buffer (configure_nack). Without, the same minus configure_nack.
+fn interceptors(
+    media_engine: &mut MediaEngine,
+    nack: bool,
+) -> Result<Registry, rtc::shared::error::Error> {
+    if nack {
+        return register_default_interceptors(Registry::new(), media_engine);
+    }
+    configure_simulcast_extension_headers(media_engine)?;
+    let registry = configure_twcc_receiver_only(Registry::new(), media_engine)?;
+    Ok(configure_rtcp_reports(registry))
+}
+
+/// How often each session prints its retransmission counts.
+const RETRANSMISSION_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The retransmission line from the outbound streams' (NACKs received, packets retransmitted),
+/// cumulative since the session started.
+fn retransmission_line(streams: impl Iterator<Item = (u32, u64)>) -> String {
+    let (nacks, packets) =
+        streams.fold((0u64, 0u64), |(n, p), (sn, sp)| (n + u64::from(sn), p + sp));
+    format!("video: retransmission: {nacks} NACKs received, {packets} packets retransmitted")
+}
+
+/// Every [`RETRANSMISSION_REPORT_INTERVAL`] until the session is closing, prints what
+/// webrtc-rs's NACK responder did (from the connection's outbound RTP stats).
+fn spawn_retransmission_report(pc: Arc<dyn PeerConnection>, closing: video::Closing) {
+    tokio::spawn(async move {
+        let mut ticks = tokio::time::interval(RETRANSMISSION_REPORT_INTERVAL);
+        ticks.tick().await;
+        loop {
+            ticks.tick().await;
+            if closing.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            let report = pc
+                .get_stats(std::time::Instant::now(), StatsSelector::None)
+                .await;
+            println!(
+                "{}",
+                retransmission_line(
+                    report
+                        .outbound_rtp_streams()
+                        .map(|s| (s.nack_count, s.retransmitted_packets_sent))
+                )
+            );
+        }
+    });
+}
+
 /// The public STUN server, always offered.
 const STUN_URL: &str = "stun:stun.l.google.com:19302";
 
@@ -159,6 +228,15 @@ fn rtc_ice_servers(turn: &[IceServer]) -> Vec<RTCIceServer> {
 pub async fn make_offer(
     source: FrameSource,
     turn: &[IceServer],
+) -> Result<(String, Session), Box<dyn std::error::Error>> {
+    make_offer_with(source, turn, !nack_disabled_for_test()).await
+}
+
+/// [`make_offer`] with generic NACK on or off (see [`interceptors`]).
+async fn make_offer_with(
+    source: FrameSource,
+    turn: &[IceServer],
+    nack: bool,
 ) -> Result<(String, Session), Box<dyn std::error::Error>> {
     let handshake = Handshake::shared(tokio::time::Instant::now());
     let closing: video::Closing = Arc::default();
@@ -190,7 +268,7 @@ pub async fn make_offer(
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(video_codec.clone(), RtpCodecKind::Video)?;
     // Last in the chain: hands PLI/FIR to the session as track events
-    let registry = register_default_interceptors(Registry::new(), &mut media_engine)?.with(
+    let registry = interceptors(&mut media_engine, nack)?.with(
         Slot::from(FORWARDER_SLOT),
         KeyframeRequestForwarder::default(),
     );
@@ -269,6 +347,42 @@ mod tests {
     use tokio::sync::broadcast;
     use webrtc::media_stream::Track;
 
+    #[tokio::test]
+    async fn test_offer_without_nack_keeps_pli_and_fir() {
+        let (sdp, _session) = make_offer_with(test_source(), &[], false)
+            .await
+            .expect("should create offer");
+        assert!(
+            !sdp.lines().any(|l| l == "a=rtcp-fb:102 nack"),
+            "no generic NACK"
+        );
+        assert!(sdp.contains("a=rtcp-fb:102 nack pli"));
+        assert!(sdp.contains("a=rtcp-fb:102 ccm fir"));
+    }
+
+    #[test]
+    fn test_nack_is_on_unless_the_test_variable_says_1() {
+        // The variable is not set in the test environment
+        assert_eq!(
+            std::env::var_os(TEST_DISABLE_NACK_ENV),
+            None,
+            "unset for this test"
+        );
+        assert!(!nack_disabled_for_test());
+    }
+
+    #[test]
+    fn test_retransmission_line_sums_the_streams() {
+        assert_eq!(
+            retransmission_line([(3, 5), (1, 2)].into_iter()),
+            "video: retransmission: 4 NACKs received, 7 packets retransmitted"
+        );
+        assert_eq!(
+            retransmission_line(std::iter::empty()),
+            "video: retransmission: 0 NACKs received, 0 packets retransmitted"
+        );
+    }
+
     #[test]
     fn test_ending_states() {
         use RTCPeerConnectionState as S;
@@ -336,6 +450,8 @@ mod tests {
         // The browser may only send the keyframe requests the offer allows
         assert!(sdp.contains("a=rtcp-fb:102 nack pli"));
         assert!(sdp.contains("a=rtcp-fb:102 ccm fir"));
+        // Generic NACK, answered by webrtc-rs's responder
+        assert!(sdp.lines().any(|l| l == "a=rtcp-fb:102 nack"));
         assert!(!session.answered);
         assert!(session.pending.is_empty());
 
