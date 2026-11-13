@@ -3,7 +3,7 @@
 use crate::handshake::{self, Handshake, Phase, SharedHandshake};
 use crate::keyframe::{FORWARDER_SLOT, KeyframeRequestForwarder};
 use crate::video::{self, FrameSource};
-use common::IceServer;
+use common::{IceServer, SignalMessage, ViewerId};
 use rtc::{
     interceptor::{Registry, Slot},
     media_stream::MediaStreamTrack,
@@ -22,24 +22,73 @@ use rtc::{
         },
     },
 };
-use std::sync::Arc;
-use tokio::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, OnceLock};
+use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
 use webrtc::{
     media_stream::track_local::{TrackLocal, static_rtp::TrackLocalStaticRTP},
     peer_connection::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
-        RTCConfigurationBuilder, RTCIceCandidateInit, RTCIceConnectionState, RTCIceServer,
-        RTCPeerConnectionIceEvent, RTCPeerConnectionState, RTCSessionDescription, StatsSelector,
-        register_default_interceptors,
+        RTCConfigurationBuilder, RTCIceCandidate, RTCIceCandidateInit, RTCIceConnectionState,
+        RTCIceGatheringState, RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
+        RTCSessionDescription, StatsSelector, register_default_interceptors,
     },
     rtp_transceiver::RtpSender,
 };
+
+/// The streamer's own ICE candidates on their way to the viewers (trickle ICE): for each
+/// session, its candidates in the order gathered, then the end of candidates. The serve loop
+/// sends them after that viewer's offer.
+pub type IceOutbox = UnboundedSender<(ViewerId, SignalMessage)>;
+
+/// Where a local candidate belongs in the offer: its media section and ICE username fragment,
+/// so the browser matches it to this session (and drops one from an older session).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct IceTarget {
+    mid: Option<String>,
+    ufrag: Option<String>,
+}
+
+impl IceTarget {
+    /// From the offer: the first `a=mid:` and `a=ice-ufrag:` (one bundled media section).
+    fn from_sdp(sdp: &str) -> Self {
+        let value = |prefix: &str| {
+            sdp.lines()
+                .find_map(|line| line.trim_end().strip_prefix(prefix))
+                .map(str::to_owned)
+        };
+        Self {
+            mid: value("a=mid:"),
+            ufrag: value("a=ice-ufrag:"),
+        }
+    }
+
+    /// An ICE message for `candidate` (the a=candidate value), or the end of candidates when
+    /// empty. The library's own `to_json` sets `sdpMid: ""`, which a browser refuses.
+    fn message(&self, candidate: String) -> SignalMessage {
+        SignalMessage::Ice {
+            candidate,
+            sdp_mid: self.mid.clone(),
+            sdp_mline_index: Some(0),
+            username_fragment: self.ufrag.clone(),
+        }
+    }
+}
+
+/// The ICE message for a gathered local candidate; `None` if it cannot be written out.
+fn candidate_message(candidate: &RTCIceCandidate, target: &IceTarget) -> Option<SignalMessage> {
+    let init = candidate.to_json().ok()?;
+    (!init.candidate.is_empty()).then(|| target.message(init.candidate))
+}
 
 #[derive(Clone)]
 struct Handler {
     connected_tx: Sender<()>,
     handshake: SharedHandshake,
     closing: video::Closing,
+    viewer: ViewerId,
+    ice_outbox: IceOutbox,
+    /// Set from the offer before gathering starts (at set_local_description)
+    ice_target: Arc<OnceLock<IceTarget>>,
 }
 
 /// Connection states after which a failed write is the session ending, not an error.
@@ -54,7 +103,24 @@ fn is_ending(state: RTCPeerConnectionState) -> bool {
 
 #[async_trait::async_trait]
 impl PeerConnectionEventHandler for Handler {
-    async fn on_ice_candidate(&self, _event: RTCPeerConnectionIceEvent) {}
+    // Neither the candidate nor an error is ever printed: candidates carry IP addresses
+    async fn on_ice_candidate(&self, event: RTCPeerConnectionIceEvent) {
+        if let Some(target) = self.ice_target.get()
+            && let Some(message) = candidate_message(&event.candidate, target)
+        {
+            // Fails only once the serve loop has ended
+            let _ = self.ice_outbox.send((self.viewer, message));
+        }
+    }
+    async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+        if state == RTCIceGatheringState::Complete
+            && let Some(target) = self.ice_target.get()
+        {
+            let _ = self
+                .ice_outbox
+                .send((self.viewer, target.message(String::new())));
+        }
+    }
     async fn on_ice_connection_state_change(&self, state: RTCIceConnectionState) {
         if state == RTCIceConnectionState::Connected {
             handshake::mark(&self.handshake, Phase::IceConnected);
@@ -224,24 +290,32 @@ fn rtc_ice_servers(turn: &[IceServer]) -> Vec<RTCIceServer> {
 }
 
 /// `turn`: the TURN servers from the signaling server's latest iceServers message (empty
-/// without TURN).
+/// without TURN). The session's own candidates go to `ice_outbox`, tagged with `viewer`, as
+/// they are gathered: send them after the returned offer.
 pub async fn make_offer(
     source: FrameSource,
     turn: &[IceServer],
+    viewer: ViewerId,
+    ice_outbox: IceOutbox,
 ) -> Result<(String, Session), Box<dyn std::error::Error>> {
-    make_offer_with(source, turn, !nack_disabled_for_test()).await
+    let nack = !nack_disabled_for_test();
+    make_offer_with(source, rtc_ice_servers(turn), nack, viewer, ice_outbox).await
 }
 
-/// [`make_offer`] with generic NACK on or off (see [`interceptors`]).
+/// [`make_offer`] with the ICE servers given and generic NACK on or off (see
+/// [`interceptors`]).
 async fn make_offer_with(
     source: FrameSource,
-    turn: &[IceServer],
+    ice_servers: Vec<RTCIceServer>,
     nack: bool,
+    viewer: ViewerId,
+    ice_outbox: IceOutbox,
 ) -> Result<(String, Session), Box<dyn std::error::Error>> {
     let handshake = Handshake::shared(tokio::time::Instant::now());
     let closing: video::Closing = Arc::default();
+    let ice_target: Arc<OnceLock<IceTarget>> = Arc::default();
     let config = RTCConfigurationBuilder::default()
-        .with_ice_servers(rtc_ice_servers(turn))
+        .with_ice_servers(ice_servers)
         .build();
 
     let video_codec = RTCRtpCodecParameters {
@@ -281,6 +355,9 @@ async fn make_offer_with(
             connected_tx,
             handshake: Arc::clone(&handshake),
             closing: Arc::clone(&closing),
+            viewer,
+            ice_outbox,
+            ice_target: Arc::clone(&ice_target),
         }))
         .with_udp_addrs(vec!["0.0.0.0:0"])
         .with_media_engine(media_engine)
@@ -312,6 +389,8 @@ async fn make_offer_with(
 
     let offer = pc.create_offer(None).await?;
     let offer_sdp = offer.sdp.clone();
+    // Before set_local_description: that starts gathering, and each candidate needs the target
+    let _ = ice_target.set(IceTarget::from_sdp(&offer_sdp));
     pc.set_local_description(offer).await?;
 
     let session: Session = Session {
@@ -344,14 +423,22 @@ async fn negotiated_payload_type(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
     use tokio::sync::broadcast;
     use webrtc::media_stream::Track;
 
     #[tokio::test]
     async fn test_offer_without_nack_keeps_pli_and_fir() {
-        let (sdp, _session) = make_offer_with(test_source(), &[], false)
-            .await
-            .expect("should create offer");
+        let (outbox, _) = tokio::sync::mpsc::unbounded_channel();
+        let (sdp, _session) = make_offer_with(
+            test_source(),
+            rtc_ice_servers(&[]),
+            false,
+            ViewerId(0),
+            outbox,
+        )
+        .await
+        .expect("should create offer");
         assert!(
             !sdp.lines().any(|l| l == "a=rtcp-fb:102 nack"),
             "no generic NACK"
@@ -409,6 +496,84 @@ mod tests {
         assert_eq!(servers[1].credential, "cred");
     }
 
+    #[test]
+    fn test_ice_target_comes_from_the_offer() {
+        let sdp = "v=0\r\na=group:BUNDLE 0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\n\
+                   a=ice-ufrag:AbCd\r\na=ice-pwd:x\r\na=mid:0\r\n";
+        let target = IceTarget::from_sdp(sdp);
+        assert_eq!(target.mid.as_deref(), Some("0"));
+        assert_eq!(target.ufrag.as_deref(), Some("AbCd"));
+        assert_eq!(IceTarget::from_sdp("v=0\r\n"), IceTarget::default());
+    }
+
+    #[test]
+    fn test_end_of_candidates_is_an_empty_candidate_for_the_same_section() {
+        let target = IceTarget {
+            mid: Some("0".to_owned()),
+            ufrag: Some("AbCd".to_owned()),
+        };
+        let json = serde_json::to_value(target.message(String::new())).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({"type": "ice", "candidate": "", "sdpMid": "0",
+                               "sdpMLineIndex": 0, "usernameFragment": "AbCd"})
+        );
+    }
+
+    /// The session's own messages: its candidates, each for the offer's section and ufrag,
+    /// then the end of candidates, last. Without STUN, so only host candidates (this machine
+    /// has a non-loopback interface). Asserts print no candidate.
+    #[tokio::test]
+    async fn test_local_candidates_then_the_end_go_to_the_outbox() {
+        let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
+        let viewer = ViewerId(7);
+        let (sdp, _session) = make_offer_with(test_source(), Vec::new(), true, viewer, outbox)
+            .await
+            .expect("should create offer");
+        let target = IceTarget::from_sdp(&sdp);
+        assert!(
+            target.mid.is_some() && target.ufrag.is_some(),
+            "the offer has mid and ufrag"
+        );
+
+        let mut candidates = 0;
+        loop {
+            let (to, message) = tokio::time::timeout(Duration::from_secs(5), inbox.recv())
+                .await
+                .expect("gathering ends within 5 s")
+                .expect("outbox open");
+            assert_eq!(to, viewer);
+            let SignalMessage::Ice {
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                username_fragment,
+            } = message
+            else {
+                panic!("only ICE messages go to the outbox");
+            };
+            assert!(sdp_mid == target.mid, "the offer's mid");
+            assert!(username_fragment == target.ufrag, "the offer's ufrag");
+            assert_eq!(sdp_mline_index, Some(0));
+            if candidate.is_empty() {
+                break;
+            }
+            assert!(candidate.starts_with("candidate:"), "a candidate line");
+            candidates += 1;
+        }
+        assert!(
+            candidates >= 1,
+            "at least one host candidate before the end"
+        );
+        let after = tokio::time::timeout(Duration::from_millis(300), inbox.recv()).await;
+        assert!(after.is_err(), "nothing after the end of candidates");
+    }
+
+    /// An outbox whose receiver is gone: the candidates are not looked at.
+    fn discarded_outbox() -> IceOutbox {
+        tokio::sync::mpsc::unbounded_channel().0
+    }
+
     /// A source nobody listens to and that cannot produce keyframes, at the test file's level.
     fn test_source() -> FrameSource {
         source_at_level(crate::video::TEST_VIDEO_H264_LEVEL)
@@ -430,7 +595,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_make_offer_announces_the_source_level() {
-        let (sdp, session) = make_offer(source_at_level(40), &[])
+        let (sdp, session) = make_offer(source_at_level(40), &[], ViewerId(0), discarded_outbox())
             .await
             .expect("should create offer");
         assert!(sdp.contains("profile-level-id=42e028"));
@@ -439,7 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_make_offer_negotiates_h264_video() {
-        let (sdp, session) = make_offer(test_source(), &[])
+        let (sdp, session) = make_offer(test_source(), &[], ViewerId(0), discarded_outbox())
             .await
             .expect("should create offer");
 
@@ -460,7 +625,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_make_offer_track_has_ssrc() {
-        let (_sdp, session) = make_offer(test_source(), &[])
+        let (_sdp, session) = make_offer(test_source(), &[], ViewerId(0), discarded_outbox())
             .await
             .expect("should create offer");
 
@@ -472,7 +637,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_negotiated_payload_type_uses_registered_h264() {
-        let (_sdp, session) = make_offer(test_source(), &[])
+        let (_sdp, session) = make_offer(test_source(), &[], ViewerId(0), discarded_outbox())
             .await
             .expect("should create offer");
 

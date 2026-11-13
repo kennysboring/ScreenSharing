@@ -323,6 +323,61 @@ mod tests {
         assert!(host_rx.try_recv().is_err());
     }
 
+    /// Trickle ICE: the host's offer, a candidate and the end of candidates reach only the
+    /// viewer they are for, in the order sent.
+    #[test]
+    fn test_handle_host_message_relays_ice_in_order_to_the_right_viewer() {
+        let host_id = Uuid::new_v4();
+        let (host_tx, _host_rx) = channel::<ServerToHost>(8);
+        let (other_tx, mut other_rx) = channel::<ServerToViewer>(8);
+        let (viewer_tx, mut viewer_rx) = channel::<ServerToViewer>(8);
+        let state = room_with_channels(host_id, host_tx, other_tx);
+        state
+            .lock()
+            .unwrap()
+            .0
+            .get_mut("room")
+            .expect("room")
+            .viewers
+            .insert(ViewerId(1), viewer_tx);
+
+        let sent = [
+            r#"{"type":"signalToViewer","to":1,"message":{"type":"offer","sdp":"x"}}"#,
+            r#"{"type":"signalToViewer","to":1,"message":{"type":"ice","candidate":"candidate:1 1 udp 1 192.0.2.1 9 typ host","sdpMid":"0","sdpMLineIndex":0,"usernameFragment":"u"}}"#,
+            r#"{"type":"signalToViewer","to":1,"message":{"type":"ice","candidate":"","sdpMid":"0","sdpMLineIndex":0,"usernameFragment":"u"}}"#,
+        ];
+        for json in sent {
+            assert!(handle_host_message(json, &state, "room", host_id));
+        }
+
+        let ice = |candidate: &str| ServerToViewer::SignalFromHost {
+            message: SignalMessage::Ice {
+                candidate: candidate.to_owned(),
+                sdp_mid: Some("0".to_owned()),
+                sdp_mline_index: Some(0),
+                username_fragment: Some("u".to_owned()),
+            },
+        };
+        let offer = ServerToViewer::SignalFromHost {
+            message: SignalMessage::Offer {
+                sdp: "x".to_owned(),
+            },
+        };
+        let expected = [
+            offer,
+            ice("candidate:1 1 udp 1 192.0.2.1 9 typ host"),
+            ice(""),
+        ];
+        for message in expected {
+            assert_eq!(viewer_rx.try_recv().expect("in order"), message);
+        }
+        assert!(viewer_rx.try_recv().is_err(), "nothing more");
+        assert!(
+            other_rx.try_recv().is_err(),
+            "the other viewer gets nothing"
+        );
+    }
+
     #[test]
     fn test_handle_host_message_answer_rejected() {
         let host_id = Uuid::new_v4();

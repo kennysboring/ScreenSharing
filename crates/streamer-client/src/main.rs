@@ -15,7 +15,7 @@ use common::stop::StopSignals;
 use common::{HostToServer, ServerToHost, SignalMessage, ViewerId};
 use futures_util::{SinkExt, StreamExt};
 use panel::{PANEL_URL, Panel, Phase, SharedPanel, apply_server_message, run_panel};
-use peer::{Session, make_offer};
+use peer::{IceOutbox, Session, make_offer};
 use signaling::{ServerAddr, build_ws_request, connect_host, create_room, http_client};
 use std::{
     collections::{HashMap, HashSet},
@@ -428,9 +428,24 @@ async fn serve(
     let mut sessions: HashMap<ViewerId, Session> = HashMap::new();
     // TURN servers from the latest iceServers message, for the next offer (empty: STUN only)
     let mut turn_servers: Vec<common::IceServer> = Vec::new();
+    // The sessions' own ICE candidates (trickle). Read only here, at the top of the loop, so a
+    // viewer's offer (sent below, in the same pass that creates the session) always goes first.
+    let (ice_outbox, mut ice_inbox) = tokio::sync::mpsc::unbounded_channel();
     loop {
         let message = tokio::select! {
             message = split_stream.next() => message,
+            Some((viewer_id, signal)) = ice_inbox.recv() => {
+                // A viewer that left gets nothing more. Never printed: candidates carry IPs
+                if !sessions.contains_key(&viewer_id) {
+                    continue;
+                }
+                let reply = HostToServer::SignalToViewer { to: viewer_id, message: signal };
+                let Ok(json) = serde_json::to_string(&reply) else { continue };
+                if split_sink.send(Message::Text(json.into())).await.is_err() {
+                    break;
+                }
+                continue;
+            }
             why = running.ended() => {
                 eprintln!("screen capture ended: {why}");
                 return ExitCode::FAILURE;
@@ -488,7 +503,7 @@ async fn serve(
             // Before the session subscribes, while the encoder may still be idle
             source.viewer_joining();
             let Some(offer_json) =
-                start_session(viewer_id, &mut sessions, source, &turn_servers).await
+                start_session(viewer_id, &mut sessions, source, &turn_servers, &ice_outbox).await
             else {
                 continue;
             };
@@ -544,8 +559,10 @@ async fn start_session(
     sessions: &mut HashMap<ViewerId, Session>,
     source: &FrameSource,
     turn_servers: &[common::IceServer],
+    ice_outbox: &IceOutbox,
 ) -> Option<String> {
-    let (sdp, session) = match make_offer(source.clone(), turn_servers).await {
+    let offer = make_offer(source.clone(), turn_servers, viewer_id, ice_outbox.clone());
+    let (sdp, session) = match offer.await {
         Ok(pair) => pair,
         // Not printed: WebRTC errors can quote the SDP
         Err(_) => {

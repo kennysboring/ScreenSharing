@@ -138,6 +138,58 @@
   </div>
 
   <script>
+    // ice-buffer: begin (tested by page-tests/ice_buffer.test.mjs)
+    // The host's ICE candidates (trickle ICE), applied in arrival order once the current peer
+    // connection has the host's offer as its remote description; kept until then. An empty
+    // candidate is the end of candidates and is applied like the others, so it stays last.
+    function createIceBuffer() {
+      let pending = [];
+      let target = null; // the peer connection that has the offer
+      let draining = false;
+
+      async function drain() {
+        if (draining || !target) return;
+        draining = true;
+        const pc = target;
+        while (pending.length > 0 && target === pc) {
+          try {
+            await pc.addIceCandidate(pending.shift());
+          } catch (e) {
+            // One refused candidate (another session's, say) must not stop the rest
+          }
+        }
+        draining = false;
+        // A candidate that arrived for a newer connection while this one drained
+        if (target && target !== pc) drain();
+      }
+
+      return {
+        // A candidate from the host: applied now if possible, in order
+        add(init) {
+          pending.push(init);
+          return drain();
+        },
+        // A new peer connection without the offer yet: keep what arrived so far for it
+        newConnection() {
+          target = null;
+        },
+        // The connection has the offer: apply everything kept, in order
+        ready(pc) {
+          target = pc;
+          return drain();
+        },
+        // The connection is gone: what was kept belongs to nothing
+        clear() {
+          pending = [];
+          target = null;
+        },
+        get size() {
+          return pending.length;
+        },
+      };
+    }
+    // ice-buffer: end
+
     // WebRTC settings: the public STUN server, plus the TURN servers (with temporary
     // credentials) the signaling server sends when the viewer is admitted
     const STUN_SERVERS = [
@@ -157,8 +209,7 @@
     let ws = null;
     let pc = null;
     let remoteStream = null;
-    let iceCandidateQueue = [];
-    let isRemoteDescriptionSet = false;
+    const iceBuffer = createIceBuffer();
     let reconnectDelay = 1000;
     let reconnectTimeout = null;
     let hasConnectedOnce = false;
@@ -179,7 +230,9 @@
       }
     }
 
-    function closePeerConnection() {
+    // keepCandidates: a new offer replaces the connection, and the candidates that arrived just
+    // before it may be its own
+    function closePeerConnection(keepCandidates = false) {
       if (pc) {
         pc.onicecandidate = null;
         pc.ontrack = null;
@@ -188,8 +241,11 @@
         pc = null;
       }
       remoteStream = null;
-      iceCandidateQueue = [];
-      isRemoteDescriptionSet = false;
+      if (keepCandidates) {
+        iceBuffer.newConnection();
+      } else {
+        iceBuffer.clear();
+      }
     }
 
     function resetVideo() {
@@ -197,7 +253,7 @@
     }
 
     function createNewPeerConnection() {
-      closePeerConnection();
+      closePeerConnection(true);
 
       try {
         pc = new RTCPeerConnection({ iceServers: iceServers });
@@ -270,18 +326,8 @@
           sdp: offerSdp
         }));
         if (peer !== pc) return; // Guard against racing offers
-        isRemoteDescriptionSet = true;
-
-        // Drain and apply the queued ICE candidates
-        while (iceCandidateQueue.length > 0) {
-          if (peer !== pc) return;
-          const candidate = iceCandidateQueue.shift();
-          try {
-            await peer.addIceCandidate(candidate);
-          } catch (e) {
-            // Ignore a single candidate failure so the connection does not break
-          }
-        }
+        // The host's candidates that arrived before the offer was applied, in order
+        await iceBuffer.ready(peer);
 
         if (peer !== pc) return;
         const answer = await peer.createAnswer();
@@ -306,25 +352,15 @@
       }
     }
 
-    async function handleIceCandidate(candidateData) {
-      if (!candidateData || !candidateData.candidate) return;
-
-      const iceInit = {
+    // A candidate from the host, or the end of candidates (an empty candidate)
+    function handleIceCandidate(candidateData) {
+      if (!candidateData || typeof candidateData.candidate !== 'string') return;
+      iceBuffer.add({
         candidate: candidateData.candidate,
         sdpMid: candidateData.sdpMid ?? null,
         sdpMLineIndex: candidateData.sdpMLineIndex ?? null,
         usernameFragment: candidateData.usernameFragment ?? null
-      };
-
-      if (!isRemoteDescriptionSet || !pc) {
-        iceCandidateQueue.push(iceInit);
-      } else {
-        try {
-          await pc.addIceCandidate(iceInit);
-        } catch (err) {
-          // Ignore a failure on an individual candidate
-        }
-      }
+      });
     }
 
     function connectWebSocket() {
