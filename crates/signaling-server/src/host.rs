@@ -4,6 +4,7 @@ use crate::rooms::close_message;
 use crate::rooms::{
     MAX_MESSAGE_SIZE, SharedState, is_current_host, register_host, remove_viewer, unregister_host,
 };
+use crate::shutdown::{Shutdown, Stopping};
 use crate::turn::{self, SharedTurn};
 use axum::Extension;
 use axum::{
@@ -14,7 +15,10 @@ use axum::{
     http::{HeaderMap, StatusCode, header::AUTHORIZATION},
     response,
 };
-use common::{CLOSE_ROOM_EXPIRED, HostToServer, ServerToHost, ServerToViewer, SignalMessage};
+use common::{
+    CLOSE_ROOM_EXPIRED, CLOSE_SERVER_SHUTTING_DOWN, HostToServer, ServerToHost, ServerToViewer,
+    SignalMessage,
+};
 use futures_util::{SinkExt, StreamExt};
 use std::time::Instant;
 use tokio::sync::mpsc::{Receiver, error::TrySendError};
@@ -24,6 +28,7 @@ pub async fn ws_host(
     Path(room_id): Path<String>,
     State(state): State<SharedState>,
     Extension(turn): Extension<SharedTurn>,
+    Extension(shutdown): Extension<Shutdown>,
     header: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<response::Response, StatusCode> {
@@ -48,9 +53,12 @@ pub async fn ws_host(
         registered
     }; // .lock out
 
+    let stopping = shutdown.listener();
     Ok(ws
         .max_message_size(MAX_MESSAGE_SIZE)
-        .on_upgrade(move |socket| web_socket_upgrade_host(socket, receiver, id, state, room_id)))
+        .on_upgrade(move |socket| {
+            web_socket_upgrade_host(socket, receiver, id, state, room_id, stopping)
+        }))
 }
 
 async fn web_socket_upgrade_host(
@@ -59,6 +67,7 @@ async fn web_socket_upgrade_host(
     id_host: Uuid,
     state: SharedState,
     room_id: String,
+    mut stopping: Stopping,
 ) {
     println!("WebSocket established");
 
@@ -66,6 +75,10 @@ async fn web_socket_upgrade_host(
 
     loop {
         tokio::select! {
+            () = stopping.wait() => {
+                let _ = sink.send(close_message(CLOSE_SERVER_SHUTTING_DOWN)).await;
+                break;
+            }
             ws_receiver = receiver.recv() => {
                 match ws_receiver {
                     Some(ServerToHost::RoomExpired) => {

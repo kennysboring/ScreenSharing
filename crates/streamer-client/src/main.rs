@@ -11,6 +11,7 @@ mod tls;
 mod video;
 
 use common::secret::Secret;
+use common::stop::StopSignals;
 use common::{HostToServer, ServerToHost, SignalMessage, ViewerId};
 use futures_util::{SinkExt, StreamExt};
 use panel::{PANEL_URL, Panel, Phase, SharedPanel, apply_server_message, run_panel};
@@ -281,6 +282,14 @@ async fn start_source(
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    // First: from here on SIGINT and SIGTERM stop the program in order, whatever its phase
+    let mut stop = match StopSignals::install() {
+        Ok(stop) => stop,
+        Err(e) => {
+            eprintln!("cannot handle SIGINT/SIGTERM: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let options = match parse_args(args()) {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -309,7 +318,17 @@ async fn main() -> ExitCode {
     // portal dialog) stops the program before a room is created. No session listens yet, so
     // the first receiver is dropped: sessions subscribe later.
     let (frames_tx, _) = broadcast::channel(FRAME_CHANNEL_CAPACITY);
-    let (source, mut running) = match start_source(&options, frames_tx).await {
+    // A signal here abandons the start (a portal dialog may wait for the user indefinitely).
+    // Nothing is encoded yet; the process exits and the portal ends its session with the
+    // process's D-Bus connection.
+    let started = tokio::select! {
+        started = start_source(&options, frames_tx) => started,
+        name = stop.recv() => {
+            println!("stopping ({name}) before the source started");
+            return ExitCode::SUCCESS;
+        }
+    };
+    let (source, mut running) = match started {
         Ok(started) => started,
         Err(msg) => {
             eprintln!("{msg}");
@@ -317,15 +336,24 @@ async fn main() -> ExitCode {
         }
     };
 
-    let code = serve(&server, &room_secret, &source, &mut running).await;
-    // Every way out (Ctrl+C, the server closing, an error) stops the capture and closes the
-    // portal session, so the compositor stops sharing
-    running.stop().await;
+    let code = tokio::select! {
+        code = serve(&server, &room_secret, &source, &mut running) => code,
+        name = stop.recv() => {
+            println!("stopping ({name})");
+            ExitCode::SUCCESS
+        }
+    };
+    // Every way out (a signal, the server closing, an error) stops the capture and closes the
+    // portal session, so the compositor stops sharing. A second signal does not wait for it.
+    tokio::select! {
+        () = running.stop() => {}
+        name = stop.recv() => eprintln!("{name} again: exiting without waiting for the capture"),
+    }
     code
 }
 
-/// Creates the room and serves viewers until the server closes, Ctrl+C, or the screen capture
-/// ends on its own (an error exit).
+/// Creates the room and serves viewers until the server closes or the screen capture ends on
+/// its own (an error exit). [`main`] stops it on SIGINT or SIGTERM.
 async fn serve(
     server: &ServerAddr,
     room_secret: &Secret,
@@ -400,18 +428,12 @@ async fn serve(
     let mut sessions: HashMap<ViewerId, Session> = HashMap::new();
     // TURN servers from the latest iceServers message, for the next offer (empty: STUN only)
     let mut turn_servers: Vec<common::IceServer> = Vec::new();
-    let ctrl_c = tokio::signal::ctrl_c();
-    tokio::pin!(ctrl_c);
     loop {
         let message = tokio::select! {
             message = split_stream.next() => message,
             why = running.ended() => {
                 eprintln!("screen capture ended: {why}");
                 return ExitCode::FAILURE;
-            }
-            _ = &mut ctrl_c => {
-                println!("stopping (Ctrl+C)");
-                break;
             }
         };
         let Some(message) = message else { break };

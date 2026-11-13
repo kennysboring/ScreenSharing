@@ -9,6 +9,8 @@ serde = { workspace = true }
 subtle = "2.6"
 # O_NOFOLLOW and geteuid for the room secret file
 libc = "0.2"
+# SIGINT and SIGTERM for both programs' orderly stop (stop.rs)
+tokio = { workspace = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

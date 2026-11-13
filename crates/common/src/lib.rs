@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod secret;
+pub mod stop;
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[serde(
@@ -134,6 +135,9 @@ impl std::fmt::Debug for IceServer {
 pub const CLOSE_ROOM_EXPIRED: (u16, &str) = (4000, "room expired");
 /// WebSocket close code and reason for a viewer refused because the room has no host.
 pub const CLOSE_HOST_UNAVAILABLE: (u16, &str) = (4001, "host unavailable");
+/// WebSocket close code and reason when the signaling server stops (1001 "going away"): the
+/// viewer page reconnects with its backoff, the streamer ends.
+pub const CLOSE_SERVER_SHUTTING_DOWN: (u16, &str) = (1001, "server shutting down");
 
 /// `host_token` is a secret: Debug shows it as `<redacted>`.
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]

@@ -3,6 +3,7 @@
 use crate::rooms::{
     CAPACITY_CHANNEL, MAX_MESSAGE_SIZE, Room, SharedState, close_message, remove_viewer,
 };
+use crate::shutdown::{Shutdown, Stopping};
 use crate::turn::{self, SharedTurn};
 use axum::Extension;
 use axum::{
@@ -17,8 +18,8 @@ use axum::{
     response::Response,
 };
 use common::{
-    CLOSE_HOST_UNAVAILABLE, CLOSE_ROOM_EXPIRED, IceServer, ServerToHost, ServerToViewer,
-    SignalMessage, ViewerId, ViewerToServer,
+    CLOSE_HOST_UNAVAILABLE, CLOSE_ROOM_EXPIRED, CLOSE_SERVER_SHUTTING_DOWN, IceServer,
+    ServerToHost, ServerToViewer, SignalMessage, ViewerId, ViewerToServer,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc::{Receiver, channel, error::TrySendError};
@@ -91,6 +92,7 @@ pub async fn ws_viewer(
     Path(room_id): Path<String>,
     State(state): State<SharedState>,
     Extension(turn): Extension<SharedTurn>,
+    Extension(shutdown): Extension<Shutdown>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
@@ -107,10 +109,11 @@ pub async fn ws_viewer(
 
     match admission {
         Admission::Admitted(receiver, id) => {
+            let stopping = shutdown.listener();
             Ok(ws
                 .max_message_size(MAX_MESSAGE_SIZE)
                 .on_upgrade(move |socket| {
-                    web_socket_upgrade_viewer(socket, receiver, id, state, room_id)
+                    web_socket_upgrade_viewer(socket, receiver, id, state, room_id, stopping)
                 }))
         }
         // Upgraded only to say why and close: the page waits and tries again
@@ -130,6 +133,7 @@ async fn web_socket_upgrade_viewer(
     id: ViewerId,
     state: SharedState,
     room_id: String,
+    mut stopping: Stopping,
 ) {
     println!("viewer connected");
 
@@ -137,6 +141,10 @@ async fn web_socket_upgrade_viewer(
 
     loop {
         tokio::select! {
+            () = stopping.wait() => {
+                let _ = sink.send(close_message(CLOSE_SERVER_SHUTTING_DOWN)).await;
+                break;
+            }
             ws_receiver = receiver.recv() => {
                 match ws_receiver {
                     Some(ServerToViewer::RoomExpired) => {
