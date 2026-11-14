@@ -37,7 +37,8 @@
 //! nothing climbs, nothing decays, so movement gets the rate it had before. Movement (a second
 //! at half the target or more) ends it, and for the next 10 s the cap is at least the frozen
 //! one. Congestion ends it too (the decrease applies). A second with an IDR (periodic, PLI or
-//! a viewer joining) is left out of the test either way: an IDR alone is not movement. The
+//! a viewer joining) is left out of the test either way, and out of the climb cap's peak: an
+//! IDR alone is not movement, nor what the screen needs. The
 //! time application-limited adds up across short exits (under 2 s), and once it reaches 60 s
 //! the freeze expires and the target goes to min(target, 2 Mbit/s): the link may have changed
 //! since. 2 s or more of movement or congestion starts the count again. A decrease anchors to the
@@ -434,8 +435,9 @@ pub struct RateController {
     ceiling_bps: f64,
     target_bps: f64,
     viewers: HashMap<u32, Viewer>,
-    /// The rate each sample measured (bits per second), every viewer's, for the peaks
-    sent: VecDeque<(Duration, f64)>,
+    /// The rate each sample measured (bits per second), every viewer's, for the peaks, and
+    /// whether an IDR started in it
+    sent: VecDeque<(Duration, f64, bool)>,
     /// Each viewer's previous sample time, to turn bytes into a rate
     last_sample: HashMap<u32, Duration>,
     last_decrease: Option<Duration>,
@@ -498,7 +500,7 @@ impl RateController {
             let interval = sample.at.saturating_sub(previous).as_secs_f64();
             if interval > 0.0 {
                 let bps = sample.bytes_sent as f64 * 8.0 / interval;
-                self.sent.push_back((sample.at, bps));
+                self.sent.push_back((sample.at, bps, sample.keyframe));
                 self.tick_sent = Some(self.tick_sent.map_or(bps, |peak| peak.max(bps)));
             }
         }
@@ -506,7 +508,7 @@ impl RateController {
         while self
             .sent
             .front()
-            .is_some_and(|&(t, _)| sample.at.saturating_sub(t) > keep)
+            .is_some_and(|&(t, _, _)| sample.at.saturating_sub(t) > keep)
         {
             self.sent.pop_front();
         }
@@ -523,12 +525,13 @@ impl RateController {
         self.last_sample.remove(&viewer);
     }
 
-    /// The highest rate measured over the last `window` before `now`, if any.
-    fn peak_sent(&self, now: Duration, window: Duration) -> Option<f64> {
+    /// The highest rate measured over the last `window` before `now`, if any; without the
+    /// seconds an IDR started in when `without_idrs` (an IDR alone is not what the screen needs).
+    fn peak_sent(&self, now: Duration, window: Duration, without_idrs: bool) -> Option<f64> {
         self.sent
             .iter()
-            .filter(|&&(t, _)| now.saturating_sub(t) <= window)
-            .map(|&(_, bps)| bps)
+            .filter(|&&(t, _, idr)| now.saturating_sub(t) <= window && !(without_idrs && idr))
+            .map(|&(_, bps, _)| bps)
             .reduce(f64::max)
     }
 
@@ -560,7 +563,7 @@ impl RateController {
                     // Anchored to what the stream sends only when that says something about
                     // the link: a still screen's trickle does not
                     let mut lower = self.target_bps * tuning.decrease_factor;
-                    if let Some(peak) = self.peak_sent(now, tuning.decrease_peak_window)
+                    if let Some(peak) = self.peak_sent(now, tuning.decrease_peak_window, false)
                         && peak >= self.target_bps * tuning.app_limited_share
                     {
                         lower = lower.min(peak * tuning.decrease_factor);
@@ -581,7 +584,7 @@ impl RateController {
                     .filter(|&(until, _)| now < until)
                     .map_or(0.0, |(_, cap)| cap);
                 let cap = self
-                    .peak_sent(now, tuning.increase_peak_window)
+                    .peak_sent(now, tuning.increase_peak_window, true)
                     .map_or(0.0, |peak| peak * tuning.increase_cap_factor)
                     .max(f64::from(MIN_INCREASE_CAP_BPS))
                     .max(self.floor_bps)
@@ -1269,13 +1272,11 @@ mod tests {
                 }
             }),
         );
-        // One freeze, never ended by an IDR, until it expires. (After the expiry the climb cap
-        // still counts the IDR seconds, 1.5 x 2.5 Mbit/s: the target climbs from 2 Mbit/s
-        // until the 1.3 Mbit/s still screen is under half of it, and freezes again.)
+        // One freeze, never ended by an IDR, until it expires
         let events: Vec<_> = d.iter().filter_map(|d| d.freeze).collect();
         assert!(
             matches!(
-                events[..2],
+                events[..],
                 [FreezeEvent::Started { .. }, FreezeEvent::Expired]
             ),
             "{events:?}"
@@ -1288,6 +1289,38 @@ mod tests {
             .expect("expired");
         assert_eq!(expired, 59);
         assert_eq!(d[expired].target_bps, START_BPS);
+    }
+
+    #[test]
+    fn test_after_the_expiry_idr_seconds_do_not_lift_the_climb_cap() {
+        // Before, the climb cap counted the IDR seconds (1.5 x 2.5 Mbit/s): after the expiry
+        // the target climbed from 2 Mbit/s until the still screen was under half of it, and
+        // froze again, in a slow cycle
+        let mut c = moving_at_ceiling();
+        let d = run(
+            &mut c,
+            5,
+            (0..130).map(|i| {
+                if i % 4 == 3 {
+                    still_with_idr()
+                } else {
+                    still(0)
+                }
+            }),
+        );
+        let expired = d
+            .iter()
+            .position(|d| d.freeze == Some(FreezeEvent::Expired))
+            .expect("expired");
+        assert_eq!(expired, 59);
+        // From the expiry on: 2 Mbit/s, no climb (the cap is 1.5 x 1.3 Mbit/s, under it), no
+        // new freeze (1.3 Mbit/s is over half of 2)
+        assert!(
+            d[expired..].iter().all(|d| d.target_bps == START_BPS),
+            "{:?}",
+            &d[expired..]
+        );
+        assert!(d[expired + 1..].iter().all(|d| d.freeze.is_none()));
     }
 
     #[test]
