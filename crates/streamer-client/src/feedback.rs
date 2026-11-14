@@ -62,6 +62,9 @@ pub struct LinkCounters {
     pub bytes_resent: u64,
     /// Receiver reports received (a new one shows as a change)
     pub reports: u64,
+    /// IDRs that started leaving (a new one shows as a change): the rate controller leaves a
+    /// second with an IDR out of its application-limited test
+    pub keyframes_sent: u64,
     pub last_report: Option<ReportSample>,
 }
 
@@ -202,6 +205,19 @@ impl ResendCounter {
     }
 }
 
+/// Whether an RTP payload of H.264 (RFC 6184) starts an IDR slice: a single NAL of type 5, or
+/// the first fragment (FU-A, start bit) of one. The SPS and PPS before it (a STAP-A) are not
+/// counted, so one IDR counts once.
+pub fn starts_idr(payload: &[u8]) -> bool {
+    match payload {
+        [header, ..] if header & 0x1f == 5 => true,
+        [indicator, fu_header, ..] if indicator & 0x1f == 28 => {
+            fu_header & 0x80 != 0 && fu_header & 0x1f == 5
+        }
+        _ => false,
+    }
+}
+
 /// Whether `seq` is after `newest`, with wraparound (RFC 3550 A.1).
 fn is_newer(seq: u16, newest: u16) -> bool {
     let ahead = seq.wrapping_sub(newest);
@@ -231,9 +247,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for ResendCounter {
             if newest.is_none_or(|newest| is_newer(seq, newest)) {
                 self.newest.insert(packet.header.ssrc, seq);
                 let bytes = packet.payload.len() as u64;
+                let idr = starts_idr(&packet.payload);
                 update(&self.link, |c| {
                     c.packets_sent += 1;
                     c.bytes_sent += bytes;
+                    c.keyframes_sent += u64::from(idr);
                 });
             } else {
                 let bytes = packet.payload.len() as u64;
@@ -276,6 +294,7 @@ pub fn sample_between(
             .packets_asked_unique
             .saturating_sub(previous.packets_asked_unique),
         new_report,
+        keyframe: now.keyframes_sent != previous.keyframes_sent,
         rtt: report.and_then(|r| r.rtt),
         jitter: report.map(|r| r.jitter),
         report_loss: report.map(|r| r.fraction_lost),
@@ -436,6 +455,40 @@ mod tests {
     }
 
     #[test]
+    fn test_starts_idr_on_a_single_nal_or_the_first_fragment() {
+        assert!(starts_idr(&[0x65, 0x88]), "a single IDR slice");
+        assert!(starts_idr(&[0x7c, 0x85, 0x88]), "FU-A, start, type 5");
+        assert!(!starts_idr(&[0x7c, 0x05, 0x88]), "FU-A, a middle fragment");
+        assert!(!starts_idr(&[0x7c, 0x45, 0x88]), "FU-A, the end fragment");
+        assert!(!starts_idr(&[0x7c, 0x81, 0x88]), "FU-A of a P slice");
+        assert!(
+            !starts_idr(&[0x78, 0x00, 0x0f, 0x67]),
+            "STAP-A with the SPS"
+        );
+        assert!(!starts_idr(&[0x41, 0x9a]), "a P slice");
+        assert!(!starts_idr(&[]));
+    }
+
+    #[test]
+    fn test_resend_counter_counts_idrs_once_and_not_their_resends() {
+        let link = SharedLink::default();
+        let mut counter = ResendCounter::new(Arc::clone(&link));
+        let mut idr_start = rtp_packet(10, 0);
+        if let Packet::Rtp(p) = &mut idr_start.message.packet {
+            p.payload = vec![0x7c, 0x85, 0x88].into();
+        }
+        let resend = TaggedPacket {
+            now: idr_start.now,
+            transport: idr_start.transport,
+            message: AttributedPacket::from(idr_start.message.packet.clone()),
+        };
+        counter.handle_write(idr_start).unwrap();
+        counter.handle_write(rtp_packet(11, 100)).unwrap();
+        counter.handle_write(resend).unwrap();
+        assert_eq!(snapshot(&link).keyframes_sent, 1);
+    }
+
+    #[test]
     fn test_resend_counter_over_many_wraps() {
         // 200 000 packets (three wraps of the u16 sequence number), every 100th resent right
         // away and every 1 000th resent again 3 000 packets later, across a wrap when it falls so
@@ -505,6 +558,7 @@ mod tests {
             packets_resent: 6,
             bytes_resent: 7_200,
             reports: 0,
+            keyframes_sent: 0,
             last_report: None,
         };
         assert_eq!(

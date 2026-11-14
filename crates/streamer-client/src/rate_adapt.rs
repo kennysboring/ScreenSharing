@@ -36,8 +36,11 @@
 //! row with no viewer congested (a still screen), the target and the climb cap are frozen:
 //! nothing climbs, nothing decays, so movement gets the rate it had before. Movement (a second
 //! at half the target or more) ends it, and for the next 10 s the cap is at least the frozen
-//! one. Congestion ends it too (the decrease applies). After 60 s it expires and the target
-//! goes to min(target, 2 Mbit/s): the link may have changed since. A decrease anchors to the
+//! one. Congestion ends it too (the decrease applies). A second with an IDR (periodic, PLI or
+//! a viewer joining) is left out of the test either way: an IDR alone is not movement. The
+//! time application-limited adds up across short exits (under 2 s), and once it reaches 60 s
+//! the freeze expires and the target goes to min(target, 2 Mbit/s): the link may have changed
+//! since. 2 s or more of movement or congestion starts the count again. A decrease anchors to the
 //! peak sent only when that peak is at least half the target; below, it is 0.85 x target
 //! (a still screen's low rate says nothing about the link).
 //!
@@ -95,8 +98,11 @@ pub struct Tuning {
     pub app_limited_share: f64,
     /// ...for this many ticks in a row, with no viewer congested, freezes the target and cap
     pub app_limited_ticks: u32,
-    /// The freeze expires after this long (the target goes to min(target, START_BPS))
+    /// The freeze expires after this long application-limited in all (the target goes to
+    /// min(target, START_BPS))...
     pub app_limited_expiry: Duration,
+    /// ...a count that only starts again after this long not application-limited
+    pub app_limited_reset_after: Duration,
 }
 
 impl Default for Tuning {
@@ -124,6 +130,7 @@ impl Default for Tuning {
             app_limited_share: 0.5,
             app_limited_ticks: 3,
             app_limited_expiry: Duration::from_secs(60),
+            app_limited_reset_after: Duration::from_secs(2),
         }
     }
 }
@@ -140,6 +147,8 @@ pub struct Sample {
     pub packets_asked: u64,
     /// A receiver report came in the interval: the fields below are its
     pub new_report: bool,
+    /// An IDR started leaving in the interval
+    pub keyframe: bool,
     pub rtt: Option<Duration>,
     pub jitter: Option<Duration>,
     /// The report's loss fraction (0..=1)
@@ -395,7 +404,7 @@ pub enum FreezeEvent {
     Movement,
     /// A viewer is congested (the decrease applies)
     Congestion,
-    /// 60 s frozen: the target goes to min(target, 2 Mbit/s)
+    /// 60 s application-limited in all: the target goes to min(target, 2 Mbit/s)
     Expired,
 }
 
@@ -436,10 +445,15 @@ pub struct RateController {
     floor_total: Duration,
     /// The highest rate measured since the last tick (one 1 s peak per tick)
     tick_sent: Option<f64>,
+    /// A sample since the last tick carried an IDR: the tick is left out of the freeze test
+    tick_keyframe: bool,
+    /// Time application-limited so far (across short exits), and since when not
+    limited_total: Duration,
+    not_limited_since: Option<Duration>,
     /// Ticks in a row whose peak was under `app_limited_share` of the target
     low_ticks: u32,
-    /// Frozen since when, with the climb cap of the last moving stretch
-    frozen: Option<(Duration, f64)>,
+    /// Frozen, with the climb cap of the last moving stretch
+    frozen: Option<f64>,
     /// After a freeze ends with movement: the cap stays at least this until then
     cap_floor: Option<(Duration, f64)>,
     /// The climb cap at the last tick that computed one
@@ -463,6 +477,9 @@ impl RateController {
             floor_since: None,
             floor_total: Duration::ZERO,
             tick_sent: None,
+            tick_keyframe: false,
+            limited_total: Duration::ZERO,
+            not_limited_since: None,
             low_ticks: 0,
             frozen: None,
             cap_floor: None,
@@ -493,6 +510,7 @@ impl RateController {
         {
             self.sent.pop_front();
         }
+        self.tick_keyframe |= sample.keyframe;
         self.viewers
             .entry(viewer)
             .or_insert_with(|| Viewer::new(sample.at))
@@ -533,7 +551,7 @@ impl RateController {
             .last_decrease
             .is_some_and(|at| now.saturating_sub(at) < tuning.hold_after_decrease);
         let congested = matches!(worst, Some((_, (Condition::Congested, _))));
-        let freeze = self.track_freeze(now, congested);
+        let freeze = self.track_freeze(now, elapsed, congested);
         let action = match worst {
             Some((viewer, (Condition::Congested, Some(signal)))) => {
                 if holding {
@@ -554,7 +572,10 @@ impl RateController {
             }
             Some((viewer, (Condition::Uncertain, _))) => Action::Uncertain { viewer },
             _ if self.frozen.is_some() => Action::Frozen,
-            Some((_, (Condition::Clean, _))) if !holding => {
+            // The tick a freeze expires leaves the target where the expiry put it
+            Some((_, (Condition::Clean, _)))
+                if !holding && freeze != Some(FreezeEvent::Expired) =>
+            {
                 let floor_of_cap = self
                     .cap_floor
                     .filter(|&(until, _)| now < until)
@@ -592,41 +613,68 @@ impl RateController {
         self.frozen.is_some()
     }
 
-    /// Counts the low ticks and starts or ends the freeze; before the action, so a freeze that
-    /// ends on this tick lets it act.
-    fn track_freeze(&mut self, now: Duration, congested: bool) -> Option<FreezeEvent> {
+    /// Counts the low ticks and the time application-limited, and starts or ends the freeze;
+    /// before the action, so a freeze that ends on this tick lets it act. `elapsed` is the
+    /// time since the last tick.
+    fn track_freeze(
+        &mut self,
+        now: Duration,
+        elapsed: Duration,
+        congested: bool,
+    ) -> Option<FreezeEvent> {
         let tuning = self.tuning;
         let sent = self.tick_sent.take();
-        if let Some(sent) = sent {
-            if sent < self.target_bps * tuning.app_limited_share {
+        let keyframe = std::mem::take(&mut self.tick_keyframe);
+        // A tick is limited (low and no congestion), not limited (movement or congestion), or,
+        // with an IDR or no sample, neither: it neither counts nor breaks the stretch
+        let limited = match sent {
+            _ if congested => Some(false),
+            Some(_) if keyframe => None,
+            Some(sent) => Some(sent < self.target_bps * tuning.app_limited_share),
+            None => None,
+        };
+        match limited {
+            Some(true) => {
                 self.low_ticks += 1;
-            } else {
-                self.low_ticks = 0;
+                self.not_limited_since = None;
             }
+            Some(false) => {
+                self.low_ticks = 0;
+                let since = *self.not_limited_since.get_or_insert(now);
+                if now.saturating_sub(since) + elapsed >= tuning.app_limited_reset_after {
+                    self.limited_total = Duration::ZERO;
+                }
+            }
+            None => {}
         }
-        if let Some((since, cap)) = self.frozen {
+        // The stretch's time: limited ticks and the neutral ones inside it
+        if self.low_ticks > 0 || (self.frozen.is_some() && limited.is_none()) {
+            self.limited_total += elapsed;
+        }
+        if let Some(cap) = self.frozen {
             if congested {
                 self.frozen = None;
                 return Some(FreezeEvent::Congestion);
             }
-            if now.saturating_sub(since) >= tuning.app_limited_expiry {
+            if self.limited_total >= tuning.app_limited_expiry {
                 self.frozen = None;
+                self.limited_total = Duration::ZERO;
                 self.target_bps = self
                     .target_bps
                     .min(f64::from(START_BPS))
                     .max(self.floor_bps);
                 return Some(FreezeEvent::Expired);
             }
-            if sent.is_some() && self.low_ticks == 0 {
+            if limited == Some(false) {
                 self.frozen = None;
                 self.cap_floor = Some((now + tuning.increase_peak_window, cap));
                 return Some(FreezeEvent::Movement);
             }
             return None;
         }
-        if !congested && self.low_ticks >= tuning.app_limited_ticks {
+        if limited == Some(true) && self.low_ticks >= tuning.app_limited_ticks {
             let sent_bps = sent.unwrap_or(0.0);
-            self.frozen = Some((now, self.last_cap.max(self.target_bps)));
+            self.frozen = Some(self.last_cap.max(self.target_bps));
             return Some(FreezeEvent::Started { sent_bps });
         }
         None
@@ -762,6 +810,7 @@ mod tests {
             bytes_sent: 250 * 1_200,
             packets_asked: asked,
             new_report: true,
+            keyframe: false,
             rtt: Some(100 * MS),
             jitter: Some(5 * MS),
             report_loss: Some(asked as f64 / 250.0),
@@ -1184,7 +1233,10 @@ mod tests {
             .iter()
             .position(|d| d.freeze == Some(FreezeEvent::Expired))
             .expect("expired");
-        assert_eq!(expired - started, 60);
+        // 60 s application-limited in all, from the first still second (index 0): the 3 s
+        // before the freeze count too
+        assert_eq!(expired, 59);
+        assert_eq!(expired - started, 57);
         assert_eq!(d[expired].target_bps, START_BPS);
         assert!(!c.is_frozen());
         // The applier says why it lowers the encoder's rate
@@ -1192,6 +1244,110 @@ mod tests {
         a.update(S, &decision(4_000_000, Action::Hold));
         let change = a.update(S * 2, &d[expired]).expect("a change to 2 Mbit/s");
         assert!(change.reason.starts_with("application-limited"), "{change}");
+    }
+
+    /// A still second with a periodic IDR: 2.5 Mbit/s, over half the 4 Mbit/s target.
+    fn still_with_idr() -> Sample {
+        Sample {
+            keyframe: true,
+            ..at_rate(2_500_000)
+        }
+    }
+
+    #[test]
+    fn test_a_periodic_idr_on_a_still_screen_does_not_flip_the_freeze() {
+        let mut c = moving_at_ceiling();
+        // An IDR every 4 s: before, its second ended the freeze as "movement" every time
+        let d = run(
+            &mut c,
+            5,
+            (0..70).map(|i| {
+                if i % 4 == 3 {
+                    still_with_idr()
+                } else {
+                    still(0)
+                }
+            }),
+        );
+        // One freeze, never ended by an IDR, until it expires. (After the expiry the climb cap
+        // still counts the IDR seconds, 1.5 x 2.5 Mbit/s: the target climbs from 2 Mbit/s
+        // until the 1.3 Mbit/s still screen is under half of it, and freezes again.)
+        let events: Vec<_> = d.iter().filter_map(|d| d.freeze).collect();
+        assert!(
+            matches!(
+                events[..2],
+                [FreezeEvent::Started { .. }, FreezeEvent::Expired]
+            ),
+            "{events:?}"
+        );
+        assert!(!events.contains(&FreezeEvent::Movement), "{events:?}");
+        // 60 s from the first still second, the IDR seconds included
+        let expired = d
+            .iter()
+            .position(|d| d.freeze == Some(FreezeEvent::Expired))
+            .expect("expired");
+        assert_eq!(expired, 59);
+        assert_eq!(d[expired].target_bps, START_BPS);
+    }
+
+    #[test]
+    fn test_movement_still_ends_the_freeze_even_starting_with_an_idr() {
+        let mut c = moving_at_ceiling();
+        run(&mut c, 5, (0..6).map(|_| still(0)));
+        assert!(c.is_frozen());
+        // The first moving second carries an IDR (a PLI, say): left out; the next one ends it
+        let moving_idr = Sample {
+            keyframe: true,
+            ..at_rate(3_000_000)
+        };
+        let d = run(&mut c, 11, [moving_idr, at_rate(3_000_000)]);
+        assert_eq!(d[0].freeze, None);
+        assert!(d[0].action == Action::Frozen);
+        assert_eq!(d[1].freeze, Some(FreezeEvent::Movement));
+    }
+
+    #[test]
+    fn test_short_exits_do_not_restart_the_60_s_long_ones_do() {
+        // 30 still seconds, 1 moving, then still: the time adds up, the expiry comes after
+        // 60 still seconds in all (61 s from the start)
+        let mut c = moving_at_ceiling();
+        let d = run(
+            &mut c,
+            5,
+            (0..80).map(|i| {
+                if i == 30 {
+                    at_rate(3_000_000)
+                } else {
+                    still(0)
+                }
+            }),
+        );
+        let expired = d
+            .iter()
+            .position(|d| d.freeze == Some(FreezeEvent::Expired))
+            .expect("expired");
+        assert_eq!(expired, 60);
+        // 3 moving seconds in the middle: the count starts again after them
+        let mut c = moving_at_ceiling();
+        let d = run(
+            &mut c,
+            5,
+            (0..100).map(|i| {
+                if (30..33).contains(&i) {
+                    at_rate(3_000_000)
+                } else {
+                    still(0)
+                }
+            }),
+        );
+        let expired = d
+            .iter()
+            .position(|d| d.freeze == Some(FreezeEvent::Expired))
+            .expect("expired");
+        assert_eq!(
+            expired, 92,
+            "60 s from the still second after the movement (33)"
+        );
     }
 
     #[test]
@@ -1331,18 +1487,31 @@ mod tests {
         let mut lines = csv.lines();
         let header: Vec<&str> = lines.next().expect("header").split(',').collect();
         let col = |name: &str| header.iter().position(|h| *h == name).expect(name);
-        let (wall, recv, bytes, lost, nack, jitter) = (
+        let (wall, recv, bytes, lost, nack, jitter, keyframes) = (
             col("wall"),
             col("packetsReceived"),
             col("bytesReceived"),
             col("packetsLost"),
             col("nackCount"),
             col("jitter"),
+            col("keyFramesDecoded"),
         );
         let num = |v: &str| v.parse::<f64>().unwrap_or(0.0);
         let rows: Vec<Vec<f64>> = lines.map(|l| l.split(',').map(num).collect()).collect();
 
-        let mut c = RateController::new(FLOOR_1080P30_BPS, 4_000_000, Tuning::default());
+        // The ceiling: SS_REPLAY_CEILING (bit/s), else the recording's own --bitrate (its
+        // "peak N kbit/s" startup line), else 4 Mbit/s
+        let recorded = log.lines().find_map(|l| {
+            let (_, rest) = l.split_once("peak ")?;
+            rest.split_once(" kbit/s")?.0.parse::<u32>().ok()
+        });
+        let ceiling = std::env::var("SS_REPLAY_CEILING")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .or(recorded.map(|k| k * 1000))
+            .unwrap_or(4_000_000);
+        println!("ceiling {} kbit/s", ceiling / 1000);
+        let mut c = RateController::new(FLOOR_1080P30_BPS, ceiling, Tuning::default());
         let mut prev: Option<&Vec<f64>> = None;
         let mut second = 1.0;
         println!("  t(s)  sent kbit/s  nack%  jitter  RRloss  target  action");
@@ -1355,6 +1524,8 @@ mod tests {
                 let sent = (row[recv] - p[recv]).max(0.0) as u64;
                 let sent_bytes = (row[bytes] - p[bytes]).max(0.0) as u64;
                 let asked = (row[nack] - p[nack]).max(0.0) as u64;
+                // The receiver decoded a keyframe in the second: the IDR's second
+                let keyframe = row[keyframes] > p[keyframes];
                 let lost = (row[lost] - p[lost]).max(0.0);
                 let report_loss = (lost / (sent as f64 + lost).max(1.0)).min(1.0);
                 let at = Duration::from_secs_f64(t);
@@ -1367,6 +1538,7 @@ mod tests {
                         bytes_sent: sent_bytes,
                         packets_asked: asked,
                         new_report: true,
+                        keyframe,
                         rtt: None,
                         jitter: Some(jitter),
                         report_loss: Some(report_loss),
