@@ -579,6 +579,7 @@ async fn run() -> Result<(), String> {
             gop_frames: GOP_FRAMES,
             min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
             rate_control: args.rate_control,
+            allow_unsafe_kernel: false,
             has_receivers: Box::new(move || (from..to).contains(&start.elapsed())),
             publish: Box::new(move |nal, pts| {
                 // The lock is only held to record one NAL
@@ -805,6 +806,8 @@ fn idle_sweep() -> Result<(), String> {
         min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
         bt709_vui: true,
         rate_control: RateControl::Cqp,
+        // The probe never overrides: its gate already requires 6.18
+        allow_unsafe_kernel: false,
     })
     .map_err(|e| format!("opening the encoder: {e}"))?;
     // Powers the VCE up, so the first burst measures the 30 fps cadence

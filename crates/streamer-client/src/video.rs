@@ -289,7 +289,9 @@ pub fn start_vaapi_test_source(
     gop_seconds: u32,
     rate_control: vaapi_encoder::rate::RateControl,
     pacer_factor: f64,
+    allow_unsafe_kernel: bool,
 ) -> Result<FrameSource, String> {
+    check_encode_kernel(allow_unsafe_kernel)?;
     let gop_frames = gop_frames(gop_seconds, VAAPI_TEST_FPS)?;
     let (keyframe_tx, keyframe_rx) = std::sync::mpsc::channel();
     let (width, height) = (1920, 1080);
@@ -303,6 +305,7 @@ pub fn start_vaapi_test_source(
         // same SPS, so the test pattern exercises it
         bt709_vui: true,
         rate_control,
+        allow_unsafe_kernel,
     };
     let publish = frames.clone();
     // With no session subscribed the encoder idles; the first subscriber's keyframe request
@@ -333,6 +336,22 @@ pub fn start_vaapi_test_source(
             pacer_factor,
         ),
     )
+}
+
+/// The kernel check of the sources that encode on the VCE, before anything is opened: 6.18
+/// LTS, or another kernel with `--allow-unsafe-kernel` (then a warning).
+#[cfg(feature = "vaapi")]
+pub fn check_encode_kernel(allow_unsafe_kernel: bool) -> Result<(), String> {
+    use vaapi_encoder::kernel::{self, KernelCheck};
+    let release = kernel::running_release().map_err(|e| format!("kernel release: {e}"))?;
+    if kernel::check_encode_kernel(&release, allow_unsafe_kernel)? == KernelCheck::Overridden {
+        eprintln!(
+            "WARNING: kernel {release} is not {}x LTS; encoding on the VCE anyway \
+             (--allow-unsafe-kernel): it may hang the GPU",
+            kernel::SAFE_KERNEL_PREFIX
+        );
+    }
+    Ok(())
 }
 
 pub const TEST_VIDEO_PATH: &str = "test-assets/test.h264";

@@ -18,7 +18,7 @@ use screen_capture::{
 };
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{broadcast, oneshot};
-use vaapi_encoder::{bitstream::level_for, kernel};
+use vaapi_encoder::bitstream::level_for;
 
 /// Encoded frame rate cap for the screen
 pub const SCREEN_FPS: u32 = 30;
@@ -73,18 +73,12 @@ pub async fn start_screen_source(
     forget_screen: bool,
     rate_control: vaapi_encoder::rate::RateControl,
     pacer_factor: f64,
+    allow_unsafe_kernel: bool,
 ) -> Result<(FrameSource, ScreenCapture), String> {
+    // Before the portal dialog: the encoder would refuse too, but only after it
+    crate::video::check_encode_kernel(allow_unsafe_kernel)?;
     rate_control.validate().map_err(|e| e.to_string())?;
     let gop = gop_frames(gop_seconds, SCREEN_FPS)?;
-    // The encoder refuses too, but checking first spares the portal dialog
-    let release = kernel::running_release().map_err(|e| format!("kernel release: {e}"))?;
-    if !kernel::encode_allowed(&release) {
-        return Err(format!(
-            "kernel {release}: the screen source only runs on {}x (VA-API encode hangs the VCE \
-             on 7.2.2+)",
-            kernel::SAFE_KERNEL_PREFIX
-        ));
-    }
     let store = TokenStore::from_env().map_err(|e| format!("restore token: {e}"))?;
     if forget_screen {
         store
@@ -113,6 +107,7 @@ pub async fn start_screen_source(
             gop_frames: gop,
             min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
             rate_control,
+            allow_unsafe_kernel,
             has_receivers: Box::new(move || watch.receiver_count() > 0),
             publish: Box::new(move |nal, pts| {
                 // Fails only if the last session left after the pacer checked: nothing to do

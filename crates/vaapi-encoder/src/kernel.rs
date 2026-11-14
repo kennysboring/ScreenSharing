@@ -9,6 +9,33 @@ pub fn encode_allowed(release: &str) -> bool {
     release.trim().starts_with(SAFE_KERNEL_PREFIX)
 }
 
+/// What the encode kernel check let through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KernelCheck {
+    /// 6.18 LTS
+    Safe,
+    /// Another kernel, let through by an explicit override (the caller warns)
+    Overridden,
+}
+
+/// The kernel check of a program that encodes on the VCE (the probe's, without its
+/// environment variable): 6.18 LTS passes; another kernel only with `allow_unsafe`, and the
+/// refusal names the option.
+pub fn check_encode_kernel(release: &str, allow_unsafe: bool) -> Result<KernelCheck, String> {
+    if encode_allowed(release) {
+        Ok(KernelCheck::Safe)
+    } else if allow_unsafe {
+        Ok(KernelCheck::Overridden)
+    } else {
+        Err(format!(
+            "kernel {}: encoding on the VCE hangs it on 7.2.2 and later; only \
+             {SAFE_KERNEL_PREFIX}x (LTS) is allowed. Nothing was opened. \
+             --allow-unsafe-kernel overrides this, at the risk of a GPU hang",
+            release.trim()
+        ))
+    }
+}
+
 /// Environment variable a GPU run must carry, set to `1`: only the scripts written for it set
 /// it (~/screensharing-netem/probe-rate-steps.sh and the scenario scripts), after their own
 /// kernel check. A program run by hand without it refuses before the portal or the GPU.
@@ -43,6 +70,25 @@ pub fn running_release() -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_check_encode_kernel_refuses_unless_overridden() {
+        assert_eq!(
+            check_encode_kernel("6.18.60-1-lts", false),
+            Ok(KernelCheck::Safe)
+        );
+        assert_eq!(
+            check_encode_kernel("6.18.60-1-lts", true),
+            Ok(KernelCheck::Safe)
+        );
+        let e = check_encode_kernel("7.2.11-arch1-1", false).unwrap_err();
+        assert!(e.starts_with("kernel 7.2.11-arch1-1:"), "{e}");
+        assert!(e.contains("--allow-unsafe-kernel"), "{e}");
+        assert_eq!(
+            check_encode_kernel("7.2.11-arch1-1", true),
+            Ok(KernelCheck::Overridden)
+        );
+    }
 
     #[test]
     fn test_gpu_run_needs_the_kernel_then_the_variable() {

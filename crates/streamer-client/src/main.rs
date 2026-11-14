@@ -40,7 +40,7 @@ const FRAME_CHANNEL_CAPACITY: usize = 30;
 const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port> \
                      [--source file|vaapi-test|screen] \
                      [--gop-seconds N] [--forget-screen] [--rate-control cqp|cbr|vbr] \
-                     [--bitrate N[k|M]] [--pacer-factor F]";
+                     [--bitrate N[k|M]] [--pacer-factor F] [--allow-unsafe-kernel]";
 
 /// Rate control of the encoding sources, before the encoder crate's type (it only builds with
 /// the `vaapi` feature).
@@ -117,6 +117,9 @@ struct Options {
     /// The sessions' pacing as a multiple of the current rate, for tests (default
     /// [`send_pacer::DEFAULT_PACER_FACTOR`])
     pacer_factor: Option<f64>,
+    /// Encode on a kernel other than 6.18 LTS, where the VCE is known to hang (an explicit
+    /// override, for a kernel with the fix)
+    allow_unsafe_kernel: bool,
 }
 
 impl Options {
@@ -155,6 +158,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
         rate_mode: None,
         bitrate: None,
         pacer_factor: None,
+        allow_unsafe_kernel: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -174,6 +178,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
                 options.gop_seconds = Some(seconds);
             }
             "--forget-screen" => options.forget_screen = true,
+            "--allow-unsafe-kernel" => options.allow_unsafe_kernel = true,
             "--rate-control" => {
                 options.rate_mode = Some(match args.next().as_deref() {
                     Some("cqp") => RateMode::Cqp,
@@ -215,6 +220,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
             (options.rate_mode.is_some(), "--rate-control"),
             (options.bitrate.is_some(), "--bitrate"),
             (options.pacer_factor.is_some(), "--pacer-factor"),
+            (options.allow_unsafe_kernel, "--allow-unsafe-kernel"),
         ] {
             if given {
                 return Err(format!(
@@ -283,6 +289,7 @@ async fn start_source(
                 gop,
                 options.rate_control(),
                 options.pacer_factor(),
+                options.allow_unsafe_kernel,
             )
             .map(|source| (source, Running::default()))
         }
@@ -300,6 +307,7 @@ async fn start_source(
                 options.forget_screen,
                 options.rate_control(),
                 options.pacer_factor(),
+                options.allow_unsafe_kernel,
             )
             .await?;
             Ok((
@@ -746,7 +754,31 @@ mod tests {
             rate_mode: None,
             bitrate: None,
             pacer_factor: None,
+            allow_unsafe_kernel: false,
         }
+    }
+
+    #[test]
+    fn test_allow_unsafe_kernel_only_for_the_encoding_sources() {
+        for source in ["screen", "vaapi-test"] {
+            let parsed = parse(&[
+                "127.0.0.1:3000",
+                "--source",
+                source,
+                "--allow-unsafe-kernel",
+            ])
+            .expect("valid");
+            assert!(parsed.allow_unsafe_kernel, "{source}");
+        }
+        assert!(
+            !options(SourceKind::Screen).allow_unsafe_kernel,
+            "off by default"
+        );
+        let file = parse(&["127.0.0.1:3000", "--allow-unsafe-kernel"]).unwrap_err();
+        assert!(
+            file.contains("only applies to the encoding sources"),
+            "{file}"
+        );
     }
 
     #[test]

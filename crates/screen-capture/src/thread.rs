@@ -113,6 +113,8 @@ pub struct EncodeOptions {
     pub gop_frames: u32,
     pub min_forced_idr_interval: Duration,
     pub rate_control: RateControl,
+    /// Encode on a kernel other than 6.18 LTS (see `vaapi_encoder::vaapi::Config`)
+    pub allow_unsafe_kernel: bool,
     /// Whether anyone receives the frames; without receivers nothing is encoded
     pub has_receivers: Box<dyn Fn() -> bool + Send>,
     /// Each NAL with the pts of its picture
@@ -639,6 +641,7 @@ impl State {
                     // What the VPP writes
                     bt709_vui: true,
                     rate_control: o.rate_control,
+                    allow_unsafe_kernel: o.allow_unsafe_kernel,
                 })
                 .map_err(|e| format!("opening the encoder: {e}"))?;
                 // Imports, VPP and encoder must share one VADisplay to share surfaces

@@ -423,15 +423,10 @@ mod tests {
     #[tokio::test]
     async fn test_offer_without_nack_keeps_pli_and_fir() {
         let (outbox, _) = tokio::sync::mpsc::unbounded_channel();
-        let (sdp, _session) = make_offer_with(
-            test_source(),
-            rtc_ice_servers(&[]),
-            false,
-            ViewerId(0),
-            outbox,
-        )
-        .await
-        .expect("should create offer");
+        let (sdp, _session) =
+            make_offer_with(test_source(), Vec::new(), false, ViewerId(0), outbox)
+                .await
+                .expect("should create offer");
         assert!(
             !sdp.lines().any(|l| l == "a=rtcp-fb:102 nack"),
             "no generic NACK"
@@ -550,6 +545,13 @@ mod tests {
         assert!(after.is_err(), "nothing after the end of candidates");
     }
 
+    /// An offer without any ICE server: no STUN lookup, so no network (and no DNS wait).
+    async fn offline_offer(
+        source: FrameSource,
+    ) -> Result<(String, Session), Box<dyn std::error::Error>> {
+        make_offer_with(source, Vec::new(), true, ViewerId(0), discarded_outbox()).await
+    }
+
     /// An outbox whose receiver is gone: the candidates are not looked at.
     fn discarded_outbox() -> IceOutbox {
         tokio::sync::mpsc::unbounded_channel().0
@@ -576,7 +578,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_make_offer_announces_the_source_level() {
-        let (sdp, session) = make_offer(source_at_level(40), &[], ViewerId(0), discarded_outbox())
+        let (sdp, session) = offline_offer(source_at_level(40))
             .await
             .expect("should create offer");
         assert!(sdp.contains("profile-level-id=42e028"));
@@ -585,7 +587,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_make_offer_negotiates_h264_video() {
-        let (sdp, session) = make_offer(test_source(), &[], ViewerId(0), discarded_outbox())
+        let (sdp, session) = offline_offer(test_source())
             .await
             .expect("should create offer");
 
@@ -606,7 +608,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_make_offer_track_has_ssrc() {
-        let (_sdp, session) = make_offer(test_source(), &[], ViewerId(0), discarded_outbox())
+        let (_sdp, session) = offline_offer(test_source())
             .await
             .expect("should create offer");
 
@@ -618,7 +620,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_negotiated_payload_type_uses_registered_h264() {
-        let (_sdp, session) = make_offer(test_source(), &[], ViewerId(0), discarded_outbox())
+        let (_sdp, session) = offline_offer(test_source())
             .await
             .expect("should create offer");
 

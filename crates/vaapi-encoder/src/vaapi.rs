@@ -56,6 +56,9 @@ pub struct Config {
     /// it the colour space is unspecified and each browser guesses.
     pub bt709_vui: bool,
     pub rate_control: RateControl,
+    /// Encode on a kernel other than 6.18 LTS (the caller's explicit override; the VCE hangs
+    /// on 7.2.2 and later)
+    pub allow_unsafe_kernel: bool,
 }
 
 impl Config {
@@ -132,7 +135,7 @@ impl Encoder {
     pub fn open(config: &Config) -> Result<Self, Error> {
         config.validate()?;
         let release = kernel::running_release()?;
-        if !kernel::encode_allowed(&release) {
+        if !config.allow_unsafe_kernel && !kernel::encode_allowed(&release) {
             return Err(format!(
                 "kernel {release}: VA-API encode is only allowed on {}x (H.264 encode hangs \
                  the VCE on 7.2.2+)",
