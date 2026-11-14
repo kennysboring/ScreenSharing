@@ -72,6 +72,7 @@ pub async fn start_screen_source(
     gop_seconds: u32,
     forget_screen: bool,
     rate_control: vaapi_encoder::rate::RateControl,
+    pacer_factor: f64,
 ) -> Result<(FrameSource, ScreenCapture), String> {
     rate_control.validate().map_err(|e| e.to_string())?;
     let gop = gop_frames(gop_seconds, SCREEN_FPS)?;
@@ -190,7 +191,11 @@ pub async fn start_screen_source(
         Arc::new(move |reason| control.request_keyframe(crate::video::idr_reason(reason)));
     let mut source = FrameSource::with_requester(frames, Some(request), level)
         .with_warm_up(Arc::new(move || warm.warm_up()))
-        .with_pacing(crate::video::pacing_for(rate_control, SCREEN_FPS));
+        .with_pacing(
+            rate_control.peak_bits_per_second(),
+            SCREEN_FPS,
+            pacer_factor,
+        );
     // CBR and VBR follow the viewers' links, up to the --bitrate; CQP has no rate to set
     if let Some(ceiling_bps) = rate_control.peak_bits_per_second() {
         source = source.with_rate_setter(crate::video::RateSetter {

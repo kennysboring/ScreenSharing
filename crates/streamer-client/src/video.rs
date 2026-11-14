@@ -1,6 +1,6 @@
 use crate::{
     rtp::{RTP_HEADER_SIZE, RtpStamper},
-    send_pacer::{Pacing, SendStats, TokenBucket},
+    send_pacer::{Pacing, SendStats, TokenBucket, queue_limit},
 };
 use bytes::Bytes;
 use rtc::{media::io::h26x_reader::H26xSampleReader, rtp_transceiver::PayloadType};
@@ -91,6 +91,14 @@ pub struct RateSetter {
     pub set: Arc<dyn Fn(u32) + Send + Sync>,
 }
 
+/// The sessions' pacing, shared: the controller changes it with the encoder's rate.
+#[derive(Clone)]
+struct SharedPacing {
+    current: Arc<tokio::sync::watch::Sender<Pacing>>,
+    fps: u32,
+    factor: f64,
+}
+
 /// How a source warms its idle encoder up for a viewer about to join (see
 /// [`FrameSource::viewer_joining`]).
 pub type WarmUp = Arc<dyn Fn() + Send + Sync>;
@@ -116,7 +124,7 @@ pub struct FrameSource {
     frames: broadcast::Sender<EncodedFrame>,
     keyframes: KeyframeRequester,
     warm_up: Option<WarmUp>,
-    pacing: Option<Pacing>,
+    pacing: Option<SharedPacing>,
     rate: Option<RateSetter>,
     h264_level: u8,
 }
@@ -152,16 +160,30 @@ impl FrameSource {
         }
     }
 
-    /// Sessions pace their packets with `pacing` (see `send_pacer`); without it they write
-    /// each frame's packets at once.
+    /// Sessions pace their packets (see `send_pacer`) for a stream of `peak_bps` at `fps`, the
+    /// bucket filling at `factor` times the rate; the pacing follows [`Self::rate_changed`].
+    /// Without a peak (CQP) they write each frame's packets at once.
     #[cfg_attr(not(feature = "vaapi"), allow(dead_code))]
-    pub fn with_pacing(mut self, pacing: Option<Pacing>) -> Self {
-        self.pacing = pacing;
+    pub fn with_pacing(mut self, peak_bps: Option<u32>, fps: u32, factor: f64) -> Self {
+        self.pacing = peak_bps.map(|peak| SharedPacing {
+            current: Arc::new(tokio::sync::watch::channel(Pacing::for_stream(peak, fps, factor)).0),
+            fps,
+            factor,
+        });
         self
     }
 
-    pub fn pacing(&self) -> Option<Pacing> {
-        self.pacing
+    /// The current pacing, followed as it changes; `None` without pacing.
+    pub fn pacing(&self) -> Option<tokio::sync::watch::Receiver<Pacing>> {
+        self.pacing.as_ref().map(|p| p.current.subscribe())
+    }
+
+    /// The encoder's rate changed to `peak_bps`: every session's bucket follows.
+    pub fn rate_changed(&self, peak_bps: u32) {
+        if let Some(p) = &self.pacing {
+            p.current
+                .send_replace(Pacing::for_stream(peak_bps, p.fps, p.factor));
+        }
     }
 
     /// A source whose encoder's rate can follow the viewers' links (see `rate_adapt`).
@@ -266,6 +288,7 @@ pub fn start_vaapi_test_source(
     frames: broadcast::Sender<EncodedFrame>,
     gop_seconds: u32,
     rate_control: vaapi_encoder::rate::RateControl,
+    pacer_factor: f64,
 ) -> Result<FrameSource, String> {
     let gop_frames = gop_frames(gop_seconds, VAAPI_TEST_FPS)?;
     let (keyframe_tx, keyframe_rx) = std::sync::mpsc::channel();
@@ -303,17 +326,13 @@ pub fn start_vaapi_test_source(
         // Fails only if the encoder thread is gone: nothing to ask then
         let _ = keyframe_tx.send(idr_reason(reason));
     });
-    Ok(FrameSource::with_requester(frames, Some(request), level)
-        .with_pacing(pacing_for(rate_control, VAAPI_TEST_FPS)))
-}
-
-/// The sessions' pacing for an encoder with `rate_control` at `fps`: none for CQP, whose
-/// peak rate is unknown.
-#[cfg(feature = "vaapi")]
-pub fn pacing_for(rate_control: vaapi_encoder::rate::RateControl, fps: u32) -> Option<Pacing> {
-    rate_control
-        .peak_bits_per_second()
-        .map(|peak| Pacing::for_stream(peak, fps))
+    Ok(
+        FrameSource::with_requester(frames, Some(request), level).with_pacing(
+            rate_control.peak_bits_per_second(),
+            VAAPI_TEST_FPS,
+            pacer_factor,
+        ),
+    )
 }
 
 pub const TEST_VIDEO_PATH: &str = "test-assets/test.h264";
@@ -341,7 +360,10 @@ pub fn start_session_video(
                     println!("{}", h.line(Instant::now()));
                 }
                 let keyframes = source.keyframe_requester();
-                let pacing = source.pacing();
+                // Two views of the pacing as the rate controller moves it: the bucket's, and
+                // the queue limit's
+                let mut pacing = source.pacing();
+                let limit_pacing = source.pacing();
                 // Holding a sender here would keep the channel from ever closing
                 drop(source);
                 // A live encoder starts a new GOP for us instead of making us wait for one
@@ -358,7 +380,7 @@ pub fn start_session_video(
                 // Random sequence start and timestamp base, as RFC 3550 asks
                 let mut stamper =
                     RtpStamper::new(ssrc, payload_type, rand::random(), rand::random());
-                let mut bucket = pacing.map(TokenBucket::new);
+                let mut bucket = pacing.as_ref().map(|p| TokenBucket::new(*p.borrow()));
                 // Locked only to record one NAL, never across an await
                 let stats = Arc::new(std::sync::Mutex::new(SendStats::new(
                     std::time::Instant::now(),
@@ -367,6 +389,12 @@ pub fn start_session_video(
                 // a handle to the track: the future does not borrow the closure and the task
                 // stays Send. The times hold because frames are written one after the other.
                 let write = |frame: EncodedFrame| {
+                    // A new rate: the bucket changes shape, nothing scheduled is lost
+                    if let (Some(pacing), Some(bucket)) = (pacing.as_mut(), bucket.as_mut())
+                        && pacing.has_changed().unwrap_or(false)
+                    {
+                        bucket.set_pacing(*pacing.borrow_and_update());
+                    }
                     let packets = stamper.packetize(&frame);
                     let times = match (&packets, bucket.as_mut()) {
                         (Ok(packets), Some(bucket)) => bucket.schedule(
@@ -408,8 +436,14 @@ pub fn start_session_video(
                         Ok::<(), SinkError>(())
                     }
                 };
-                let result =
-                    forward_frames(frames_rx, || on_lag.request(KeyframeReason::Lag), write).await;
+                let current_pacing = move || limit_pacing.as_ref().map(|p| *p.borrow());
+                let result = forward_frames_paced(
+                    frames_rx,
+                    || on_lag.request(KeyframeReason::Lag),
+                    current_pacing,
+                    write,
+                )
+                .await;
                 if let Some(line) = end_message(&result) {
                     println!("{line}");
                 }
@@ -508,10 +542,14 @@ impl LagRequests {
     }
 }
 
-/// Longest a NAL may wait between the source and this session's sink (the channel, then the
-/// session's pacing of the previous frames). Beyond it the session drops frames until the next
-/// keyframe and asks for one: on a slow link, falling further behind helps nobody.
-const MAX_QUEUE_DELAY: Duration = Duration::from_millis(300);
+/// How long a NAL may wait between the source and this session's sink (the channel, then the
+/// session's pacing of the previous frames) is `send_pacer::queue_limit`: 300 ms plus the last
+/// keyframe's own time through the bucket, at most 1 s. Beyond it the session drops frames
+/// until the next keyframe and asks for one: on a slow link, falling further behind helps
+/// nobody. The keyframe's own NALs (SPS, PPS, IDR slices) are never dropped.
+fn is_keyframe_nal(nal: Option<u8>) -> bool {
+    matches!(nal, Some(5 | 7 | 8))
+}
 
 /// The session fell behind (`what`): asks for a keyframe unless one was asked for less than
 /// 1 s ago (see [`LagRequests`]).
@@ -530,15 +568,33 @@ fn fell_behind(lag: &mut LagRequests, request_keyframe: &mut impl FnMut(), what:
     }
 }
 
+/// [`forward_frames_paced`] without pacing (the 300 ms limit alone): the tests of the gate and
+/// the lag requests.
+#[cfg(test)]
+async fn forward_frames<E, F, Fut>(
+    frames_rx: broadcast::Receiver<EncodedFrame>,
+    request_keyframe: impl FnMut(),
+    sink: F,
+) -> Result<(), E>
+where
+    F: FnMut(EncodedFrame) -> Fut,
+    Fut: Future<Output = Result<(), E>>,
+{
+    forward_frames_paced(frames_rx, request_keyframe, || None, sink).await
+}
+
 /// Passes each frame from the source to `sink`, holding them back until an SPS. If the session
-/// falls behind (the channel overflowed, or a NAL waited more than [`MAX_QUEUE_DELAY`]), waits
-/// for the next SPS again and asks for one with `request_keyframe` (see [`LagRequests`]). Ends when the source closes, or with the sink's error (in production, a
-/// failed write: the viewer left).
+/// falls behind (the channel overflowed, or a NAL waited more than the queue limit for the
+/// current pacing and the last keyframe's size, see `send_pacer::queue_limit`), waits for the
+/// next SPS again and asks for one with `request_keyframe` (see [`LagRequests`]). A keyframe's
+/// own NALs are never dropped for waiting. Ends when the source closes, or with the sink's
+/// error (in production, a failed write: the viewer left).
 ///
 /// The decisions live here and the I/O in `sink`, so they can be tested without WebRTC.
-async fn forward_frames<E, F, Fut>(
+async fn forward_frames_paced<E, F, Fut>(
     mut frames_rx: broadcast::Receiver<EncodedFrame>,
     mut request_keyframe: impl FnMut(),
+    current_pacing: impl Fn() -> Option<Pacing>,
     mut sink: F,
 ) -> Result<(), E>
 where
@@ -547,6 +603,8 @@ where
 {
     let mut gate = KeyframeGate::default();
     let mut lag = LagRequests::default();
+    // The keyframe being received (from its SPS to its last NAL), and the last one's size
+    let (mut keyframe_bytes, mut last_keyframe_bytes) = (None::<usize>, 0);
 
     loop {
         match frames_rx.recv().await {
@@ -554,13 +612,22 @@ where
                 let nal = nal_type(&frame.data);
                 if nal == Some(7) {
                     lag.keyframe_arrived();
+                    keyframe_bytes = Some(0);
                 } else if lag.poll(Instant::now()) {
                     println!("video: asking for a keyframe (deferred after falling behind)");
                     request_keyframe();
                 }
-                // An SPS starts a new GOP: always worth sending, however late
+                if let Some(bytes) = keyframe_bytes.as_mut() {
+                    *bytes += frame.data.len();
+                    if frame.last_in_frame {
+                        last_keyframe_bytes = *bytes;
+                        keyframe_bytes = None;
+                    }
+                }
+                // A keyframe starts a new GOP: always worth sending, however late
                 let waited = frame.published.elapsed();
-                if gate.is_open() && nal != Some(7) && waited > MAX_QUEUE_DELAY {
+                let limit = queue_limit(current_pacing(), last_keyframe_bytes);
+                if gate.is_open() && !is_keyframe_nal(nal) && waited > limit {
                     gate.wait_for_keyframe();
                     let what = format!("a NAL waited {} ms", waited.as_millis());
                     fell_behind(&mut lag, &mut request_keyframe, &what);
@@ -1017,13 +1084,116 @@ mod tests {
         frame
     }
 
+    /// A keyframe of 125 KB (SPS, PPS, IDR slice), then a P-frame that waited `p_wait_ms`:
+    /// what reaches the sink, and the keyframe requests, with `pacing`.
+    async fn after_a_big_keyframe(
+        pacing: Option<Pacing>,
+        p_wait_ms: u64,
+    ) -> (Vec<Option<u8>>, usize) {
+        let (tx, rx) = broadcast::channel(16);
+        let mut idr = frame(0x65, 33);
+        idr.data = Bytes::from([vec![0x65], vec![0u8; 125_000]].concat());
+        for f in [
+            frame(0x67, 33),
+            frame(0x68, 33),
+            idr,
+            published_ago(frame(0x41, 66), p_wait_ms),
+        ] {
+            send(&tx, f);
+        }
+        drop(tx);
+        let mut requests = 0;
+        let mut written = Vec::new();
+        let result = forward_frames_paced(
+            rx,
+            || requests += 1,
+            move || pacing,
+            |f: EncodedFrame| {
+                written.push(nal_type(&f.data));
+                std::future::ready(Ok::<(), ()>(()))
+            },
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        (written, requests)
+    }
+
+    #[test]
+    fn test_a_rate_change_reaches_every_sessions_pacing() {
+        let (frames, _) = broadcast::channel(1);
+        let source = FrameSource::new(frames, None, 0x28).with_pacing(Some(4_000_000), 30, 2.0);
+        let mut first = source.pacing().expect("paced");
+        let mut second = source.clone().pacing().expect("paced");
+        assert_eq!(*first.borrow(), Pacing::for_stream(4_000_000, 30, 2.0));
+        source.rate_changed(1_500_000);
+        for rx in [&mut first, &mut second] {
+            assert!(rx.has_changed().expect("open"));
+            assert_eq!(
+                *rx.borrow_and_update(),
+                Pacing::for_stream(1_500_000, 30, 2.0)
+            );
+        }
+        // Without pacing (CQP, the file): nothing to follow
+        let (frames, _) = broadcast::channel(1);
+        let unpaced = FrameSource::new(frames, None, 0x28).with_pacing(None, 30, 2.0);
+        assert!(unpaced.pacing().is_none());
+        unpaced.rate_changed(1_500_000);
+    }
+
+    #[tokio::test]
+    async fn test_the_frames_after_a_big_idr_get_its_time_through_the_pacer() {
+        // 1.5 Mbit/s, factor 2: the 125 KB keyframe takes ~308 ms through the bucket, so the
+        // limit is ~608 ms. A P-frame that waited 450 ms behind it is on time
+        let pacing = Pacing::for_stream(1_500_000, 30, 2.0);
+        let (written, requests) = after_a_big_keyframe(Some(pacing), 450).await;
+        assert_eq!(written, [Some(7), Some(8), Some(5), Some(1)]);
+        assert_eq!(requests, 0, "no keyframe asked for: no PLI cycle");
+        // Without pacing the limit is 300 ms: the same wait drops it and asks for a keyframe
+        let (written, requests) = after_a_big_keyframe(None, 450).await;
+        assert_eq!(written, [Some(7), Some(8), Some(5)]);
+        assert_eq!(requests, 1);
+    }
+
+    #[tokio::test]
+    async fn test_a_keyframes_own_nals_are_never_dropped_for_waiting() {
+        let (tx, rx) = broadcast::channel(16);
+        for f in [
+            frame(0x67, 0),
+            frame(0x68, 0),
+            frame(0x65, 0),
+            // A whole keyframe that waited 2 s (the limit is at most 1 s): still sent
+            published_ago(frame(0x67, 33), 2_000),
+            published_ago(frame(0x68, 33), 2_000),
+            published_ago(frame(0x65, 33), 2_000),
+        ] {
+            send(&tx, f);
+        }
+        drop(tx);
+        let mut written = Vec::new();
+        let result = forward_frames(
+            rx,
+            || {},
+            |f: EncodedFrame| {
+                written.push(nal_type(&f.data));
+                std::future::ready(Ok::<(), ()>(()))
+            },
+        )
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            written,
+            [Some(7), Some(8), Some(5), Some(7), Some(8), Some(5)]
+        );
+    }
+
     #[tokio::test]
     async fn test_forward_frames_drops_late_nals_until_the_next_sps() {
         let (tx, rx) = broadcast::channel(16);
         for f in [
             frame(0x67, 0),
             frame(0x41, 33),
-            // Waited longer than MAX_QUEUE_DELAY: dropped, the gate closes, an IDR is asked for
+            // Waited longer than the queue limit (300 ms without pacing): dropped, the gate
+            // closes, an IDR is asked for
             published_ago(frame(0x41, 66), 400),
             frame(0x41, 100),
             // A late SPS still opens the gate: it starts a new GOP

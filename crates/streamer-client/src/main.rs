@@ -40,7 +40,7 @@ const FRAME_CHANNEL_CAPACITY: usize = 30;
 const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port> \
                      [--source file|vaapi-test|screen] \
                      [--gop-seconds N] [--forget-screen] [--rate-control cqp|cbr|vbr] \
-                     [--bitrate N[k|M]]";
+                     [--bitrate N[k|M]] [--pacer-factor F]";
 
 /// Rate control of the encoding sources, before the encoder crate's type (it only builds with
 /// the `vaapi` feature).
@@ -102,7 +102,7 @@ enum SourceKind {
 }
 
 /// The command line.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct Options {
     addr: String,
     source: SourceKind,
@@ -114,9 +114,18 @@ struct Options {
     rate_mode: Option<RateMode>,
     /// Bits per second: the CBR rate or the VBR peak (default [`DEFAULT_BITRATE`])
     bitrate: Option<u32>,
+    /// The sessions' pacing as a multiple of the current rate, for tests (default
+    /// [`send_pacer::DEFAULT_PACER_FACTOR`])
+    pacer_factor: Option<f64>,
 }
 
 impl Options {
+    #[cfg_attr(not(feature = "vaapi"), allow(dead_code))]
+    fn pacer_factor(&self) -> f64 {
+        self.pacer_factor
+            .unwrap_or(send_pacer::DEFAULT_PACER_FACTOR)
+    }
+
     /// The encoder's rate control for these options.
     #[cfg(feature = "vaapi")]
     fn rate_control(&self) -> vaapi_encoder::rate::RateControl {
@@ -145,6 +154,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
         forget_screen: false,
         rate_mode: None,
         bitrate: None,
+        pacer_factor: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -178,6 +188,21 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
                     .ok_or_else(|| format!("--bitrate needs bits per second\n{USAGE}"))?;
                 options.bitrate = Some(parse_bitrate(&text)?);
             }
+            "--pacer-factor" => {
+                let range = send_pacer::PACER_FACTOR_RANGE;
+                let factor = args
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .filter(|f| range.contains(f))
+                    .ok_or_else(|| {
+                        format!(
+                            "--pacer-factor needs a number from {} to {}\n{USAGE}",
+                            range.start(),
+                            range.end()
+                        )
+                    })?;
+                options.pacer_factor = Some(factor);
+            }
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
@@ -189,6 +214,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
             (options.gop_seconds.is_some(), "--gop-seconds"),
             (options.rate_mode.is_some(), "--rate-control"),
             (options.bitrate.is_some(), "--bitrate"),
+            (options.pacer_factor.is_some(), "--pacer-factor"),
         ] {
             if given {
                 return Err(format!(
@@ -252,8 +278,13 @@ async fn start_source(
         #[cfg(feature = "vaapi")]
         SourceKind::VaapiTest => {
             let gop = options.gop_seconds.unwrap_or(video::VAAPI_TEST_GOP_SECONDS);
-            video::start_vaapi_test_source(frames, gop, options.rate_control())
-                .map(|source| (source, Running::default()))
+            video::start_vaapi_test_source(
+                frames,
+                gop,
+                options.rate_control(),
+                options.pacer_factor(),
+            )
+            .map(|source| (source, Running::default()))
         }
         #[cfg(not(feature = "vaapi"))]
         SourceKind::VaapiTest => {
@@ -268,6 +299,7 @@ async fn start_source(
                 gop,
                 options.forget_screen,
                 options.rate_control(),
+                options.pacer_factor(),
             )
             .await?;
             Ok((
@@ -445,7 +477,7 @@ async fn serve(
             message = split_stream.next() => message,
             _ = rate_ticks.tick(), if adaptation.is_some() => {
                 if let Some(adaptation) = &mut adaptation {
-                    adaptation.tick(&sessions);
+                    adaptation.tick(&sessions, source);
                 }
                 continue;
             }
@@ -571,7 +603,7 @@ impl Adaptation {
     }
 
     /// One sample per connected session, the decision, and the change it brings, if any.
-    fn tick(&mut self, sessions: &HashMap<ViewerId, Session>) {
+    fn tick(&mut self, sessions: &HashMap<ViewerId, Session>, source: &FrameSource) {
         let now = self.started.elapsed();
         for (id, session) in sessions {
             if session.closing.load(std::sync::atomic::Ordering::Relaxed) {
@@ -605,6 +637,8 @@ impl Adaptation {
         if let Some(change) = self.applier.update(now, &decision) {
             println!("{change}");
             (self.setter.set)(change.to_bps);
+            // The sessions' buckets follow the encoder's rate
+            source.rate_changed(change.to_bps);
         }
         match decision.floor {
             Some(rate_adapt::FloorEvent::Entered { viewer, signal }) => println!(
@@ -711,7 +745,41 @@ mod tests {
             forget_screen: false,
             rate_mode: None,
             bitrate: None,
+            pacer_factor: None,
         }
+    }
+
+    #[test]
+    fn test_pacer_factor_is_read_within_its_range_for_encoding_sources() {
+        let parsed = parse(&[
+            "127.0.0.1:3000",
+            "--source",
+            "vaapi-test",
+            "--pacer-factor",
+            "1.5",
+        ])
+        .expect("valid");
+        assert_eq!(parsed.pacer_factor, Some(1.5));
+        assert_eq!(
+            options(SourceKind::Screen).pacer_factor(),
+            2.0,
+            "the default"
+        );
+        for bad in ["0.5", "4.5", "x", "NaN"] {
+            let refused = parse(&[
+                "127.0.0.1:3000",
+                "--source",
+                "screen",
+                "--pacer-factor",
+                bad,
+            ]);
+            assert!(refused.is_err(), "{bad}");
+        }
+        let file = parse(&["127.0.0.1:3000", "--pacer-factor", "2"]).unwrap_err();
+        assert!(
+            file.contains("only applies to the encoding sources"),
+            "{file}"
+        );
     }
 
     #[test]
