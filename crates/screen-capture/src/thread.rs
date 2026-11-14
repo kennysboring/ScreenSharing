@@ -152,6 +152,10 @@ pub struct CaptureOptions {
     /// Diagnostics: count intervals between consecutive captured frames' pts (no readback)
     #[cfg(feature = "diagnostics")]
     pub count_pts_gaps: bool,
+    /// Diagnostics: read the converted picture back on this schedule, measuring the reads and
+    /// what they do to the capture (see `readback_bench`)
+    #[cfg(feature = "diagnostics")]
+    pub readback_bench: Option<crate::readback_bench::Schedule>,
 }
 
 /// Statistics every second, nothing else: callers set what they need and fill the rest with
@@ -173,6 +177,8 @@ impl Default for CaptureOptions {
             pattern_frames: None,
             #[cfg(feature = "diagnostics")]
             count_pts_gaps: false,
+            #[cfg(feature = "diagnostics")]
+            readback_bench: None,
         }
     }
 }
@@ -449,6 +455,8 @@ struct State {
     pattern: Option<PatternCapture>,
     #[cfg(feature = "diagnostics")]
     pts_gaps: Option<crate::pts_gaps::PtsGaps>,
+    #[cfg(feature = "diagnostics")]
+    bench: Option<crate::readback_bench::Bench>,
 }
 
 /// What a dequeued buffer holds.
@@ -797,6 +805,10 @@ impl State {
         // screen whose pixels did not change (3b diagnostics), so every one counts as new here
         // and the 30 fps cap bounds the waste. Skipping frames identical to the last one (by
         // comparing only the damaged regions, option 2) depends on the damage-rectangle run.
+        // Even then every frame still goes through the VPP into this surface (the keepalive
+        // re-encodes the surface, which bounds a wrong "unchanged" to 500 ms): the dedupe
+        // saves the encode, not the conversion. readback_bench measures what the comparison's
+        // reads cost.
         if let Some(encoding) = &mut self.encoding {
             encoding.pacer.frame_arrived(pts);
         }
@@ -926,6 +938,37 @@ impl State {
                 Duration::from_millis(left.as_micros().div_ceil(1000) as u64).min(MAX_WAIT)
             }
             None => MAX_WAIT,
+        }
+    }
+
+    /// Diagnostics: one frame of the readback bench: counts it, and reads the picture back if
+    /// the schedule says so. A read that fails is counted (the first one printed), not fatal.
+    #[cfg(feature = "diagnostics")]
+    fn bench_frame(&mut self, converted: &Converted, fence_before_vpp: Option<bool>) {
+        use crate::readback_bench::{Mode, STRIP_ROWS, read_rows};
+        let State {
+            bench,
+            picture,
+            nv12,
+            ..
+        } = self;
+        let (Some(bench), Some(picture)) = (bench.as_mut(), picture.as_ref()) else {
+            return;
+        };
+        let pts = converted.header_pts.and_then(|ns| u64::try_from(ns).ok());
+        let Some(mode) = bench.on_frame(Instant::now(), pts, fence_before_vpp) else {
+            return;
+        };
+        let rows = match mode {
+            Mode::Strip => STRIP_ROWS.min(picture.height),
+            Mode::Full | Mode::Baseline => picture.height,
+        };
+        match read_rows(picture.target.surface(), *nv12, picture.width, rows) {
+            Ok(took) => bench.record_read(mode, took),
+            Err(e) => {
+                bench.record_error(mode);
+                eprintln!("capture: readback bench, {}: {e}", mode.label());
+            }
         }
     }
 
@@ -1314,6 +1357,16 @@ impl State {
             );
         }
         #[cfg(feature = "diagnostics")]
+        if let Some(bench) = &self.bench {
+            let (w, h) = self
+                .picture
+                .as_ref()
+                .map_or((1920, 1080), |p| (p.width, p.height));
+            for line in bench.report(w, h) {
+                eprintln!("capture: {line}");
+            }
+        }
+        #[cfg(feature = "diagnostics")]
         if let Some(i) = &self.identical {
             eprintln!(
                 "capture: total identical to previous {} ({}) | changed {} ({})",
@@ -1497,6 +1550,10 @@ fn run(
         #[cfg(feature = "diagnostics")]
         pts_gaps: options.count_pts_gaps.then(crate::pts_gaps::PtsGaps::new),
         #[cfg(feature = "diagnostics")]
+        bench: options
+            .readback_bench
+            .map(crate::readback_bench::Bench::new),
+        #[cfg(feature = "diagnostics")]
         damage_view: options.show_damage.map(|png| DamageView {
             png: Some(png),
             printed: 0,
@@ -1588,7 +1645,7 @@ fn run(
                     // Diagnostics: is the implicit fence still pending as the buffer reaches
                     // us? Checked without waiting, so the VPP below runs as in production
                     #[cfg(feature = "diagnostics")]
-                    let fence_before_vpp = if st.pattern.is_some() {
+                    let fence_before_vpp = if st.pattern.is_some() || st.bench.is_some() {
                         // SAFETY: `newest` is dequeued and only queued back after this
                         unsafe { peek_fence(newest) }
                     } else {
@@ -1611,6 +1668,7 @@ fn run(
                                 if let Err(e) = st.check_identical(converted.damage) {
                                     stop(&mut st, StopReason::Failed(e));
                                 }
+                                st.bench_frame(&converted, fence_before_vpp);
                             }
                         }
                         Ok(None) => {}

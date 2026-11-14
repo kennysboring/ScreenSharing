@@ -44,6 +44,11 @@
 //! - `--idle-sweep`: no portal, no capture, nothing written. Encodes synthetic frames after
 //!   pauses of 0.25 to 4 s (see `screen_capture::idle_sweep`) and reports each encode's time.
 //!   Submits frames to the VCE: 6.18 LTS only, with your work saved.
+//! - `--readback-bench [--bench-seconds N]`: what reading the converted picture back costs (the
+//!   dedupe design). Phase 1, no portal: a synthetic NV12 surface, each read mode for N s at
+//!   60 a second. Phase 2, the capture (no encode): 10 s without reads, then each mode for N s
+//!   (default 10), with the frames, pts gaps and pending fences of each stretch. Modes: a
+//!   1920x40 strip and the whole picture, by vaGetImage (see `screen_capture::readback_bench`).
 
 use screen_capture::{
     dump, portal,
@@ -93,6 +98,9 @@ struct Args {
     pts_gaps: bool,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     idle_sweep: bool,
+    /// The readback bench, each read mode for this long (diagnostics)
+    #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+    readback_bench: Option<Duration>,
     /// Only read the arguments
     check_args: bool,
 }
@@ -133,6 +141,7 @@ fn parse_args(command_line: impl IntoIterator<Item = String>) -> Result<Args, St
         frames_csv: None,
         pts_gaps: false,
         idle_sweep: false,
+        readback_bench: None,
         check_args: false,
     };
     let mut mode: Option<String> = None;
@@ -190,6 +199,15 @@ fn parse_args(command_line: impl IntoIterator<Item = String>) -> Result<Args, St
                 diagnostics_only("--idle-sweep")?;
                 args.idle_sweep = true;
             }
+            "--readback-bench" => {
+                diagnostics_only("--readback-bench")?;
+                args.readback_bench.get_or_insert(Duration::from_secs(10));
+            }
+            "--bench-seconds" => {
+                diagnostics_only("--bench-seconds")?;
+                args.readback_bench =
+                    Some(Duration::from_secs(positive(it.next(), "--bench-seconds")?));
+            }
             "--encode" => {
                 args.encode = Some(it.next().ok_or("--encode needs a file path")?.into());
             }
@@ -237,6 +255,18 @@ fn parse_args(command_line: impl IntoIterator<Item = String>) -> Result<Args, St
         Some(other) => return Err(format!("--rate-control {other}: use cqp, cbr or vbr")),
     };
     args.rate_control.validate().map_err(|e| e.to_string())?;
+    #[cfg(feature = "diagnostics")]
+    if let Some(per_mode) = args.readback_bench {
+        if args.encode.is_some() {
+            return Err(
+                "--readback-bench measures the capture alone: not with --encode".to_owned(),
+            );
+        }
+        // Phase 2 lasts its schedule, and a little more for the last stretch to close
+        args.seconds = (screen_capture::readback_bench::Schedule::new(per_mode).total()
+            + Duration::from_secs(2))
+        .as_secs();
+    }
     if !args.rate_steps.is_empty() {
         if args.encode.is_none() {
             return Err("--rate-steps needs --encode".to_owned());
@@ -439,6 +469,15 @@ fn describe_run(args: &Args) -> String {
     if args.idle_sweep {
         return "idle sweep: encode synthetic frames on the VCE (no portal)".to_owned();
     }
+    #[cfg(feature = "diagnostics")]
+    if let Some(per_mode) = args.readback_bench {
+        return format!(
+            "readback bench: phase 1 on a synthetic surface (no portal), then phase 2 capturing \
+             for {} s (10 s without reads, then {} s per read mode; VPP on the GPU, no encode)",
+            args.seconds,
+            per_mode.as_secs()
+        );
+    }
     let mut what = format!(
         "capture the screen for {} s through the portal (VPP on the GPU)",
         args.seconds
@@ -507,6 +546,10 @@ async fn run() -> Result<(), String> {
     #[cfg(feature = "diagnostics")]
     if args.idle_sweep {
         return idle_sweep();
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(per_mode) = args.readback_bench {
+        readback_bench_synthetic(per_mode)?;
     }
     for path in [&args.dump_frame, &args.show_damage, &args.encode]
         .into_iter()
@@ -607,6 +650,10 @@ async fn run() -> Result<(), String> {
             pattern_frames: args.frames_csv,
             #[cfg(feature = "diagnostics")]
             count_pts_gaps: args.pts_gaps,
+            #[cfg(feature = "diagnostics")]
+            readback_bench: args
+                .readback_bench
+                .map(screen_capture::readback_bench::Schedule::new),
         },
     )
     .map_err(|e| format!("starting the capture thread: {e}"))?;
@@ -781,6 +828,68 @@ fn report_frame_sizes(
     }
 }
 
+/// `--readback-bench`, phase 1: each read mode on a synthetic 1920x1080 NV12 surface (a byte
+/// pattern, so the reads move real data), `per_mode` at 60 reads a second. No portal.
+#[cfg(feature = "diagnostics")]
+fn readback_bench_synthetic(per_mode: Duration) -> Result<(), String> {
+    use screen_capture::readback_bench::{Mode, STRIP_ROWS, Summary, nv12_bytes, read_rows};
+    use vaapi_encoder::libva::{self, Image, UsageHint};
+    let (width, height) = (1920, 1080);
+    let display = libva::Display::open().ok_or("could not open a VA-API display")?;
+    let nv12 = display
+        .query_image_formats()
+        .map_err(|e| format!("vaQueryImageFormats: {e:?}"))?
+        .into_iter()
+        .find(|f| f.fourcc == libva::VA_FOURCC_NV12)
+        .ok_or("the driver has no NV12 image format")?;
+    let surface = display
+        .create_surfaces(
+            libva::VA_RT_FORMAT_YUV420,
+            Some(libva::VA_FOURCC_NV12),
+            width,
+            height,
+            Some(UsageHint::USAGE_HINT_VPP_WRITE),
+            vec![()],
+        )
+        .map_err(|e| format!("vaCreateSurfaces: {e:?}"))?
+        .pop()
+        .ok_or("vaCreateSurfaces returned no surface")?;
+    {
+        // Written back to the surface (vaPutImage) when the image is dropped
+        let mut image = Image::create_from(&surface, nv12, (width, height), (width, height))
+            .map_err(|e| format!("mapping the synthetic surface: {e:?}"))?;
+        for (i, byte) in image.as_mut().iter_mut().enumerate() {
+            *byte = (i % 251) as u8;
+        }
+    }
+    eprintln!("probe: readback bench, phase 1: synthetic {width}x{height} NV12 surface");
+    let period = Duration::from_secs(1) / 60;
+    let count = (per_mode.as_secs_f64() * 60.0) as u32;
+    for mode in Mode::READS {
+        let rows = if mode == Mode::Strip {
+            STRIP_ROWS
+        } else {
+            height
+        };
+        let start = Instant::now();
+        let mut reads = Vec::with_capacity(count as usize);
+        for k in 0..count {
+            let due = start + period * k;
+            if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                std::thread::sleep(wait);
+            }
+            reads.push(read_rows(&surface, nv12, width, rows)?);
+        }
+        let summary = Summary::of(&reads).map_or("no reads".to_owned(), |s| s.to_string());
+        eprintln!(
+            "probe: readback bench, phase 1, {}: {} KB: {summary}",
+            mode.label(),
+            nv12_bytes(width, rows) / 1000
+        );
+    }
+    Ok(())
+}
+
 /// `--idle-sweep`: the time of one encode after each pause in [`idle_sweep::schedule`]. Each
 /// pause follows a burst of encodes at 30 fps that starts with an IDR (so frame_num never
 /// wraps); the frame after the pause is a P-frame, uploaded before the pause so nothing touches
@@ -932,6 +1041,31 @@ mod tests {
         assert!(too_late.contains("widen --viewer"), "{too_late}");
         let bad = refused("--bitrate 4M");
         assert!(bad.contains("--bitrate"), "{bad}");
+    }
+
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn test_readback_bench_arguments() {
+        let args = parse("--check-args --readback-bench --bench-seconds 5").expect("valid");
+        assert_eq!(args.readback_bench, Some(Duration::from_secs(5)));
+        // 10 s baseline + 2 modes x 5 s + 2 s
+        assert_eq!(args.seconds, 22);
+        assert!(uses_gpu(&args));
+        let what = describe_run(&args);
+        assert!(what.starts_with("readback bench: phase 1"), "{what}");
+        let default = parse("--readback-bench").expect("valid");
+        assert_eq!(default.readback_bench, Some(Duration::from_secs(10)));
+        assert_eq!(default.seconds, 32);
+        let with_encode = refused("--readback-bench --encode /tmp/x.h264");
+        assert!(with_encode.contains("not with --encode"), "{with_encode}");
+        assert!(refused("--bench-seconds 0").contains("--bench-seconds"));
+    }
+
+    #[cfg(not(feature = "diagnostics"))]
+    #[test]
+    fn test_readback_bench_needs_the_diagnostics_build() {
+        let e = refused("--readback-bench");
+        assert!(e.contains("diagnostics"), "{e}");
     }
 
     #[test]

@@ -17,6 +17,8 @@ pub mod pattern;
 pub mod pattern_check;
 #[cfg(any(test, feature = "diagnostics"))]
 pub mod pts_gaps;
+#[cfg(any(test, feature = "diagnostics"))]
+pub mod readback_bench;
 pub mod shutdown;
 pub mod surfaces;
 pub mod token;
