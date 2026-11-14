@@ -71,6 +71,8 @@ pub enum Command {
     /// A session asks for an IDR (it just subscribed, its browser sent a PLI/FIR, or it fell
     /// behind)
     Keyframe(IdrReason),
+    /// A new rate (same mode), carried by the next frame without an IDR
+    SetRate(RateControl),
     /// A viewer is joining while nobody receives: encode once and discard it, so the ~110 ms
     /// an encode costs after ~1 s idle is paid now and not on the viewer's first frame
     WarmUp,
@@ -92,6 +94,11 @@ impl CaptureControl {
 
     pub fn request_keyframe(&self, reason: IdrReason) {
         let _ = self.0.send(Command::Keyframe(reason));
+    }
+
+    /// Changes the encoder's rate while it runs (the mode stays the one it opened with).
+    pub fn set_rate(&self, rate_control: RateControl) {
+        let _ = self.0.send(Command::SetRate(rate_control));
     }
 
     pub fn warm_up(&self) {
@@ -796,6 +803,24 @@ impl State {
     /// frame is an IDR, so no P-frame refers to the discarded one; once a receiver is seen
     /// that would no longer hold, so a late request is skipped. Not counted in the encode
     /// statistics.
+    /// A new rate for the running encoder and for any it reopens (after a format change).
+    fn set_rate(&mut self, rate_control: RateControl) {
+        let State {
+            encoding, picture, ..
+        } = self;
+        if let Some(encoding) = encoding {
+            encoding.options.rate_control = rate_control;
+        }
+        if let Some(Picture {
+            target: Target::Encoder(encoder),
+            ..
+        }) = picture
+            && let Err(e) = encoder.set_rate_control(rate_control)
+        {
+            eprintln!("capture: new rate refused: {e}");
+        }
+    }
+
     fn warm_up(&mut self) {
         let Some(encoding) = &self.encoding else {
             return;
@@ -1612,6 +1637,7 @@ fn run(
                     }
                 }
                 Command::WarmUp => st.warm_up(),
+                Command::SetRate(rate_control) => st.set_rate(rate_control),
             }
         }
     });

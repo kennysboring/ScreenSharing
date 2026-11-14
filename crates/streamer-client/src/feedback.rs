@@ -259,6 +259,29 @@ impl Interceptor for ResendCounter {
     fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
 }
 
+/// The rate controller's sample for the interval between two snapshots of a session's
+/// counters, at `at` on the controller's clock. The report fields only when a new report came.
+pub fn sample_between(
+    previous: &LinkCounters,
+    now: &LinkCounters,
+    at: Duration,
+) -> crate::rate_adapt::Sample {
+    let new_report = now.reports != previous.reports;
+    let report = now.last_report.filter(|_| new_report);
+    crate::rate_adapt::Sample {
+        at,
+        packets_sent: now.packets_sent.saturating_sub(previous.packets_sent),
+        bytes_sent: now.bytes_sent.saturating_sub(previous.bytes_sent),
+        packets_asked: now
+            .packets_asked_unique
+            .saturating_sub(previous.packets_asked_unique),
+        new_report,
+        rtt: report.and_then(|r| r.rtt),
+        jitter: report.map(|r| r.jitter),
+        report_loss: report.map(|r| r.fraction_lost),
+    }
+}
+
 /// The session's link line: cumulative NACK and resend counts, and the latest receiver report.
 pub fn link_line(c: &LinkCounters) -> String {
     let report = match c.last_report {
@@ -496,5 +519,45 @@ mod tests {
             rtt: Some(Duration::from_millis(103)),
         });
         assert!(link_line(&c).ends_with("| RR loss 1.2%, jitter 4.3 ms, RTT 103 ms"));
+    }
+
+    #[test]
+    fn test_sample_between_uses_unique_nacks_and_only_a_new_report() {
+        let report = ReportSample {
+            at: Instant::now(),
+            fraction_lost: 0.02,
+            jitter: Duration::from_millis(5),
+            rtt: Some(Duration::from_millis(100)),
+        };
+        let before = LinkCounters {
+            packets_sent: 1_000,
+            bytes_sent: 1_200_000,
+            packets_asked: 10,
+            packets_asked_unique: 8,
+            reports: 4,
+            last_report: Some(report),
+            ..Default::default()
+        };
+        let after = LinkCounters {
+            packets_sent: 1_250,
+            bytes_sent: 1_500_000,
+            packets_asked: 20,
+            packets_asked_unique: 11,
+            ..before
+        };
+        let s = sample_between(&before, &after, Duration::from_secs(9));
+        assert_eq!(
+            (s.packets_sent, s.bytes_sent, s.packets_asked),
+            (250, 300_000, 3)
+        );
+        assert!(!s.new_report, "the same report as before");
+        assert_eq!((s.rtt, s.jitter, s.report_loss), (None, None, None));
+        let later = LinkCounters {
+            reports: 5,
+            ..after
+        };
+        let s = sample_between(&after, &later, Duration::from_secs(10));
+        assert!(s.new_report);
+        assert_eq!(s.rtt, Some(Duration::from_millis(100)));
     }
 }

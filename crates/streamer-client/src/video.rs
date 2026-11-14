@@ -83,6 +83,14 @@ pub fn idr_reason(reason: KeyframeReason) -> vaapi_encoder::schedule::IdrReason 
 /// test encoder, a PipeWire channel for the screen).
 pub type RequestKeyframe = Arc<dyn Fn(KeyframeReason) + Send + Sync>;
 
+/// How a source's encoder takes a new rate (the CBR rate or the VBR peak) while it runs, and
+/// the most it may be given (the `--bitrate`).
+#[derive(Clone)]
+pub struct RateSetter {
+    pub ceiling_bps: u32,
+    pub set: Arc<dyn Fn(u32) + Send + Sync>,
+}
+
 /// How a source warms its idle encoder up for a viewer about to join (see
 /// [`FrameSource::viewer_joining`]).
 pub type WarmUp = Arc<dyn Fn() + Send + Sync>;
@@ -109,6 +117,7 @@ pub struct FrameSource {
     keyframes: KeyframeRequester,
     warm_up: Option<WarmUp>,
     pacing: Option<Pacing>,
+    rate: Option<RateSetter>,
     h264_level: u8,
 }
 
@@ -138,6 +147,7 @@ impl FrameSource {
             keyframes: KeyframeRequester(request),
             warm_up: None,
             pacing: None,
+            rate: None,
             h264_level,
         }
     }
@@ -152,6 +162,17 @@ impl FrameSource {
 
     pub fn pacing(&self) -> Option<Pacing> {
         self.pacing
+    }
+
+    /// A source whose encoder's rate can follow the viewers' links (see `rate_adapt`).
+    #[cfg_attr(not(feature = "screen"), allow(dead_code))]
+    pub fn with_rate_setter(mut self, rate: RateSetter) -> Self {
+        self.rate = Some(rate);
+        self
+    }
+
+    pub fn rate_setter(&self) -> Option<RateSetter> {
+        self.rate.clone()
     }
 
     /// A source whose encoder can be warmed up ([`Self::viewer_joining`]).

@@ -4,7 +4,8 @@
 //! cargo run --release -p screen-capture --features capture --example capture-probe -- \
 //!     [--seconds N] [--dump-frame /path/outside/git/frame.png] [--forget-screen] \
 //!     [--encode /path/outside/git/out.h264 [--viewer FROM-TO] [--join-lead MS]
-//!      [--rate-control cqp|cbr|vbr] [--bitrate BPS]]
+//!      [--rate-control cqp|cbr|vbr] [--bitrate BPS]
+//!      [--rate-steps BPS[,BPS...] [--step-seconds N]]]
 //!
 //! `--encode` (3c) submits frames to the VCE: run it only on 6.18 LTS with your work saved. It
 //! simulates one viewer between FROM and TO seconds (default 3-20): idle before and after, an
@@ -12,7 +13,12 @@
 //! it subscribes (default 500, 0 for none), the viewer "joins": the encoder is warmed up, as
 //! the streamer does when a viewer joins and its connection is being set up. `--rate-control`
 //! picks the mode (default cqp); `--bitrate` is the CBR rate or the VBR peak (default 4000000).
-//! The diagnostics build ends with the frame sizes, the rates and a VBV check.
+//! `--rate-steps` (CBR or VBR) sets each rate in turn while the viewer watches, N seconds apart
+//! (default 5) from its subscription, as the streamer's rate controller does: the next frame
+//! carries it, without an IDR (rates as `4000000`, `4000k` or `4M`).
+//! The diagnostics build ends with the frame sizes, the rates and a VBV check, and for each
+//! rate step the rate per second after it, the frames until it showed, the largest 0.5 s in
+//! its first second against the new VBV, and the IDRs off the GOP grid (a step must cause none).
 //!
 //! Diagnostics build (`--features capture,diagnostics`):
 //! - `--count-identical N`: N seconds reading every frame back after the VPP, counting frames
@@ -66,6 +72,9 @@ struct Args {
     viewer: (Duration, Duration),
     join_lead: Duration,
     rate_control: RateControl,
+    /// Rates set one after the other while the viewer watches, `step_every` apart
+    rate_steps: Vec<u32>,
+    step_every: Duration,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     check_pattern: Option<PathBuf>,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
@@ -108,6 +117,8 @@ fn parse_args() -> Result<Args, String> {
         viewer: (Duration::from_secs(3), Duration::from_secs(20)),
         join_lead: Duration::from_millis(500),
         rate_control: RateControl::Cqp,
+        rate_steps: Vec::new(),
+        step_every: Duration::from_secs(5),
         check_pattern: None,
         verify_h264: None,
         pattern_log: None,
@@ -179,6 +190,13 @@ fn parse_args() -> Result<Args, String> {
                     .and_then(|s| s.parse().ok())
                     .ok_or("--bitrate needs bits per second")?;
             }
+            "--rate-steps" => {
+                let list = it.next().ok_or("--rate-steps needs rates")?;
+                args.rate_steps = list.split(',').map(parse_rate).collect::<Result<_, _>>()?;
+            }
+            "--step-seconds" => {
+                args.step_every = Duration::from_secs(positive(it.next(), "--step-seconds")?);
+            }
             "--join-lead" => {
                 args.join_lead = it
                     .next()
@@ -209,7 +227,43 @@ fn parse_args() -> Result<Args, String> {
         Some(other) => return Err(format!("--rate-control {other}: use cqp, cbr or vbr")),
     };
     args.rate_control.validate().map_err(|e| e.to_string())?;
+    if !args.rate_steps.is_empty() {
+        if args.encode.is_none() {
+            return Err("--rate-steps needs --encode".to_owned());
+        }
+        for &bps in &args.rate_steps {
+            let step = args
+                .rate_control
+                .with_peak(bps)
+                .ok_or("--rate-steps needs --rate-control cbr or vbr")?;
+            step.validate().map_err(|e| e.to_string())?;
+        }
+        let (from, to) = args.viewer;
+        let last = from + args.step_every * args.rate_steps.len() as u32;
+        if last >= to {
+            return Err(format!(
+                "--rate-steps: the last step comes {} s after the start, after the viewer \
+                 leaves at {} s (widen --viewer)",
+                last.as_secs(),
+                to.as_secs()
+            ));
+        }
+    }
     Ok(args)
+}
+
+/// `4000000`, `4000k` or `4M` bits per second.
+fn parse_rate(text: &str) -> Result<u32, String> {
+    let (digits, unit) = match text.as_bytes().last() {
+        Some(b'k' | b'K') => (&text[..text.len() - 1], 1_000),
+        Some(b'M' | b'm') => (&text[..text.len() - 1], 1_000_000),
+        _ => (text, 1),
+    };
+    digits
+        .parse::<u32>()
+        .ok()
+        .and_then(|n| n.checked_mul(unit))
+        .ok_or_else(|| format!("{text:?}: use bits per second, like 4000000, 4000k or 4M"))
 }
 
 /// What the probe's encode sink saw.
@@ -489,10 +543,15 @@ async fn run() -> Result<(), String> {
     )
     .map_err(|e| format!("starting the capture thread: {e}"))?;
 
+    // When each rate step was set, on the pts clock (CLOCK_MONOTONIC), and the rate
+    let steps: Arc<Mutex<Vec<(Duration, u32)>>> = Arc::default();
     // The simulated viewer asks for a keyframe when it subscribes, as a session does
     if output.is_some() {
         let control = control.clone();
         let lead = args.join_lead.min(from);
+        let (rate_steps, step_every, rate_control) =
+            (args.rate_steps.clone(), args.step_every, args.rate_control);
+        let steps = Arc::clone(&steps);
         tokio::spawn(async move {
             if !lead.is_zero() {
                 tokio::time::sleep_until((start + from - lead).into()).await;
@@ -505,6 +564,17 @@ async fn run() -> Result<(), String> {
             tokio::time::sleep_until((start + from).into()).await;
             eprintln!("probe: viewer subscribes");
             control.request_keyframe(vaapi_encoder::schedule::IdrReason::Join);
+            for (k, &bps) in rate_steps.iter().enumerate() {
+                tokio::time::sleep_until((start + from + step_every * (k as u32 + 1)).into()).await;
+                let Some(step) = rate_control.with_peak(bps) else {
+                    break;
+                };
+                if let Ok(mut steps) = steps.lock() {
+                    steps.push((Duration::from_nanos(monotonic_ns()), bps));
+                }
+                eprintln!("probe: rate step to {} kbit/s", bps / 1000);
+                control.set_rate(step);
+            }
             tokio::time::sleep_until((start + to).into()).await;
             eprintln!("probe: viewer leaves");
         });
@@ -553,7 +623,11 @@ async fn run() -> Result<(), String> {
             eprintln!("probe: writing the file failed: {e}");
         }
         #[cfg(feature = "diagnostics")]
-        report_frame_sizes(&o.pictures, args.rate_control);
+        report_frame_sizes(
+            &o.pictures,
+            args.rate_control,
+            &steps.lock().map(|s| s.clone()).unwrap_or_default(),
+        );
     }
     match joined {
         Ok(Ok(outcome)) => outcome.map_err(|reason| reason.to_string()),
@@ -564,7 +638,11 @@ async fn run() -> Result<(), String> {
 
 /// Frame sizes, rates and the VBV check of an `--encode` run.
 #[cfg(feature = "diagnostics")]
-fn report_frame_sizes(pictures: &[(Duration, bool, usize)], rate_control: RateControl) {
+fn report_frame_sizes(
+    pictures: &[(Duration, bool, usize)],
+    rate_control: RateControl,
+    steps: &[(Duration, u32)],
+) {
     use screen_capture::frame_stats::{self, Frame, Sizes};
     let frames: Vec<Frame> = pictures
         .iter()
@@ -606,6 +684,32 @@ fn report_frame_sizes(pictures: &[(Duration, bool, usize)], rate_control: RateCo
                 check.lowest_bits as f64 / 1000.0
             );
         }
+    }
+    let Some(initial) = rate_control.peak_bits_per_second() else {
+        return;
+    };
+    let origin = frames.first().map_or(Duration::ZERO, |f| f.pts);
+    for r in frame_stats::step_report(&frames, steps, initial, GOP_FRAMES) {
+        let per_second: Vec<String> = r
+            .per_second_bps
+            .iter()
+            .map(|bps| format!("{:.0}", bps / 1000.0))
+            .collect();
+        eprintln!(
+            "probe: step at {:.1} s, {} -> {} kbit/s: kbit/s per second after it [{}]; frames \
+             until it showed: {}; largest 0.5 s in its first second {:.0} kbit (new VBV {:.0} \
+             kbit); IDRs {} ({} off the GOP)",
+            r.at.saturating_sub(origin).as_secs_f64(),
+            r.from_bps / 1000,
+            r.to_bps / 1000,
+            per_second.join(", "),
+            r.frames_to_effect
+                .map_or("not within the step".to_owned(), |n| n.to_string()),
+            r.max_half_second_bits as f64 / 1000.0,
+            r.vbv_bits as f64 / 1000.0,
+            r.idrs,
+            r.idrs_off_gop
+        );
     }
 }
 

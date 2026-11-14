@@ -13,7 +13,7 @@ use crate::{
     },
     kernel,
     pacer::{FramePacer, KEEPALIVE},
-    rate::{Mode, RateControl, is_filler},
+    rate::{MiscKind, MiscSet, Mode, RateControl, is_filler, misc_for_frame},
     schedule::{IdrReason, IdrRequests, IdrScheduler},
     synthetic,
 };
@@ -123,6 +123,8 @@ pub struct Encoder {
     fallback_headers: Vec<Vec<u8>>,
     /// Filler data NALs the driver wrote despite bit stuffing being off, dropped
     filler_dropped: u64,
+    /// The rate changed ([`Encoder::set_rate_control`]) and no frame has carried it yet
+    rate_changed: bool,
     display: Rc<Display>,
 }
 
@@ -248,6 +250,7 @@ impl Encoder {
             encoded_idrs: 0,
             fallback_headers,
             filler_dropped: 0,
+            rate_changed: false,
             display,
         })
     }
@@ -265,6 +268,31 @@ impl Encoder {
         let start = Instant::now();
         self.encode(0, true)?;
         Ok(start.elapsed())
+    }
+
+    /// A new rate, in the mode the encoder was opened with (the VA config fixes the mode). The
+    /// next frame carries it: an IDR as always, a P-frame as RateControl then HRD, which the
+    /// driver hands the firmware without an IDR. Out-of-range rates are refused.
+    pub fn set_rate_control(&mut self, rate_control: RateControl) -> Result<(), Error> {
+        if rate_control.mode() != self.config.rate_control.mode() {
+            return Err(format!(
+                "the encoder runs {:?}; it cannot switch to {:?} without reopening",
+                self.config.rate_control.mode(),
+                rate_control.mode()
+            )
+            .into());
+        }
+        rate_control.validate()?;
+        if rate_control != self.config.rate_control {
+            self.config.rate_control = rate_control;
+            self.rate_changed = true;
+        }
+        Ok(())
+    }
+
+    /// The rate control now (the last one set).
+    pub fn rate_control(&self) -> RateControl {
+        self.config.rate_control
     }
 
     /// Filler data NALs dropped so far (expected 0: bit stuffing is turned off).
@@ -376,34 +404,42 @@ impl Encoder {
         )
     }
 
-    /// RateControl, HRD and FrameRate misc buffers, in that order: Mesa applies them in the
+    /// RateControl, HRD and FrameRate misc buffers, in that order (the first two alone carry a
+    /// rate change on a P-frame, see [`MiscSet`]): Mesa applies them in the
     /// order given, RateControl sets the VBV to one second of the target and HRD then replaces
     /// it; the sequence buffer before them resets the frame rate from the VUI.
-    fn rate_control_buffers(&self) -> Vec<EncMiscParameter> {
+    fn rate_control_buffers(&self, set: MiscSet) -> Vec<EncMiscParameter> {
         let Some(p) = self.config.rate_control.params(self.config.fps) else {
             return Vec::new();
         };
-        let flags = RcFlags::new(0, 0, u32::from(p.disable_bit_stuffing), 0, 0, 0, 0, 0, 0);
-        vec![
-            EncMiscParameter::RateControl(EncMiscParameterRateControl::new(
-                p.bits_per_second,
-                p.target_percentage,
-                0, // window_size: unused by Mesa
-                0, // initial_qp: unused by Mesa
-                p.min_qp,
-                0, // basic_unit_size
-                flags,
-                0,
-                p.max_qp,
-                0,
-                0,
-            )),
-            EncMiscParameter::HRD(EncMiscParameterHRD::new(
-                p.initial_fullness_bits,
-                p.vbv_bits,
-            )),
-            EncMiscParameter::FrameRate(EncMiscParameterFrameRate::new(p.framerate, 0)),
-        ]
+        let flags = || RcFlags::new(0, 0, u32::from(p.disable_bit_stuffing), 0, 0, 0, 0, 0, 0);
+        set.kinds()
+            .iter()
+            .map(|kind| match kind {
+                MiscKind::RateControl => {
+                    EncMiscParameter::RateControl(EncMiscParameterRateControl::new(
+                        p.bits_per_second,
+                        p.target_percentage,
+                        0, // window_size: unused by Mesa
+                        0, // initial_qp: unused by Mesa
+                        p.min_qp,
+                        0, // basic_unit_size
+                        flags(),
+                        0,
+                        p.max_qp,
+                        0,
+                        0,
+                    ))
+                }
+                MiscKind::Hrd => EncMiscParameter::HRD(EncMiscParameterHRD::new(
+                    p.initial_fullness_bits,
+                    p.vbv_bits,
+                )),
+                MiscKind::FrameRate => {
+                    EncMiscParameter::FrameRate(EncMiscParameterFrameRate::new(p.framerate, 0))
+                }
+            })
+            .collect()
     }
 
     /// Encodes the frame in the input surface. P-frames refer to the previous frame's
@@ -505,9 +541,10 @@ impl Encoder {
             picture.add_buffer(context.create_buffer(BufferType::EncSequenceParameter(
                 EncSequenceParameter::H264(self.seq_param()),
             ))?);
-            for misc in self.rate_control_buffers() {
-                picture.add_buffer(context.create_buffer(BufferType::EncMiscParameter(misc))?);
-            }
+        }
+        let set = misc_for_frame(self.config.rate_control.mode(), idr, self.rate_changed);
+        for misc in self.rate_control_buffers(set) {
+            picture.add_buffer(context.create_buffer(BufferType::EncMiscParameter(misc))?);
         }
         picture.add_buffer(context.create_buffer(BufferType::EncPictureParameter(
             EncPictureParameter::H264(pic),
@@ -531,6 +568,8 @@ impl Encoder {
         ))?);
 
         let picture = picture.begin()?.render()?.end()?;
+        // Submitted: the driver has the new rate (if any)
+        self.rate_changed = false;
         let picture = picture.sync().map_err(|(e, _)| e)?;
 
         let mut nals: Vec<Nal> = Vec::new();

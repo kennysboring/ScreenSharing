@@ -501,6 +501,78 @@ impl RateController {
     }
 }
 
+/// A change of the encoder's rate, and why.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RateChange {
+    pub from_bps: u32,
+    pub to_bps: u32,
+    pub reason: String,
+}
+
+impl std::fmt::Display for RateChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "rate: {} → {} kbit/s ({})",
+            self.from_bps / 1000,
+            self.to_bps / 1000,
+            self.reason
+        )
+    }
+}
+
+/// Turns the controller's targets into encoder changes: at most one per [`Self::MIN_INTERVAL`],
+/// and only when the target is [`Self::MIN_CHANGE`] away from the rate applied. Each change
+/// carries the reason of the last decision that moved the target.
+#[derive(Debug, Clone)]
+pub struct RateApplier {
+    applied_bps: u32,
+    last_change: Option<Duration>,
+    reason: String,
+}
+
+impl RateApplier {
+    pub const MIN_INTERVAL: Duration = Duration::from_secs(1);
+    pub const MIN_CHANGE: f64 = 0.05;
+
+    /// `applied_bps`: the rate the encoder was opened with.
+    pub fn new(applied_bps: u32) -> Self {
+        Self {
+            applied_bps,
+            last_change: None,
+            reason: "start".to_owned(),
+        }
+    }
+
+    /// The change to make after `decision` at `now`, if any.
+    pub fn update(&mut self, now: Duration, decision: &Decision) -> Option<RateChange> {
+        match decision.action {
+            Action::Decrease { viewer, signal } => {
+                self.reason = format!("viewer {viewer}: {signal}")
+            }
+            Action::Increase => self.reason = "the links are clean".to_owned(),
+            Action::Waiting | Action::Uncertain { .. } | Action::Hold => {}
+        }
+        let target = decision.target_bps;
+        let applied = f64::from(self.applied_bps);
+        let far_enough = (f64::from(target) - applied).abs() >= applied * Self::MIN_CHANGE;
+        let time = self
+            .last_change
+            .is_none_or(|last| now.saturating_sub(last) >= Self::MIN_INTERVAL);
+        if !(far_enough && time) {
+            return None;
+        }
+        let change = RateChange {
+            from_bps: self.applied_bps,
+            to_bps: target,
+            reason: self.reason.clone(),
+        };
+        self.applied_bps = target;
+        self.last_change = Some(now);
+        Some(change)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -852,6 +924,65 @@ mod tests {
         );
         let at_ceiling = targets.iter().position(|&t| t == 4_000_000);
         assert_eq!(at_ceiling, Some(24), "{targets:?}");
+    }
+
+    fn decision(target_bps: u32, action: Action) -> Decision {
+        Decision { target_bps, action }
+    }
+
+    #[test]
+    fn test_applier_starts_at_once_then_one_change_a_second_over_5_percent() {
+        let mut a = RateApplier::new(4_000_000);
+        // The controller starts at 2 Mbit/s: applied on the first tick
+        let first = a
+            .update(S, &decision(2_000_000, Action::Hold))
+            .expect("a change");
+        assert_eq!(first.to_string(), "rate: 4000 → 2000 kbit/s (start)");
+        // Under 5% away: nothing
+        assert_eq!(
+            a.update(S * 3, &decision(2_090_000, Action::Increase)),
+            None
+        );
+        // 5% or more, but within a second of the last change: nothing yet
+        let mut b = RateApplier::new(2_000_000);
+        b.update(S, &decision(1_700_000, Action::Hold));
+        assert_eq!(
+            b.update(S + 500 * MS, &decision(1_445_000, Action::Hold)),
+            None
+        );
+        assert!(
+            b.update(S * 2, &decision(1_445_000, Action::Hold))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn test_applier_reason_is_the_last_decision_that_moved_the_target() {
+        let mut a = RateApplier::new(4_000_000);
+        a.update(S, &decision(4_000_000, Action::Hold));
+        let signal = Signal::Jitter {
+            now: 24 * MS,
+            baseline: 4 * MS,
+        };
+        let down = a
+            .update(
+                S * 2,
+                &decision(3_400_000, Action::Decrease { viewer: 3, signal }),
+            )
+            .expect("a change");
+        assert_eq!(
+            down.to_string(),
+            "rate: 4000 → 3400 kbit/s (viewer 3: jitter 24.0 ms vs 4.0 ms)"
+        );
+        // A climb too small to apply, then applied on a later tick that holds: still "clean"
+        assert_eq!(
+            a.update(S * 3, &decision(3_500_000, Action::Increase)),
+            None
+        );
+        let up = a
+            .update(S * 4, &decision(3_600_000, Action::Hold))
+            .expect("a change");
+        assert_eq!(up.reason, "the links are clean");
     }
 
     /// Offline, open-loop replay of a recorded netem run: feeds the controller what the

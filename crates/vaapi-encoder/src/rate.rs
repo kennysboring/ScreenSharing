@@ -99,6 +99,18 @@ impl RateControl {
         }
     }
 
+    /// The same mode at another rate (the CBR rate or the VBR peak): the mode is fixed when the
+    /// encoder opens, the rate can change while it runs. `None` for CQP, which has no rate.
+    pub fn with_peak(&self, bits_per_second: u32) -> Option<Self> {
+        match self {
+            Self::Cqp => None,
+            Self::Cbr { .. } => Some(Self::Cbr { bits_per_second }),
+            Self::Vbr { .. } => Some(Self::Vbr {
+                peak_bits_per_second: bits_per_second,
+            }),
+        }
+    }
+
     /// The misc buffer values at `fps`, or `None` for CQP (which sends none).
     pub fn params(&self, fps: u32) -> Option<RcParams> {
         let bits_per_second = self.peak_bits_per_second()?;
@@ -120,6 +132,52 @@ impl RateControl {
     }
 }
 
+/// The misc buffers a frame carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiscSet {
+    None,
+    /// RateControl then HRD: a new rate on a P-frame. Mesa's RateControl handler resets the VBV
+    /// size (to one second of the target), so HRD must follow it to put ours back; the driver
+    /// sends the firmware a new rate control config on that frame because the target changed
+    /// (`need_rate_control` in radeon_vce.c), without an IDR. FrameRate is not needed: only the
+    /// sequence buffer, sent on IDRs, resets it.
+    RateAndHrd,
+    /// RateControl, HRD, FrameRate: every IDR, after the sequence buffer that resets the rate
+    /// control frame rate.
+    All,
+}
+
+/// One misc buffer of the rate control.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MiscKind {
+    RateControl,
+    Hrd,
+    FrameRate,
+}
+
+impl MiscSet {
+    /// The buffers, in the order they must be sent: Mesa applies them in that order, and
+    /// RateControl resets what HRD then sets.
+    pub fn kinds(self) -> &'static [MiscKind] {
+        match self {
+            MiscSet::None => &[],
+            MiscSet::RateAndHrd => &[MiscKind::RateControl, MiscKind::Hrd],
+            MiscSet::All => &[MiscKind::RateControl, MiscKind::Hrd, MiscKind::FrameRate],
+        }
+    }
+}
+
+/// The misc buffers for the next frame: everything on an IDR, the rate on the first P-frame
+/// after it changed, nothing otherwise; never any in CQP.
+pub fn misc_for_frame(mode: Mode, idr: bool, rate_changed: bool) -> MiscSet {
+    match (mode, idr, rate_changed) {
+        (Mode::Cqp, _, _) => MiscSet::None,
+        (_, true, _) => MiscSet::All,
+        (_, false, true) => MiscSet::RateAndHrd,
+        (_, false, false) => MiscSet::None,
+    }
+}
+
 /// Whether `nal` (without start code) is filler data (type 12). Bit stuffing is turned off,
 /// but if the driver writes filler anyway it is dropped before sending.
 pub fn is_filler(nal: &[u8]) -> bool {
@@ -129,6 +187,66 @@ pub fn is_filler(nal: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_with_peak_keeps_the_mode() {
+        let vbr = RateControl::Vbr {
+            peak_bits_per_second: 4_000_000,
+        };
+        assert_eq!(
+            vbr.with_peak(1_000_000),
+            Some(RateControl::Vbr {
+                peak_bits_per_second: 1_000_000
+            })
+        );
+        let cbr = RateControl::Cbr {
+            bits_per_second: 4_000_000,
+        };
+        assert_eq!(
+            cbr.with_peak(2_500_000),
+            Some(RateControl::Cbr {
+                bits_per_second: 2_500_000
+            })
+        );
+        assert_eq!(RateControl::Cqp.with_peak(1_000_000), None);
+    }
+
+    #[test]
+    fn test_misc_for_frame() {
+        for mode in [Mode::Cbr, Mode::Vbr] {
+            assert_eq!(misc_for_frame(mode, true, false), MiscSet::All);
+            assert_eq!(
+                misc_for_frame(mode, true, true),
+                MiscSet::All,
+                "the IDR carries it"
+            );
+            assert_eq!(misc_for_frame(mode, false, true), MiscSet::RateAndHrd);
+            assert_eq!(misc_for_frame(mode, false, false), MiscSet::None);
+        }
+        for (idr, changed) in [(true, true), (false, true), (true, false)] {
+            assert_eq!(misc_for_frame(Mode::Cqp, idr, changed), MiscSet::None);
+        }
+    }
+
+    #[test]
+    fn test_hrd_always_follows_rate_control() {
+        use MiscKind::*;
+        assert_eq!(MiscSet::RateAndHrd.kinds(), [RateControl, Hrd]);
+        assert_eq!(MiscSet::All.kinds(), [RateControl, Hrd, FrameRate]);
+        assert!(MiscSet::None.kinds().is_empty());
+    }
+
+    #[test]
+    fn test_a_new_peak_brings_its_own_vbv() {
+        // 500 ms of the new peak, starting full: the HRD that follows the RateControl
+        let p = RateControl::Vbr {
+            peak_bits_per_second: 1_000_000,
+        }
+        .params(30)
+        .expect("params");
+        assert_eq!((p.bits_per_second, p.vbv_bits), (1_000_000, 500_000));
+        assert_eq!(p.initial_fullness_bits, p.vbv_bits);
+    }
 
     #[test]
     fn test_cqp_sends_no_misc_buffers() {

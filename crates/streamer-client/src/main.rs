@@ -2,9 +2,7 @@ mod feedback;
 mod handshake;
 mod keyframe;
 mod panel;
-// Pure and tested; the serve loop feeds it in the next stage (7a step 3)
 mod peer;
-#[cfg_attr(not(test), allow(dead_code))]
 mod rate_adapt;
 mod rtp;
 #[cfg(feature = "screen")]
@@ -29,7 +27,10 @@ use std::{
 };
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
-use video::{EncodedFrame, FrameSource, TEST_VIDEO_H264_LEVEL, TEST_VIDEO_PATH, start_test_source};
+use video::{
+    EncodedFrame, FrameSource, RateSetter, TEST_VIDEO_H264_LEVEL, TEST_VIDEO_PATH,
+    start_test_source,
+};
 use webrtc::peer_connection::RTCIceCandidateInit;
 
 /// Frames the source can be ahead of the slowest session before that session lags
@@ -435,9 +436,19 @@ async fn serve(
     // The sessions' own ICE candidates (trickle). Read only here, at the top of the loop, so a
     // viewer's offer (sent below, in the same pass that creates the session) always goes first.
     let (ice_outbox, mut ice_inbox) = tokio::sync::mpsc::unbounded_channel();
+    // The encoder's rate follows the viewers' links (sources that can change it)
+    let mut adaptation = source.rate_setter().map(Adaptation::new);
+    let mut rate_ticks = tokio::time::interval(ADAPTATION_INTERVAL);
+    rate_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         let message = tokio::select! {
             message = split_stream.next() => message,
+            _ = rate_ticks.tick(), if adaptation.is_some() => {
+                if let Some(adaptation) = &mut adaptation {
+                    adaptation.tick(&sessions);
+                }
+                continue;
+            }
             Some((viewer_id, signal)) = ice_inbox.recv() => {
                 // A viewer that left gets nothing more. Never printed: candidates carry IPs
                 if !sessions.contains_key(&viewer_id) {
@@ -525,6 +536,73 @@ async fn serve(
     }
 
     ExitCode::SUCCESS
+}
+
+/// How often the rate controller takes a sample of each session and decides.
+const ADAPTATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The encoder's rate following the viewers' links (see `rate_adapt`): the controller, the
+/// applier that limits the changes, and each connected session's counters at the last tick.
+struct Adaptation {
+    setter: RateSetter,
+    controller: rate_adapt::RateController,
+    applier: rate_adapt::RateApplier,
+    previous: HashMap<ViewerId, feedback::LinkCounters>,
+    started: tokio::time::Instant,
+}
+
+impl Adaptation {
+    fn new(setter: RateSetter) -> Self {
+        Self {
+            controller: rate_adapt::RateController::new(
+                rate_adapt::DEFAULT_FLOOR_BPS,
+                setter.ceiling_bps,
+                rate_adapt::Tuning::default(),
+            ),
+            applier: rate_adapt::RateApplier::new(setter.ceiling_bps),
+            setter,
+            previous: HashMap::new(),
+            started: tokio::time::Instant::now(),
+        }
+    }
+
+    /// One sample per connected session, the decision, and the change it brings, if any.
+    fn tick(&mut self, sessions: &HashMap<ViewerId, Session>) {
+        let now = self.started.elapsed();
+        for (id, session) in sessions {
+            if session.closing.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            let current = feedback::snapshot(&session.link);
+            // Not connected yet: it joins the calculation with its first packets
+            if current.packets_sent == 0 {
+                continue;
+            }
+            let previous = self.previous.insert(*id, current).unwrap_or(current);
+            self.controller
+                .observe(id.0, feedback::sample_between(&previous, &current, now));
+        }
+        // A session that closed (or is closing) leaves the calculation
+        let gone: Vec<ViewerId> = self
+            .previous
+            .keys()
+            .filter(|id| {
+                sessions
+                    .get(id)
+                    .is_none_or(|s| s.closing.load(std::sync::atomic::Ordering::Relaxed))
+            })
+            .copied()
+            .collect();
+        for id in gone {
+            self.previous.remove(&id);
+            self.controller.forget(id.0);
+        }
+        let decision = self.controller.tick(now);
+        if let Some(change) = self.applier.update(now, &decision) {
+            println!("{change}");
+            (self.setter.set)(change.to_bps);
+        }
+    }
 }
 
 /// Passes a viewer's answer or ICE candidate to that viewer's session.

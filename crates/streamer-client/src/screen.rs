@@ -185,14 +185,24 @@ pub async fn start_screen_source(
         describe(rate_control)
     );
     let warm = control.clone();
+    let rate = control.clone();
     let request: RequestKeyframe =
         Arc::new(move |reason| control.request_keyframe(crate::video::idr_reason(reason)));
-    Ok((
-        FrameSource::with_requester(frames, Some(request), level)
-            .with_warm_up(Arc::new(move || warm.warm_up()))
-            .with_pacing(crate::video::pacing_for(rate_control, SCREEN_FPS)),
-        capture,
-    ))
+    let mut source = FrameSource::with_requester(frames, Some(request), level)
+        .with_warm_up(Arc::new(move || warm.warm_up()))
+        .with_pacing(crate::video::pacing_for(rate_control, SCREEN_FPS));
+    // CBR and VBR follow the viewers' links, up to the --bitrate; CQP has no rate to set
+    if let Some(ceiling_bps) = rate_control.peak_bits_per_second() {
+        source = source.with_rate_setter(crate::video::RateSetter {
+            ceiling_bps,
+            set: Arc::new(move |bps| {
+                if let Some(new) = rate_control.with_peak(bps) {
+                    rate.set_rate(new);
+                }
+            }),
+        });
+    }
+    Ok((source, capture))
 }
 
 /// `VBR, peak 4000 kbit/s` and the like, for the startup line.

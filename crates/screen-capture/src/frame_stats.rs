@@ -121,6 +121,142 @@ pub fn vbv_check(frames: &[Frame], rate_bps: u64, size_bits: u64) -> VbvCheck {
     }
 }
 
+/// What one rate step (a new rate set while the encoder runs) did to the stream, from the step
+/// until the next one (or the end).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepReport {
+    /// When the rate was set, on the frames' pts clock
+    pub at: Duration,
+    pub from_bps: u32,
+    pub to_bps: u32,
+    /// Rate of the frames in each whole second after the step (bit/s)
+    pub per_second_bps: Vec<f64>,
+    /// Frames after the step until the change shows: going down, until the bits of the last
+    /// 0.5 s fit 0.5 s of the new rate; going up, until they exceed 0.5 s of the old one (only
+    /// if the screen needs more). Both with [`STEP_TOLERANCE`]: at 30 fps a 0.5 s window holds
+    /// 15 or 16 frames depending on pts jitter. `None`: not within the step.
+    pub frames_to_effect: Option<usize>,
+    /// The most bits in 0.5 s starting within the first second after the step, and the new
+    /// VBV (0.5 s of the new rate): a burst shows as the first well above the second
+    pub max_half_second_bits: usize,
+    pub vbv_bits: u64,
+    /// IDRs within the step, and how many of them are off the GOP grid (not `gop_frames`
+    /// frames after the previous IDR): a step must not cause one
+    pub idrs: usize,
+    pub idrs_off_gop: usize,
+}
+
+/// Margin on the 0.5 s budgets of [`StepReport::frames_to_effect`].
+pub const STEP_TOLERANCE: f64 = 1.1;
+
+/// One [`StepReport`] per step in `steps` (`(when, new rate)`, in time order); the rate before
+/// the first is `initial_bps`. `frames` in pts order.
+pub fn step_report(
+    frames: &[Frame],
+    steps: &[(Duration, u32)],
+    initial_bps: u32,
+    gop_frames: u32,
+) -> Vec<StepReport> {
+    const HALF: Duration = Duration::from_millis(500);
+    // Index of each IDR, and of the IDR before it, for the GOP check
+    let idr_indexes: Vec<usize> = frames
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.idr)
+        .map(|(i, _)| i)
+        .collect();
+    let off_gop = |i: usize| {
+        let position = idr_indexes.iter().position(|&x| x == i);
+        match position {
+            Some(0) | None => false,
+            Some(p) => i - idr_indexes[p - 1] != gop_frames as usize,
+        }
+    };
+    let mut reports = Vec::new();
+    let mut from_bps = initial_bps;
+    for (n, &(at, to_bps)) in steps.iter().enumerate() {
+        let end = steps.get(n + 1).map(|&(t, _)| t);
+        let in_step = |f: &Frame| f.pts >= at && end.is_none_or(|end| f.pts < end);
+        let first = frames.iter().position(in_step).unwrap_or(frames.len());
+        let after: Vec<(usize, &Frame)> = frames
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(|(_, f)| in_step(f))
+            .collect();
+
+        // A second is complete if it ends by the next step, or (the last step) if the frames
+        // reach its end, within one frame interval
+        let covered = end.or_else(|| after.last().map(|(_, f)| f.pts + Duration::from_millis(34)));
+        let mut per_second_bps = Vec::new();
+        let mut second = 0u32;
+        loop {
+            let (lo, hi) = (
+                at + Duration::from_secs(u64::from(second)),
+                at + Duration::from_secs(u64::from(second) + 1),
+            );
+            if covered.is_none_or(|covered| hi > covered) {
+                break;
+            }
+            let bits: usize = after
+                .iter()
+                .filter(|(_, f)| f.pts >= lo && f.pts < hi)
+                .map(|(_, f)| f.bytes * 8)
+                .sum();
+            per_second_bps.push(bits as f64);
+            second += 1;
+        }
+
+        // Bits in the 0.5 s that ends at each frame after the step (earlier frames included)
+        let trailing = |i: usize| -> usize {
+            let pts = frames[i].pts;
+            frames[..=i]
+                .iter()
+                .rev()
+                .take_while(|f| pts.saturating_sub(f.pts) < HALF)
+                .map(|f| f.bytes * 8)
+                .sum()
+        };
+        let half_of = |bps: u32| (f64::from(bps) * HALF.as_secs_f64()) as usize;
+        let frames_to_effect = after.iter().enumerate().find_map(|(k, &(i, _))| {
+            let bits = trailing(i) as f64;
+            let shown = if to_bps < from_bps {
+                bits <= half_of(to_bps) as f64 * STEP_TOLERANCE
+            } else {
+                bits > half_of(from_bps) as f64 * STEP_TOLERANCE
+            };
+            shown.then_some(k + 1)
+        });
+        let max_half_second_bits = after
+            .iter()
+            .filter(|(_, f)| f.pts < at + Duration::from_secs(1))
+            .map(|&(i, f)| {
+                frames[i..]
+                    .iter()
+                    .take_while(|g| g.pts.saturating_sub(f.pts) < HALF)
+                    .map(|g| g.bytes * 8)
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap_or(0);
+        let idrs = after.iter().filter(|(_, f)| f.idr).count();
+        let idrs_off_gop = after.iter().filter(|&&(i, f)| f.idr && off_gop(i)).count();
+        reports.push(StepReport {
+            at,
+            from_bps,
+            to_bps,
+            per_second_bps,
+            frames_to_effect,
+            max_half_second_bits,
+            vbv_bits: half_of(to_bps) as u64,
+            idrs,
+            idrs_off_gop,
+        });
+        from_bps = to_bps;
+    }
+    reports
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,5 +338,86 @@ mod tests {
         let idle = [frame(0, false, 125), frame(10_000, false, 125)];
         assert_eq!(vbv_check(&idle, 1000, 1000).lowest_bits, 0);
         assert_eq!(vbv_check(&idle, 1000, 1000).underflows, 0);
+    }
+
+    /// 30 fps from `start_ms`: `frames` frames of `bytes`, an IDR every `gop` frames counting
+    /// from `first_idr` (None: no IDR).
+    fn stream(start_ms: u64, sizes: &[usize], idr_every: usize) -> Vec<Frame> {
+        sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &bytes)| Frame {
+                pts: Duration::from_micros(start_ms * 1000 + i as u64 * 33_333),
+                idr: i % idr_every == 0,
+                bytes,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_step_down_takes_effect_and_keeps_the_gop() {
+        // 4 Mbit/s (16 666 B a frame) for 5 s, then 1 Mbit/s (4 166 B) after the step at 5 s,
+        // the encoder taking 6 frames to follow; an IDR every 60 frames throughout
+        let mut sizes = vec![16_666; 150];
+        sizes.extend(vec![16_666; 6]);
+        sizes.extend(vec![4_166; 144]);
+        let frames = stream(0, &sizes, 60);
+        let step = Duration::from_micros(150 * 33_333);
+        let r = &step_report(&frames, &[(step, 1_000_000)], 4_000_000, 60)[0];
+        assert_eq!((r.from_bps, r.to_bps), (4_000_000, 1_000_000));
+        // The last 0.5 s fits 550 kbit once the 6 late big frames have left it: 6 + 15 or 16
+        let effect = r.frames_to_effect.expect("it shows");
+        assert!((20..=22).contains(&effect), "{effect}");
+        assert_eq!(r.per_second_bps.len(), 5);
+        assert!((r.per_second_bps[3] - 999_840.0).abs() < 1_000.0);
+        assert_eq!(r.vbv_bits, 500_000);
+        assert!(
+            r.max_half_second_bits > 500_000,
+            "the 6 late frames: a burst over the new VBV"
+        );
+        // IDRs at frames 180 and 240, both on the 60-frame grid
+        assert_eq!((r.idrs, r.idrs_off_gop), (2, 0));
+    }
+
+    #[test]
+    fn test_an_idr_caused_by_a_step_is_off_the_gop() {
+        let mut frames = stream(0, &[10_000; 200], 60);
+        // An extra IDR right after the step at frame 100
+        frames[100].idr = true;
+        let step = frames[100].pts;
+        let r = &step_report(&frames, &[(step, 2_000_000)], 4_000_000, 60)[0];
+        // Frame 100 (40 after the IDR at 60) and frame 120 (20 after it) are both off the grid
+        assert_eq!(r.idrs_off_gop, 2);
+    }
+
+    #[test]
+    fn test_step_up_on_a_still_screen_never_shows() {
+        // The screen needs 1 Mbit/s whatever the rate: going up shows nothing
+        let frames = stream(0, &[4_166; 300], 60);
+        let r = &step_report(
+            &frames,
+            &[(Duration::from_secs(5), 4_000_000)],
+            1_000_000,
+            60,
+        )[0];
+        assert_eq!(r.frames_to_effect, None);
+    }
+
+    #[test]
+    fn test_steps_split_the_frames() {
+        let frames = stream(0, &[4_166; 600], 60);
+        let r = step_report(
+            &frames,
+            &[
+                (Duration::from_secs(5), 1_000_000),
+                (Duration::from_secs(10), 4_000_000),
+            ],
+            4_000_000,
+            60,
+        );
+        assert_eq!(r.len(), 2);
+        assert_eq!(r[1].from_bps, 1_000_000);
+        // Each step's seconds end at the next step
+        assert_eq!(r[0].per_second_bps.len(), 5);
     }
 }
