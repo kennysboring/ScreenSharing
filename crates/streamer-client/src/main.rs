@@ -540,6 +540,8 @@ async fn serve(
 
 /// How often the rate controller takes a sample of each session and decides.
 const ADAPTATION_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+/// Its statistics line every this many ticks (10 s, like the sessions' lines).
+const ADAPTATION_STATS_TICKS: u64 = 10;
 
 /// The encoder's rate following the viewers' links (see `rate_adapt`): the controller, the
 /// applier that limits the changes, and each connected session's counters at the last tick.
@@ -549,13 +551,14 @@ struct Adaptation {
     applier: rate_adapt::RateApplier,
     previous: HashMap<ViewerId, feedback::LinkCounters>,
     started: tokio::time::Instant,
+    ticks: u64,
 }
 
 impl Adaptation {
     fn new(setter: RateSetter) -> Self {
         Self {
             controller: rate_adapt::RateController::new(
-                rate_adapt::DEFAULT_FLOOR_BPS,
+                rate_adapt::FLOOR_1080P30_BPS,
                 setter.ceiling_bps,
                 rate_adapt::Tuning::default(),
             ),
@@ -563,6 +566,7 @@ impl Adaptation {
             setter,
             previous: HashMap::new(),
             started: tokio::time::Instant::now(),
+            ticks: 0,
         }
     }
 
@@ -601,6 +605,30 @@ impl Adaptation {
         if let Some(change) = self.applier.update(now, &decision) {
             println!("{change}");
             (self.setter.set)(change.to_bps);
+        }
+        match decision.floor {
+            Some(rate_adapt::FloorEvent::Entered { viewer, signal }) => println!(
+                "rate: congested at the floor ({} kbit/s): viewer {viewer}: {signal}",
+                rate_adapt::FLOOR_1080P30_BPS / 1000
+            ),
+            Some(rate_adapt::FloorEvent::Left { after }) => println!(
+                "rate: no longer congested at the floor, after {:.1} s",
+                after.as_secs_f64()
+            ),
+            None => {}
+        }
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(ADAPTATION_STATS_TICKS) {
+            println!(
+                "rate: target {} kbit/s; congested at the floor {:.0} s in total{}",
+                decision.target_bps / 1000,
+                self.controller.congested_at_floor(now).as_secs_f64(),
+                if self.controller.is_congested_at_floor() {
+                    " (now)"
+                } else {
+                    ""
+                }
+            );
         }
     }
 }

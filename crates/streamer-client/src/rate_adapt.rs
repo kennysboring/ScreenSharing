@@ -36,11 +36,15 @@
 
 use std::{collections::HashMap, collections::VecDeque, time::Duration};
 
-/// Lowest target.
-pub const DEFAULT_FLOOR_BPS: u32 = 500_000;
+/// Lowest target, for the screen at 1080p and 30 fps: a still 1080p screen already costs about
+/// 1.3 Mbit/s at 30 fps (KWin delivers identical frames, each P-frame ~5.4 KB whatever the QP,
+/// and Mesa forces skip_frame off), so the encoder cannot honour a lower target and the
+/// congestion would stay. Going lower needs fewer frames (dedupe, a lower fps) or a smaller
+/// picture (a resolution ladder), not a lower number here.
+pub const FLOOR_1080P30_BPS: u32 = 1_500_000;
 /// The start, unless the ceiling is lower: a guess that fits most links, raised from there.
 pub const START_BPS: u32 = 2_000_000;
-/// The climb cap (1.5 times the peak sent) is never lower than this.
+/// The climb cap (1.5 times the peak sent) is never lower than this (nor than the floor).
 pub const MIN_INCREASE_CAP_BPS: u32 = 1_000_000;
 
 /// What the controller reacts to, and how much.
@@ -362,10 +366,20 @@ pub enum Action {
     Hold,
 }
 
+/// The start and the end of a time congested at the floor: the worst viewer is congested and
+/// the target can go no lower (the encoder cannot help any more).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FloorEvent {
+    Entered { viewer: u32, signal: Signal },
+    Left { after: Duration },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Decision {
     pub target_bps: u32,
     pub action: Action,
+    /// Set on the tick a time congested at the floor starts or ends
+    pub floor: Option<FloorEvent>,
 }
 
 /// The target rate of the shared encoder, from every viewer's samples.
@@ -382,6 +396,9 @@ pub struct RateController {
     last_sample: HashMap<u32, Duration>,
     last_decrease: Option<Duration>,
     last_tick: Option<Duration>,
+    /// Since when congested at the floor, and the earlier times added up
+    floor_since: Option<Duration>,
+    floor_total: Duration,
 }
 
 impl RateController {
@@ -398,6 +415,8 @@ impl RateController {
             last_sample: HashMap::new(),
             last_decrease: None,
             last_tick: None,
+            floor_since: None,
+            floor_total: Duration::ZERO,
         }
     }
 
@@ -482,6 +501,7 @@ impl RateController {
                     .peak_sent(now, tuning.increase_peak_window)
                     .map_or(0.0, |peak| peak * tuning.increase_cap_factor)
                     .max(f64::from(MIN_INCREASE_CAP_BPS))
+                    .max(self.floor_bps)
                     .min(self.ceiling_bps);
                 let step = self.ceiling_bps * tuning.increase_per_second * elapsed.as_secs_f64();
                 let raised = (self.target_bps + step).min(cap);
@@ -494,9 +514,45 @@ impl RateController {
             }
             _ => Action::Hold,
         };
+        let floor = self.track_floor(now, worst);
         Decision {
             target_bps: self.target_bps(),
             action,
+            floor,
+        }
+    }
+
+    /// Time congested at the floor so far, the current stretch included.
+    pub fn congested_at_floor(&self, now: Duration) -> Duration {
+        self.floor_total
+            + self
+                .floor_since
+                .map_or(Duration::ZERO, |since| now.saturating_sub(since))
+    }
+
+    pub fn is_congested_at_floor(&self) -> bool {
+        self.floor_since.is_some()
+    }
+
+    fn track_floor(
+        &mut self,
+        now: Duration,
+        worst: Option<(u32, (Condition, Option<Signal>))>,
+    ) -> Option<FloorEvent> {
+        let at_floor = self.target_bps <= self.floor_bps;
+        match (worst, self.floor_since) {
+            (Some((viewer, (Condition::Congested, Some(signal)))), None) if at_floor => {
+                self.floor_since = Some(now);
+                Some(FloorEvent::Entered { viewer, signal })
+            }
+            (Some((_, (Condition::Congested, _))), Some(_)) if at_floor => None,
+            (_, Some(since)) => {
+                let after = now.saturating_sub(since);
+                self.floor_total += after;
+                self.floor_since = None;
+                Some(FloorEvent::Left { after })
+            }
+            _ => None,
         }
     }
 }
@@ -581,7 +637,7 @@ mod tests {
     const MS: Duration = Duration::from_millis(1);
 
     fn controller() -> RateController {
-        RateController::new(DEFAULT_FLOOR_BPS, 4_000_000, Tuning::default())
+        RateController::new(FLOOR_1080P30_BPS, 4_000_000, Tuning::default())
     }
 
     /// A clean second with a new report: 250 packets of 1 200 bytes (2.4 Mbit/s), `asked` of
@@ -635,8 +691,11 @@ mod tests {
     #[test]
     fn test_starts_at_2_mbit_or_the_ceiling() {
         assert_eq!(controller().target_bps(), START_BPS);
-        let low = RateController::new(DEFAULT_FLOOR_BPS, 1_500_000, Tuning::default());
-        assert_eq!(low.target_bps(), 1_500_000);
+        let low = RateController::new(FLOOR_1080P30_BPS, 1_800_000, Tuning::default());
+        assert_eq!(low.target_bps(), 1_800_000);
+        // A ceiling under the floor: the floor wins
+        let under = RateController::new(FLOOR_1080P30_BPS, 1_000_000, Tuning::default());
+        assert_eq!(under.target_bps(), FLOOR_1080P30_BPS);
     }
 
     #[test]
@@ -792,7 +851,9 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(d[44].action, Action::Increase);
+        // Accepted: it climbs again, up to the cap (1.5 x the 2.4 Mbit/s sent)
+        assert!(d[30..].iter().any(|d| d.action == Action::Increase));
+        assert_eq!(d[44].target_bps, 3_600_000);
     }
 
     #[test]
@@ -819,7 +880,44 @@ mod tests {
     fn test_never_below_the_floor() {
         let mut c = at_ceiling();
         let d = run(&mut c, 0, (0..60).map(|_| sample(50)));
-        assert_eq!(d.last().unwrap().target_bps, DEFAULT_FLOOR_BPS);
+        assert_eq!(d.last().unwrap().target_bps, FLOOR_1080P30_BPS);
+    }
+
+    #[test]
+    fn test_congested_at_the_floor_is_reported_once_each_way() {
+        let mut c = at_ceiling();
+        // Heavy NACKs: down to the floor in a few decreases, and it stays congested
+        let d = run(&mut c, 0, (0..12).map(|_| sample(50)));
+        let entered: Vec<usize> = d
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| matches!(d.floor, Some(FloorEvent::Entered { .. })))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(entered.len(), 1, "{d:?}");
+        let first = entered[0];
+        assert_eq!(d[first].target_bps, FLOOR_1080P30_BPS);
+        assert!(c.is_congested_at_floor());
+        // Clean again: one Left, with the time spent
+        let d = run(&mut c, 12, (0..4).map(|_| sample(0)));
+        let left: Vec<_> = d.iter().filter_map(|d| d.floor).collect();
+        assert_eq!(left.len(), 1);
+        let FloorEvent::Left { after } = left[0] else {
+            panic!("{left:?}");
+        };
+        // The NACK window still holds the last bad second at t=12, so it leaves at t=13
+        assert_eq!(after, S * (13 - first as u32));
+        assert_eq!(c.congested_at_floor(S * 20), after);
+        assert!(!c.is_congested_at_floor());
+    }
+
+    #[test]
+    fn test_the_climb_cap_is_never_under_the_floor() {
+        // A still screen sending 600 kbit/s: 1.5 x 600 k is 900 k, under the floor
+        let mut c = RateController::new(FLOOR_1080P30_BPS, 4_000_000, Tuning::default());
+        c.target_bps = f64::from(FLOOR_1080P30_BPS);
+        let d = run(&mut c, 0, (0..5).map(|_| at_rate(600_000)));
+        assert!(d.iter().all(|d| d.target_bps == FLOOR_1080P30_BPS));
     }
 
     #[test]
@@ -927,7 +1025,11 @@ mod tests {
     }
 
     fn decision(target_bps: u32, action: Action) -> Decision {
-        Decision { target_bps, action }
+        Decision {
+            target_bps,
+            action,
+            floor: None,
+        }
     }
 
     #[test]
@@ -1023,7 +1125,7 @@ mod tests {
         let num = |v: &str| v.parse::<f64>().unwrap_or(0.0);
         let rows: Vec<Vec<f64>> = lines.map(|l| l.split(',').map(num).collect()).collect();
 
-        let mut c = RateController::new(DEFAULT_FLOOR_BPS, 4_000_000, Tuning::default());
+        let mut c = RateController::new(FLOOR_1080P30_BPS, 4_000_000, Tuning::default());
         let mut prev: Option<&Vec<f64>> = None;
         let mut second = 1.0;
         println!("  t(s)  sent kbit/s  nack%  jitter  RRloss  target  action");
@@ -1055,10 +1157,17 @@ mod tests {
                 );
                 let d = c.tick(at);
                 let interval = t - (p[wall] - t0);
-                let action = match d.action {
+                let mut action = match d.action {
                     Action::Decrease { signal, .. } => format!("DECREASE ({signal})"),
                     other => format!("{other:?}"),
                 };
+                match d.floor {
+                    Some(FloorEvent::Entered { .. }) => action += "  [congested at the floor]",
+                    Some(FloorEvent::Left { after }) => {
+                        action += &format!("  [left the floor after {:.0} s]", after.as_secs_f64())
+                    }
+                    None => {}
+                }
                 println!(
                     "{t:6.1} {:9.0} {:6.1} {:6.1}ms {:6.1}% {:7}  {action}",
                     sent_bytes as f64 * 8.0 / interval.max(0.001) / 1000.0,
@@ -1070,6 +1179,13 @@ mod tests {
             }
             prev = Some(row);
             second = t.floor() + 1.0;
+        }
+        if let Some(last) = rows.last() {
+            let end = Duration::from_secs_f64((last[wall] - t0).max(0.0));
+            println!(
+                "congested at the floor: {:.0} s in total",
+                c.congested_at_floor(end).as_secs_f64()
+            );
         }
     }
 }
