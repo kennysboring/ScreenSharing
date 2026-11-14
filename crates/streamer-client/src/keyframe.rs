@@ -12,7 +12,7 @@
 //! show up as `TrackLocalEvent::OnRtcpPacket` on the session's track. Before dropping it, it
 //! records what the NACKs and receiver reports say about the link (see `feedback`).
 
-use crate::feedback::{SharedLink, record_rtcp};
+use crate::feedback::{SharedLink, UniqueNacks, record_rtcp};
 use rtc::{
     interceptor::{Attribute, Interceptor, Packet, StreamInfo, TaggedPacket},
     rtcp::{
@@ -51,6 +51,7 @@ pub struct KeyframeRequestForwarder {
     write_queue: VecDeque<TaggedPacket>,
     /// Where the NACKs and receiver reports are recorded
     link: SharedLink,
+    unique_nacks: UniqueNacks,
 }
 
 impl KeyframeRequestForwarder {
@@ -71,7 +72,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyframeRequestForwarder {
 
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         if let Packet::Rtcp(packets) = &msg.message.packet {
-            record_rtcp(&self.link, packets, msg.now);
+            record_rtcp(&self.link, &mut self.unique_nacks, packets, msg.now);
             let requests: Vec<Box<dyn rtcp::Packet>> = packets
                 .iter()
                 .filter(|packet| is_keyframe_request(packet.as_ref()))

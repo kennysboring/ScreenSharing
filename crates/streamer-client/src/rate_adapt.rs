@@ -2,16 +2,20 @@
 //!
 //! One encoder feeds every viewer, so the most congested link sets the rate. Per viewer, each
 //! sample (about one a second) gives the share of sent packets the browser asked for again
-//! (NACK), the RTT and the jitter; the receiver report's loss only backs the NACK signal up,
-//! because retransmissions and reordering distort the receiver's count. A viewer is:
-//! - congested: NACKs ask for 5% or more of the packets (over 2 s), or for 2 samples in a row
-//!   the RTT is 150 ms over its baseline or the jitter 4 times its baseline and 15 ms over it,
-//!   or the report loses 10% while NACKs ask for 2% or more;
+//! (NACK, each sequence number once per second), the RTT and the jitter of a new receiver
+//! report, and the report's loss, which only backs the NACK signal up because retransmissions
+//! and reordering distort the receiver's count. A viewer is:
+//! - congested: NACKs ask for 5% or more of the packets (over 2 s), or for 2 new reports in a
+//!   row the RTT is 150 ms over its baseline or the jitter 4 times its baseline and 15 ms over
+//!   it, or the report loses 10% while NACKs ask for 2% or more, or nothing (no report, no
+//!   NACK) has come for 5 s;
+//! - uncertain: nothing has come for 3 s; the rate cannot climb;
 //! - clean: NACKs under 2%, RTT under baseline + 50 ms, jitter under twice its baseline + 5 ms;
 //! - otherwise neither, and the rate holds.
 //!
-//! A delay must last: one IDR's burst through a tight link raises the jitter for one sample,
-//! and that is our own doing, not congestion.
+//! A delay must last: one IDR's burst through a tight link raises the jitter for one report,
+//! and that is our own doing, not congestion. A viewer that went silent cannot be trusted:
+//! its link may be the one that broke. It counts until its session closes.
 //!
 //! Random loss of about 1% (Wi-Fi, a noisy path) shows as NACKs for about 1% of the packets,
 //! with no delay: clean, so it never lowers the rate. Baselines are the minimum over the last
@@ -19,16 +23,25 @@
 //! congestion and hide it). A path that really changed has no clean sample for 30 s: the
 //! window empties and the next sample becomes the new baseline.
 //!
-//! Congested: the target drops to 0.85 of itself, then nothing changes for 2 s (the feedback
-//! lags by an RTT and a report interval). Clean: it climbs by 5% of the ceiling per second. It
-//! stays within the floor and the ceiling (the `--bitrate`).
+//! Congested: the target drops to 0.85 of the lower of itself and the peak rate actually sent
+//! (1 s windows over the last 5 s), so a target far above what the screen needs comes down to
+//! where the stream is in one step; then nothing changes for 2 s (the feedback lags by an RTT
+//! and a report interval). Clean: it climbs by 5% of the ceiling per second, but never above
+//! 1.5 times the peak sent over the last 10 s (or 1 Mbit/s if that is higher): a still screen
+//! sends little, and a target far above it would only be found to be too high once the screen
+//! moves. It starts at 2 Mbit/s (or the ceiling, if lower) and stays between the floor and the
+//! ceiling (the `--bitrate`).
 //!
 //! Pure: time is a `Duration` on the caller's clock; nothing here reads a clock or does I/O.
 
 use std::{collections::HashMap, collections::VecDeque, time::Duration};
 
-/// Lowest target: below this a moving screen is not readable anyway.
+/// Lowest target.
 pub const DEFAULT_FLOOR_BPS: u32 = 500_000;
+/// The start, unless the ceiling is lower: a guess that fits most links, raised from there.
+pub const START_BPS: u32 = 2_000_000;
+/// The climb cap (1.5 times the peak sent) is never lower than this.
+pub const MIN_INCREASE_CAP_BPS: u32 = 1_000_000;
 
 /// What the controller reacts to, and how much.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -53,10 +66,18 @@ pub struct Tuning {
     pub jitter_baseline_window: Duration,
     /// Receiver report loss that counts (with NACKs at `nack_clean` or more)
     pub report_loss_congested: f64,
-    /// Samples in a row a delay signal (RTT, jitter) must show before it counts
+    /// New reports in a row a delay signal (RTT, jitter) must show before it counts
     pub delay_persistence: u32,
-    /// A viewer without a sample for this long is left out
-    pub stale_after: Duration,
+    /// Without a report or a NACK for this long a viewer is uncertain (no climbing)...
+    pub silent_uncertain: Duration,
+    /// ...and for this long, congested
+    pub silent_congested: Duration,
+    /// A decrease goes to `decrease_factor` times the peak sent over this window, if lower
+    pub decrease_peak_window: Duration,
+    /// The climb stops at `increase_cap_factor` times the peak sent over
+    /// `increase_peak_window`
+    pub increase_cap_factor: f64,
+    pub increase_peak_window: Duration,
 }
 
 impl Default for Tuning {
@@ -76,30 +97,40 @@ impl Default for Tuning {
             jitter_baseline_window: Duration::from_secs(30),
             report_loss_congested: 0.10,
             delay_persistence: 2,
-            stale_after: Duration::from_secs(3),
+            silent_uncertain: Duration::from_secs(3),
+            silent_congested: Duration::from_secs(5),
+            decrease_peak_window: Duration::from_secs(5),
+            increase_cap_factor: 1.5,
+            increase_peak_window: Duration::from_secs(10),
         }
     }
 }
 
-/// One viewer's link over the last interval.
+/// One viewer's link over the last interval (about a second).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sample {
     pub at: Duration,
     /// Packets sent in the interval (new ones, not resends)
     pub packets_sent: u64,
-    /// Packets the browser's NACKs asked for in the interval
+    /// Their bytes (RTP payload)
+    pub bytes_sent: u64,
+    /// Distinct packets the browser's NACKs asked for in the interval
     pub packets_asked: u64,
+    /// A receiver report came in the interval: the fields below are its
+    pub new_report: bool,
     pub rtt: Option<Duration>,
     pub jitter: Option<Duration>,
-    /// The latest receiver report's loss fraction (0..=1)
+    /// The report's loss fraction (0..=1)
     pub report_loss: Option<f64>,
 }
 
-/// How a viewer's link looks now.
+/// How a viewer's link looks now, from best to worst.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Condition {
     Clean,
     Neither,
+    /// Nothing heard for a while: no climbing
+    Uncertain,
     Congested,
 }
 
@@ -107,9 +138,34 @@ pub enum Condition {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Signal {
     Nacks(f64),
-    Rtt { now: Duration, baseline: Duration },
-    Jitter { now: Duration, baseline: Duration },
+    Rtt {
+        now: Duration,
+        baseline: Duration,
+    },
+    Jitter {
+        now: Duration,
+        baseline: Duration,
+    },
     ReportLoss(f64),
+    /// No report and no NACK for this long
+    Silent(Duration),
+}
+
+impl std::fmt::Display for Signal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
+        match self {
+            Signal::Nacks(share) => write!(f, "NACKs for {:.1}% of the packets", share * 100.0),
+            Signal::Rtt { now, baseline } => {
+                write!(f, "RTT {:.0} ms vs {:.0} ms", ms(now), ms(baseline))
+            }
+            Signal::Jitter { now, baseline } => {
+                write!(f, "jitter {:.1} ms vs {:.1} ms", ms(now), ms(baseline))
+            }
+            Signal::ReportLoss(loss) => write!(f, "report loss {:.1}%", loss * 100.0),
+            Signal::Silent(d) => write!(f, "no feedback for {:.1} s", d.as_secs_f64()),
+        }
+    }
 }
 
 /// A sliding-window minimum of `(at, value)` samples.
@@ -121,13 +177,7 @@ struct WindowMin {
 impl WindowMin {
     fn push(&mut self, at: Duration, value: Duration, window: Duration) {
         self.samples.push_back((at, value));
-        while self
-            .samples
-            .front()
-            .is_some_and(|&(t, _)| at.saturating_sub(t) > window)
-        {
-            self.samples.pop_front();
-        }
+        self.expire(at, window);
     }
 
     fn min(&self) -> Option<Duration> {
@@ -157,39 +207,68 @@ fn clean_jitter(value: Duration, base: Option<Duration>) -> bool {
 }
 
 /// One viewer's recent samples and baselines.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 struct Viewer {
     recent: VecDeque<Sample>,
     rtt_base: WindowMin,
     jitter_base: WindowMin,
-    /// Samples in a row with a delay signal, and the latest one
+    /// New reports in a row with a delay signal, and the latest one
     delay_streak: u32,
     last_delay: Option<Signal>,
+    /// The last report or NACK (the first sample counts as one: the viewer just joined)
+    last_feedback: Duration,
+    /// The latest report's values, for the clean check between reports
+    last_rtt: Option<Duration>,
+    last_jitter: Option<Duration>,
+    last_report_loss: Option<f64>,
 }
 
 impl Viewer {
+    fn new(joined: Duration) -> Self {
+        Self {
+            recent: VecDeque::new(),
+            rtt_base: WindowMin::default(),
+            jitter_base: WindowMin::default(),
+            delay_streak: 0,
+            last_delay: None,
+            last_feedback: joined,
+            last_rtt: None,
+            last_jitter: None,
+            last_report_loss: None,
+        }
+    }
+
     fn observe(&mut self, sample: Sample, tuning: &Tuning) {
-        self.rtt_base.expire(sample.at, tuning.rtt_baseline_window);
-        self.jitter_base
-            .expire(sample.at, tuning.jitter_baseline_window);
-        if let Some(rtt) = sample.rtt
-            && clean_rtt(rtt, self.rtt_base.min(), tuning)
-        {
-            self.rtt_base
-                .push(sample.at, rtt, tuning.rtt_baseline_window);
+        if sample.new_report || sample.packets_asked > 0 {
+            self.last_feedback = sample.at;
         }
-        if let Some(jitter) = sample.jitter
-            && clean_jitter(jitter, self.jitter_base.min())
-        {
+        if sample.new_report {
+            self.rtt_base.expire(sample.at, tuning.rtt_baseline_window);
             self.jitter_base
-                .push(sample.at, jitter, tuning.jitter_baseline_window);
+                .expire(sample.at, tuning.jitter_baseline_window);
+            if let Some(rtt) = sample.rtt
+                && clean_rtt(rtt, self.rtt_base.min(), tuning)
+            {
+                self.rtt_base
+                    .push(sample.at, rtt, tuning.rtt_baseline_window);
+            }
+            if let Some(jitter) = sample.jitter
+                && clean_jitter(jitter, self.jitter_base.min())
+            {
+                self.jitter_base
+                    .push(sample.at, jitter, tuning.jitter_baseline_window);
+            }
+            // Only a new report moves the streak: the same report seen twice is one
+            self.last_delay = self.delay_signal(&sample, tuning);
+            self.delay_streak = if self.last_delay.is_some() {
+                self.delay_streak + 1
+            } else {
+                0
+            };
+            self.last_rtt = sample.rtt;
+            self.last_jitter = sample.jitter;
+            self.last_report_loss = sample.report_loss;
         }
-        self.last_delay = self.delay_signal(&sample, tuning);
-        self.delay_streak = if self.last_delay.is_some() {
-            self.delay_streak + 1
-        } else {
-            0
-        };
         self.recent.push_back(sample);
         while self
             .recent
@@ -198,10 +277,6 @@ impl Viewer {
         {
             self.recent.pop_front();
         }
-    }
-
-    fn last(&self) -> Option<&Sample> {
-        self.recent.back()
     }
 
     /// The NACKed share of the packets sent over the window.
@@ -232,14 +307,12 @@ impl Viewer {
         None
     }
 
-    fn condition(&self, tuning: &Tuning) -> (Condition, Option<Signal>) {
-        let Some(last) = self.last() else {
-            return (Condition::Neither, None);
-        };
+    fn condition(&self, now: Duration, tuning: &Tuning) -> (Condition, Option<Signal>) {
+        let silent = now.saturating_sub(self.last_feedback);
+        if silent >= tuning.silent_congested {
+            return (Condition::Congested, Some(Signal::Silent(silent)));
+        }
         let nacks = self.nack_share();
-        let rtt = last.rtt.zip(self.rtt_base.min());
-        let jitter = last.jitter.zip(self.jitter_base.min());
-
         if nacks >= tuning.nack_congested {
             return (Condition::Congested, Some(Signal::Nacks(nacks)));
         }
@@ -248,13 +321,18 @@ impl Viewer {
         {
             return (Condition::Congested, Some(signal));
         }
-        if let Some(loss) = last.report_loss
+        if let Some(loss) = self.last_report_loss
             && loss >= tuning.report_loss_congested
             && nacks >= tuning.nack_clean
         {
             return (Condition::Congested, Some(Signal::ReportLoss(loss)));
         }
+        if silent > tuning.silent_uncertain {
+            return (Condition::Uncertain, None);
+        }
 
+        let rtt = self.last_rtt.zip(self.rtt_base.min());
+        let jitter = self.last_jitter.zip(self.jitter_base.min());
         let rtt_clean = rtt.is_none_or(|(now, base)| clean_rtt(now, Some(base), tuning));
         let jitter_clean = jitter.is_none_or(|(now, base)| clean_jitter(now, Some(base)));
         if nacks < tuning.nack_clean && rtt_clean && jitter_clean {
@@ -277,6 +355,10 @@ pub enum Action {
     Increase,
     /// A decrease was due but the last one is too recent
     Waiting,
+    /// A viewer has been silent for a while: no climbing
+    Uncertain {
+        viewer: u32,
+    },
     Hold,
 }
 
@@ -294,20 +376,26 @@ pub struct RateController {
     ceiling_bps: f64,
     target_bps: f64,
     viewers: HashMap<u32, Viewer>,
+    /// The rate each sample measured (bits per second), every viewer's, for the peaks
+    sent: VecDeque<(Duration, f64)>,
+    /// Each viewer's previous sample time, to turn bytes into a rate
+    last_sample: HashMap<u32, Duration>,
     last_decrease: Option<Duration>,
     last_tick: Option<Duration>,
 }
 
 impl RateController {
-    /// Starts at the ceiling (the `--bitrate`).
+    /// Starts at [`START_BPS`], or the ceiling (the `--bitrate`) if lower.
     pub fn new(floor_bps: u32, ceiling_bps: u32, tuning: Tuning) -> Self {
         let ceiling = f64::from(ceiling_bps.max(floor_bps));
         Self {
             tuning,
             floor_bps: f64::from(floor_bps),
             ceiling_bps: ceiling,
-            target_bps: ceiling,
+            target_bps: ceiling.min(f64::from(START_BPS)).max(f64::from(floor_bps)),
             viewers: HashMap::new(),
+            sent: VecDeque::new(),
+            last_sample: HashMap::new(),
             last_decrease: None,
             last_tick: None,
         }
@@ -317,21 +405,46 @@ impl RateController {
         self.target_bps.round() as u32
     }
 
-    /// A new sample of `viewer`'s link.
+    /// A new sample of `viewer`'s link; the first one is when the viewer joined.
     pub fn observe(&mut self, viewer: u32, sample: Sample) {
         let tuning = self.tuning;
+        if let Some(previous) = self.last_sample.insert(viewer, sample.at) {
+            let interval = sample.at.saturating_sub(previous).as_secs_f64();
+            if interval > 0.0 {
+                self.sent
+                    .push_back((sample.at, sample.bytes_sent as f64 * 8.0 / interval));
+            }
+        }
+        let keep = tuning.increase_peak_window.max(tuning.decrease_peak_window);
+        while self
+            .sent
+            .front()
+            .is_some_and(|&(t, _)| sample.at.saturating_sub(t) > keep)
+        {
+            self.sent.pop_front();
+        }
         self.viewers
             .entry(viewer)
-            .or_default()
+            .or_insert_with(|| Viewer::new(sample.at))
             .observe(sample, &tuning);
     }
 
-    /// The viewer left.
+    /// The viewer's session closed.
     pub fn forget(&mut self, viewer: u32) {
         self.viewers.remove(&viewer);
+        self.last_sample.remove(&viewer);
     }
 
-    /// Decides at `now` from the latest samples of the viewers heard from recently.
+    /// The highest rate measured over the last `window` before `now`, if any.
+    fn peak_sent(&self, now: Duration, window: Duration) -> Option<f64> {
+        self.sent
+            .iter()
+            .filter(|&&(t, _)| now.saturating_sub(t) <= window)
+            .map(|&(_, bps)| bps)
+            .reduce(f64::max)
+    }
+
+    /// Decides at `now` from every connected viewer's latest samples.
     pub fn tick(&mut self, now: Duration) -> Decision {
         let elapsed = self
             .last_tick
@@ -343,11 +456,7 @@ impl RateController {
         let worst = self
             .viewers
             .iter()
-            .filter(|(_, v)| {
-                v.last()
-                    .is_some_and(|s| now.saturating_sub(s.at) <= tuning.stale_after)
-            })
-            .map(|(&id, v)| (id, v.condition(&tuning)))
+            .map(|(&id, v)| (id, v.condition(now, &tuning)))
             .max_by_key(|&(id, (condition, _))| (condition, std::cmp::Reverse(id)));
 
         let holding = self
@@ -358,16 +467,26 @@ impl RateController {
                 if holding {
                     Action::Waiting
                 } else {
-                    self.target_bps =
-                        (self.target_bps * tuning.decrease_factor).max(self.floor_bps);
+                    let mut lower = self.target_bps * tuning.decrease_factor;
+                    if let Some(peak) = self.peak_sent(now, tuning.decrease_peak_window) {
+                        lower = lower.min(peak * tuning.decrease_factor);
+                    }
+                    self.target_bps = lower.max(self.floor_bps);
                     self.last_decrease = Some(now);
                     Action::Decrease { viewer, signal }
                 }
             }
+            Some((viewer, (Condition::Uncertain, _))) => Action::Uncertain { viewer },
             Some((_, (Condition::Clean, _))) if !holding => {
+                let cap = self
+                    .peak_sent(now, tuning.increase_peak_window)
+                    .map_or(0.0, |peak| peak * tuning.increase_cap_factor)
+                    .max(f64::from(MIN_INCREASE_CAP_BPS))
+                    .min(self.ceiling_bps);
                 let step = self.ceiling_bps * tuning.increase_per_second * elapsed.as_secs_f64();
-                if step > 0.0 && self.target_bps < self.ceiling_bps {
-                    self.target_bps = (self.target_bps + step).min(self.ceiling_bps);
+                let raised = (self.target_bps + step).min(cap);
+                if raised > self.target_bps {
+                    self.target_bps = raised;
                     Action::Increase
                 } else {
                     Action::Hold
@@ -393,19 +512,31 @@ mod tests {
         RateController::new(DEFAULT_FLOOR_BPS, 4_000_000, Tuning::default())
     }
 
-    /// A clean second: 250 packets, `asked` of them NACKed, 100 ms RTT, 5 ms jitter.
-    fn sample(at: Duration, asked: u64) -> Sample {
+    /// A clean second with a new report: 250 packets of 1 200 bytes (2.4 Mbit/s), `asked` of
+    /// them NACKed, 100 ms RTT, 5 ms jitter.
+    fn sample(asked: u64) -> Sample {
         Sample {
-            at,
+            at: Duration::ZERO,
             packets_sent: 250,
+            bytes_sent: 250 * 1_200,
             packets_asked: asked,
+            new_report: true,
             rtt: Some(100 * MS),
             jitter: Some(5 * MS),
             report_loss: Some(asked as f64 / 250.0),
         }
     }
 
-    /// Feeds one viewer `samples` one second apart from `start`, ticking after each.
+    /// A second at `bps`, clean.
+    fn at_rate(bps: u64) -> Sample {
+        Sample {
+            packets_sent: bps / 8 / 1_200,
+            bytes_sent: bps / 8,
+            ..sample(0)
+        }
+    }
+
+    /// Feeds viewer 1 `samples` one second apart from `start`, ticking after each.
     fn run(
         c: &mut RateController,
         start: u32,
@@ -422,94 +553,25 @@ mod tests {
             .collect()
     }
 
+    /// A controller already at the ceiling, with a sent rate that does not cap it.
+    fn at_ceiling() -> RateController {
+        let mut c = controller();
+        c.target_bps = 4_000_000.0;
+        c
+    }
+
+    #[test]
+    fn test_starts_at_2_mbit_or_the_ceiling() {
+        assert_eq!(controller().target_bps(), START_BPS);
+        let low = RateController::new(DEFAULT_FLOOR_BPS, 1_500_000, Tuning::default());
+        assert_eq!(low.target_bps(), 1_500_000);
+    }
+
     #[test]
     fn test_random_one_percent_loss_never_lowers_the_rate() {
-        let mut c = controller();
+        let mut c = at_ceiling();
         // ~1% of the packets NACKed, sometimes 2 in a second, no delay change
-        let decisions = run(
-            &mut c,
-            0,
-            (0..120).map(|i| sample(Duration::ZERO, [2, 3, 2, 4, 3][i % 5])),
-        );
-        assert!(
-            decisions.iter().all(|d| d.target_bps == 4_000_000),
-            "stays at the ceiling"
-        );
-        assert!(
-            !decisions
-                .iter()
-                .any(|d| matches!(d.action, Action::Decrease { .. }))
-        );
-    }
-
-    #[test]
-    fn test_nacks_over_5_percent_lower_by_15_percent_then_wait_2_s() {
-        let mut c = controller();
-        run(&mut c, 0, (0..5).map(|_| sample(Duration::ZERO, 0)));
-        let d = run(&mut c, 5, (0..4).map(|_| sample(Duration::ZERO, 25)));
-        assert!(matches!(
-            d[0].action,
-            Action::Decrease {
-                viewer: 1,
-                signal: Signal::Nacks(_)
-            }
-        ));
-        assert_eq!(d[0].target_bps, 3_400_000);
-        // 1 s later still congested: waits
-        assert_eq!(d[1].action, Action::Waiting);
-        assert_eq!(d[1].target_bps, 3_400_000);
-        // 2 s after the decrease: the next one
-        assert_eq!(d[2].target_bps, 2_890_000);
-    }
-
-    #[test]
-    fn test_rtt_and_jitter_rises_are_congestion() {
-        let mut c = controller();
-        run(&mut c, 0, (0..10).map(|_| sample(Duration::ZERO, 0)));
-        let mut late = sample(Duration::ZERO, 0);
-        late.rtt = Some(260 * MS);
-        let d = run(&mut c, 10, [late, late]);
-        assert_eq!(d[0].action, Action::Hold, "one sample is not enough");
-        assert!(
-            matches!(
-                d[1].action,
-                Action::Decrease {
-                    signal: Signal::Rtt { .. },
-                    ..
-                }
-            ),
-            "{d:?}"
-        );
-
-        let mut c = controller();
-        run(&mut c, 0, (0..10).map(|_| sample(Duration::ZERO, 0)));
-        let mut jittery = sample(Duration::ZERO, 0);
-        jittery.jitter = Some(25 * MS);
-        let d = run(&mut c, 10, [jittery, jittery]);
-        assert!(
-            matches!(
-                d[1].action,
-                Action::Decrease {
-                    signal: Signal::Jitter { .. },
-                    ..
-                }
-            ),
-            "{d:?}"
-        );
-    }
-
-    #[test]
-    fn test_one_second_jitter_spikes_from_idr_bursts_are_not_congestion() {
-        // A spike every 3 s (a requested IDR through a tight link), clean in between
-        let mut c = controller();
-        let mut spike = sample(Duration::ZERO, 0);
-        spike.jitter = Some(20 * MS);
-        let quiet = sample(Duration::ZERO, 0);
-        let d = run(
-            &mut c,
-            0,
-            (0..60).map(|i| if i % 3 == 2 { spike } else { quiet }),
-        );
+        let d = run(&mut c, 0, (0..120).map(|i| sample([2, 3, 2, 4, 3][i % 5])));
         assert!(
             !d.iter()
                 .any(|d| matches!(d.action, Action::Decrease { .. }))
@@ -518,64 +580,137 @@ mod tests {
     }
 
     #[test]
+    fn test_nacks_lower_by_15_percent_of_the_lower_of_target_and_sent_peak_then_wait() {
+        let mut c = at_ceiling();
+        run(&mut c, 0, (0..5).map(|_| at_rate(3_000_000)));
+        // 40 of 250 packets: 7% over the 2 s window with the 312 of the second before
+        let d = run(&mut c, 5, (0..4).map(|_| sample(40)));
+        // The sent peak over 5 s is 3 Mbit/s, under the 4 Mbit/s target: 0.85 x 3
+        assert!(matches!(
+            d[0].action,
+            Action::Decrease {
+                viewer: 1,
+                signal: Signal::Nacks(_)
+            }
+        ));
+        assert_eq!(d[0].target_bps, 2_550_000);
+        // 1 s later still congested: waits
+        assert_eq!(d[1].action, Action::Waiting);
+        // 2 s after the decrease: the next one, from the target now (the peak is still 3)
+        assert_eq!(d[2].target_bps, 2_167_500);
+    }
+
+    #[test]
+    fn test_rtt_and_jitter_rises_need_two_new_reports() {
+        let mut c = at_ceiling();
+        run(&mut c, 0, (0..10).map(|_| sample(0)));
+        let mut late = sample(0);
+        late.rtt = Some(260 * MS);
+        // The same report seen again (no new one) does not count twice
+        let repeated = Sample {
+            new_report: false,
+            ..late
+        };
+        let d = run(&mut c, 10, [late, repeated, late]);
+        assert_eq!(d[0].action, Action::Hold, "one report is not enough");
+        assert_eq!(d[1].action, Action::Hold, "no new report");
+        assert!(matches!(
+            d[2].action,
+            Action::Decrease {
+                signal: Signal::Rtt { .. },
+                ..
+            }
+        ));
+
+        let mut c = at_ceiling();
+        run(&mut c, 0, (0..10).map(|_| sample(0)));
+        let mut jittery = sample(0);
+        jittery.jitter = Some(25 * MS);
+        let d = run(&mut c, 10, [jittery, jittery]);
+        assert!(matches!(
+            d[1].action,
+            Action::Decrease {
+                signal: Signal::Jitter { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_one_second_jitter_spikes_from_idr_bursts_are_not_congestion() {
+        // A spike every 3 s (a requested IDR through a tight link), clean in between
+        let mut c = at_ceiling();
+        let mut spike = sample(0);
+        spike.jitter = Some(20 * MS);
+        let d = run(
+            &mut c,
+            0,
+            (0..60).map(|i| if i % 3 == 2 { spike } else { sample(0) }),
+        );
+        assert!(
+            !d.iter()
+                .any(|d| matches!(d.action, Action::Decrease { .. }))
+        );
+    }
+
+    #[test]
     fn test_a_small_jitter_rise_is_not_congestion() {
         // 4x but only 9 ms over a 3 ms baseline: noise, not a queue
-        let mut c = controller();
-        let mut quiet = sample(Duration::ZERO, 0);
+        let mut c = at_ceiling();
+        let mut quiet = sample(0);
         quiet.jitter = Some(3 * MS);
         run(&mut c, 0, (0..10).map(|_| quiet));
         let mut noisy = quiet;
         noisy.jitter = Some(12 * MS);
-        let d = run(&mut c, 10, [noisy]);
-        assert!(!matches!(d[0].action, Action::Decrease { .. }));
+        let d = run(&mut c, 10, [noisy, noisy]);
+        assert!(
+            !d.iter()
+                .any(|d| matches!(d.action, Action::Decrease { .. }))
+        );
     }
 
     #[test]
     fn test_report_loss_counts_only_with_nacks() {
-        let mut c = controller();
-        let mut lossy = sample(Duration::ZERO, 0);
+        let mut c = at_ceiling();
+        let mut lossy = sample(0);
         // The receiver says 20% but asked for nothing again: distorted count, not acted on
         lossy.report_loss = Some(0.2);
         let d = run(&mut c, 0, [lossy]);
         assert!(!matches!(d[0].action, Action::Decrease { .. }));
         // With NACKs for 2.4% over the 2 s window (under their own 5%), the report backs them up
-        let mut backed = sample(Duration::ZERO, 12);
+        let mut backed = sample(12);
         backed.report_loss = Some(0.2);
         let d = run(&mut c, 1, [backed]);
-        assert!(
-            matches!(
-                d[0].action,
-                Action::Decrease {
-                    signal: Signal::ReportLoss(_),
-                    ..
-                }
-            ),
-            "{d:?}"
-        );
+        assert!(matches!(
+            d[0].action,
+            Action::Decrease {
+                signal: Signal::ReportLoss(_),
+                ..
+            }
+        ));
     }
 
     #[test]
     fn test_a_long_congestion_does_not_become_the_baseline() {
-        let mut c = controller();
-        run(&mut c, 0, (0..10).map(|_| sample(Duration::ZERO, 0)));
+        let mut c = at_ceiling();
+        run(&mut c, 0, (0..10).map(|_| sample(0)));
         // 25 s of 25 ms jitter: still congestion at the end (a decrease, or the wait after one)
-        let mut jittery = sample(Duration::ZERO, 0);
+        let mut jittery = sample(0);
         jittery.jitter = Some(25 * MS);
         let d = run(&mut c, 10, (0..25).map(|_| jittery));
-        assert!(
-            matches!(d[24].action, Action::Decrease { .. } | Action::Waiting),
-            "{:?}",
-            d[24]
-        );
+        assert!(matches!(
+            d[24].action,
+            Action::Decrease { .. } | Action::Waiting
+        ));
     }
 
     #[test]
     fn test_a_path_that_changed_for_good_becomes_the_new_baseline() {
-        let mut c = controller();
-        run(&mut c, 0, (0..10).map(|_| sample(Duration::ZERO, 0)));
+        let mut c = at_ceiling();
+        run(&mut c, 0, (0..10).map(|_| sample(0)));
         // The RTT goes from 100 to 300 ms and stays: congestion at first, then, once 30 s
-        // pass without a clean sample, the new normal
-        let mut far = sample(Duration::ZERO, 0);
+        // pass without a clean report, the new normal
+        let mut far = sample(0);
         far.rtt = Some(300 * MS);
         let d = run(&mut c, 10, (0..45).map(|_| far));
         assert!(matches!(
@@ -585,88 +720,147 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(d[44].action, Action::Increase, "{:?}", d[44]);
+        assert_eq!(d[44].action, Action::Increase);
     }
 
     #[test]
     fn test_climbs_5_percent_of_the_ceiling_per_second_to_the_ceiling() {
         let mut c = controller();
-        c.target_bps = 1_000_000.0;
-        let d = run(&mut c, 0, (0..20).map(|_| sample(Duration::ZERO, 0)));
-        // The first tick has no elapsed time; then +200 kbit/s per second
-        assert_eq!(d[1].target_bps, 1_200_000);
-        assert_eq!(d[5].target_bps, 2_000_000);
+        // Sending 3 Mbit/s: the cap (4.5) is over the ceiling
+        let d = run(&mut c, 0, (0..20).map(|_| at_rate(3_000_000)));
+        // The first tick has no elapsed time; then +200 kbit/s per second from 2 Mbit/s
+        assert_eq!(d[0].target_bps, 2_000_000);
+        assert_eq!(d[1].target_bps, 2_200_000);
         assert_eq!(d[19].target_bps, 4_000_000, "capped at the ceiling");
     }
 
     #[test]
     fn test_no_climb_during_the_wait_after_a_decrease() {
-        let mut c = controller();
-        let d = run(
-            &mut c,
-            0,
-            [sample(Duration::ZERO, 30), sample(Duration::ZERO, 0)],
-        );
+        let mut c = at_ceiling();
+        let d = run(&mut c, 0, [sample(30), sample(0)]);
         assert!(matches!(d[0].action, Action::Decrease { .. }));
-        // The NACK window still holds the bad second, and the wait is on anyway
         assert_ne!(d[1].action, Action::Increase);
         assert_eq!(d[1].target_bps, d[0].target_bps);
     }
 
     #[test]
     fn test_never_below_the_floor() {
-        let mut c = controller();
-        let d = run(&mut c, 0, (0..60).map(|_| sample(Duration::ZERO, 50)));
+        let mut c = at_ceiling();
+        let d = run(&mut c, 0, (0..60).map(|_| sample(50)));
         assert_eq!(d.last().unwrap().target_bps, DEFAULT_FLOOR_BPS);
     }
 
     #[test]
-    fn test_the_worst_viewer_decides_and_stale_ones_are_left_out() {
+    fn test_a_silent_viewer_stops_the_climb_then_lowers_the_rate() {
         let mut c = controller();
+        run(&mut c, 0, (0..3).map(|_| at_rate(3_000_000)));
+        let before = c.target_bps();
+        // Viewer 1 sends nothing more (its session is still open): ticks only
+        let d: Vec<Decision> = (3..12).map(|t| c.tick(S * t)).collect();
+        // Silent since t=2: up to 3 s it may still climb, then it is uncertain
+        assert!(d.iter().take(3).all(|d| d.target_bps >= before));
+        assert_eq!(d[3].action, Action::Uncertain { viewer: 1 }, "t=6: 4 s");
+        // 5 s of silence (t=7): congested, and again 2 s later
+        assert!(matches!(
+            d[4].action,
+            Action::Decrease {
+                signal: Signal::Silent(_),
+                ..
+            }
+        ));
+        assert_eq!(d[5].action, Action::Waiting);
+        assert!(matches!(d[6].action, Action::Decrease { .. }));
+        // It counts until its session closes
+        c.forget(1);
+        assert_eq!(c.tick(S * 13).action, Action::Hold);
+    }
+
+    #[test]
+    fn test_nacks_alone_are_feedback_too() {
+        // No reports, but NACKs for 1%: the viewer is heard, not silent
+        let mut c = at_ceiling();
+        let quiet_nacks = Sample {
+            new_report: false,
+            ..sample(2)
+        };
+        let d = run(&mut c, 0, (0..10).map(|_| quiet_nacks));
+        assert!(
+            !d.iter()
+                .any(|d| matches!(d.action, Action::Decrease { .. } | Action::Uncertain { .. }))
+        );
+    }
+
+    #[test]
+    fn test_the_worst_viewer_decides() {
+        let mut c = at_ceiling();
         for t in 0..5 {
             c.observe(
                 1,
                 Sample {
                     at: S * t,
-                    ..sample(Duration::ZERO, 0)
+                    ..sample(0)
                 },
             );
             c.observe(
                 2,
                 Sample {
                     at: S * t,
-                    ..sample(Duration::ZERO, 40)
+                    ..sample(40)
                 },
             );
             c.tick(S * t);
         }
         assert!(c.target_bps() < 4_000_000, "viewer 2 pulls it down");
-        let low = c.target_bps();
-        // Viewer 2 goes silent: after 3 s it no longer counts, and viewer 1 is clean
+        c.forget(2);
         let mut last = c.tick(S * 5);
         for t in 5..15 {
             c.observe(
                 1,
                 Sample {
                     at: S * t,
-                    ..sample(Duration::ZERO, 0)
+                    ..sample(0)
                 },
             );
             last = c.tick(S * t);
         }
-        assert_eq!(last.action, Action::Increase);
-        assert!(last.target_bps > low);
-        c.forget(1);
-        c.forget(2);
-        assert_eq!(c.tick(S * 16).action, Action::Hold, "nobody to listen to");
+        assert_eq!(last.action, Action::Increase, "viewer 1 alone is clean");
+    }
+
+    /// A still screen (1.3 Mbit/s: KWin's identical frames still cost ~5.4 KB each at 30 fps)
+    /// for 15 s, then a moving one that would take the whole 4 Mbit/s. The encoder sends what
+    /// the screen needs, up to the target.
+    #[test]
+    fn test_still_then_moving_screen() {
+        let mut c = controller();
+        let mut targets = Vec::new();
+        for t in 0..40u32 {
+            let demand: u64 = if t < 15 { 1_300_000 } else { 4_000_000 };
+            let sent = demand.min(u64::from(c.target_bps()));
+            let mut s = at_rate(sent);
+            s.at = S * t;
+            c.observe(1, s);
+            targets.push(c.tick(S * t).target_bps);
+        }
+        // Still: the target stays at its 2 Mbit/s start (the cap, 1.95, is under it)
+        assert!(targets[..15].iter().all(|&t| t == 2_000_000), "{targets:?}");
+        // Moving: the stream fills the target and the cap follows it up; +200 kbit/s per
+        // second, so the ceiling is 10 s after the movement starts
+        assert_eq!(targets[14], 2_000_000);
+        assert_eq!(
+            targets[15], 2_200_000,
+            "the first moving second already lifts the cap"
+        );
+        let at_ceiling = targets.iter().position(|&t| t == 4_000_000);
+        assert_eq!(at_ceiling, Some(24), "{targets:?}");
     }
 
     /// Offline, open-loop replay of a recorded netem run: feeds the controller what the
     /// browser's stats recorded, one sample per second from the subscription, and prints each
     /// decision. Open loop: the recorded network never saw the lower rates, so only the first
-    /// reaction is comparable. From the receiver CSV: sent = packets received in the second,
-    /// asked = the browser's NACK messages (a lower bound: one NACK can ask for several),
-    /// jitter as recorded, report loss = lost / (received + lost); no RTT was recorded.
+    /// reaction is comparable. From the receiver CSV: sent = packets and bytes received in the
+    /// second, asked = the browser's NACK messages (a lower bound of the unique packets: one
+    /// NACK can ask for several), jitter as recorded (a new report every second), report loss =
+    /// lost / (received + lost); no RTT was recorded.
     ///   SS_REPLAY_DIR=<results dir> cargo test -p streamer-client replay -- --ignored --nocapture
     #[test]
     #[ignore = "reads a recorded run named by SS_REPLAY_DIR"]
@@ -687,9 +881,10 @@ mod tests {
         let mut lines = csv.lines();
         let header: Vec<&str> = lines.next().expect("header").split(',').collect();
         let col = |name: &str| header.iter().position(|h| *h == name).expect(name);
-        let (wall, recv, lost, nack, jitter) = (
+        let (wall, recv, bytes, lost, nack, jitter) = (
             col("wall"),
             col("packetsReceived"),
+            col("bytesReceived"),
             col("packetsLost"),
             col("nackCount"),
             col("jitter"),
@@ -700,7 +895,7 @@ mod tests {
         let mut c = RateController::new(DEFAULT_FLOOR_BPS, 4_000_000, Tuning::default());
         let mut prev: Option<&Vec<f64>> = None;
         let mut second = 1.0;
-        println!("  t(s)  sent asked  nack%  jitter  RRloss  target kbit/s  action");
+        println!("  t(s)  sent kbit/s  nack%  jitter  RRloss  target  action");
         for row in &rows {
             let t = row[wall] - t0;
             if t < second {
@@ -708,6 +903,7 @@ mod tests {
             }
             if let Some(p) = prev {
                 let sent = (row[recv] - p[recv]).max(0.0) as u64;
+                let sent_bytes = (row[bytes] - p[bytes]).max(0.0) as u64;
                 let asked = (row[nack] - p[nack]).max(0.0) as u64;
                 let lost = (row[lost] - p[lost]).max(0.0);
                 let report_loss = (lost / (sent as f64 + lost).max(1.0)).min(1.0);
@@ -718,25 +914,25 @@ mod tests {
                     Sample {
                         at,
                         packets_sent: sent,
+                        bytes_sent: sent_bytes,
                         packets_asked: asked,
+                        new_report: true,
                         rtt: None,
                         jitter: Some(jitter),
                         report_loss: Some(report_loss),
                     },
                 );
                 let d = c.tick(at);
-                let viewer = &c.viewers[&1];
-                let base = viewer.jitter_base.min().unwrap_or_default();
-                let (condition, _) = viewer.condition(&c.tuning);
+                let interval = t - (p[wall] - t0);
                 let action = match d.action {
-                    Action::Decrease { signal, .. } => format!("DECREASE ({signal:?})"),
+                    Action::Decrease { signal, .. } => format!("DECREASE ({signal})"),
                     other => format!("{other:?}"),
                 };
                 println!(
-                    "{t:6.1} {sent:5} {asked:5} {:6.1} {:6.1}ms (base {:4.1}) {:6.1}% {:9}  {condition:?} {action}",
+                    "{t:6.1} {:9.0} {:6.1} {:6.1}ms {:6.1}% {:7}  {action}",
+                    sent_bytes as f64 * 8.0 / interval.max(0.001) / 1000.0,
                     100.0 * asked as f64 / sent.max(1) as f64,
                     jitter.as_secs_f64() * 1000.0,
-                    base.as_secs_f64() * 1000.0,
                     report_loss * 100.0,
                     d.target_bps / 1000
                 );

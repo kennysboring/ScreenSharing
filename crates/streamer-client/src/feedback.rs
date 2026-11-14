@@ -29,6 +29,10 @@ pub const RESEND_COUNTER_SLOT: usize = 3_500;
 /// RTP clock rate of the video (H.264), for the receiver reports' jitter.
 const VIDEO_CLOCK_RATE: u32 = 90_000;
 
+/// A sequence number asked for again within this long counts once in the unique NACK count:
+/// the browser repeats a NACK until the packet arrives (about every RTT).
+pub const UNIQUE_NACK_WINDOW: Duration = Duration::from_secs(1);
+
 /// A receiver report's view of the link, when it came.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ReportSample {
@@ -48,11 +52,16 @@ pub struct LinkCounters {
     pub nacks: u64,
     /// Packets those NACKs asked for
     pub packets_asked: u64,
-    /// New RTP packets that left
+    /// The same, each sequence number once per [`UNIQUE_NACK_WINDOW`]
+    pub packets_asked_unique: u64,
+    /// New RTP packets that left, and their payload bytes
     pub packets_sent: u64,
+    pub bytes_sent: u64,
     /// Retransmissions that left
     pub packets_resent: u64,
     pub bytes_resent: u64,
+    /// Receiver reports received (a new one shows as a change)
+    pub reports: u64,
     pub last_report: Option<ReportSample>,
 }
 
@@ -112,14 +121,21 @@ pub fn jitter(units: u32) -> Duration {
 
 /// Takes what the RTCP in `packets` says about the link: NACKs and receiver reports. The
 /// sender report times are the wall clock, as webrtc-rs's sender reports use (`now` for when).
-pub fn record_rtcp(link: &SharedLink, packets: &[Box<dyn rtcp::Packet>], now: Instant) {
+pub fn record_rtcp(
+    link: &SharedLink,
+    unique: &mut UniqueNacks,
+    packets: &[Box<dyn rtcp::Packet>],
+    now: Instant,
+) {
     for packet in packets {
         let packet = packet.as_any();
         if let Some(nack) = packet.downcast_ref::<TransportLayerNack>() {
             let asked = packets_asked(nack);
+            let fresh = unique.count(nack, now);
             update(link, |c| {
                 c.nacks += 1;
                 c.packets_asked += asked;
+                c.packets_asked_unique += fresh;
             });
         } else if let Some(report) = packet.downcast_ref::<ReceiverReport>()
             // One outbound stream per session: its block is the only one
@@ -135,8 +151,34 @@ pub fn record_rtcp(link: &SharedLink, packets: &[Box<dyn rtcp::Packet>], now: In
                     block.delay,
                 ),
             };
-            update(link, |c| c.last_report = Some(sample));
+            update(link, |c| {
+                c.reports += 1;
+                c.last_report = Some(sample);
+            });
         }
+    }
+}
+
+/// The sequence numbers NACKed in the last [`UNIQUE_NACK_WINDOW`], to count each once.
+#[derive(Debug, Default)]
+pub struct UniqueNacks {
+    asked: HashMap<u16, Instant>,
+}
+
+impl UniqueNacks {
+    /// How many of the packets `nack` asks for were not asked for in the window before `now`.
+    pub fn count(&mut self, nack: &TransportLayerNack, now: Instant) -> u64 {
+        self.asked
+            .retain(|_, at| now.saturating_duration_since(*at) < UNIQUE_NACK_WINDOW);
+        let mut fresh = 0;
+        for pair in &nack.nacks {
+            for seq in pair.packet_list() {
+                if self.asked.insert(seq, now).is_none() {
+                    fresh += 1;
+                }
+            }
+        }
+        fresh
     }
 }
 
@@ -188,7 +230,11 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for ResendCounter {
             let newest = self.newest.get(&packet.header.ssrc).copied();
             if newest.is_none_or(|newest| is_newer(seq, newest)) {
                 self.newest.insert(packet.header.ssrc, seq);
-                update(&self.link, |c| c.packets_sent += 1);
+                let bytes = packet.payload.len() as u64;
+                update(&self.link, |c| {
+                    c.packets_sent += 1;
+                    c.bytes_sent += bytes;
+                });
             } else {
                 let bytes = packet.payload.len() as u64;
                 update(&self.link, |c| {
@@ -226,9 +272,11 @@ pub fn link_line(c: &LinkCounters) -> String {
         None => "RR none yet".to_owned(),
     };
     format!(
-        "video: retransmission: {} NACKs ({} packets asked), {} resent ({} KB) of {} sent | {report}",
+        "video: retransmission: {} NACKs ({} packets asked, {} unique), {} resent ({} KB) of {} \
+         sent | {report}",
         c.nacks,
         c.packets_asked,
+        c.packets_asked_unique,
         c.packets_resent,
         c.bytes_resent / 1000,
         c.packets_sent
@@ -309,9 +357,18 @@ mod tests {
             ..Default::default()
         });
         let now = Instant::now();
-        record_rtcp(&link, &[report, nack(&[(5, 1)])], now);
+        record_rtcp(
+            &link,
+            &mut UniqueNacks::default(),
+            &[report, nack(&[(5, 1)])],
+            now,
+        );
         let c = snapshot(&link);
-        assert_eq!((c.nacks, c.packets_asked), (1, 2));
+        assert_eq!(
+            (c.nacks, c.packets_asked, c.packets_asked_unique),
+            (1, 2, 2)
+        );
+        assert_eq!(c.reports, 1);
         let r = c.last_report.expect("a report");
         assert_eq!(r.at, now);
         assert!((r.fraction_lost - 0.25).abs() < 1e-9);
@@ -343,11 +400,75 @@ mod tests {
         counter.handle_write(rtp_packet(1, 800)).unwrap();
         let c = snapshot(&link);
         assert_eq!(
-            (c.packets_sent, c.packets_resent, c.bytes_resent),
-            (4, 2, 2000)
+            (
+                c.packets_sent,
+                c.bytes_sent,
+                c.packets_resent,
+                c.bytes_resent
+            ),
+            (4, 4000, 2, 2000)
         );
         // Everything goes on
         assert_eq!(std::iter::from_fn(|| counter.poll_write()).count(), 6);
+    }
+
+    #[test]
+    fn test_resend_counter_over_many_wraps() {
+        // 200 000 packets (three wraps of the u16 sequence number), every 100th resent right
+        // away and every 1 000th resent again 3 000 packets later, across a wrap when it falls so
+        let link = SharedLink::default();
+        let mut counter = ResendCounter::new(Arc::clone(&link));
+        let (mut resends, mut late) = (0u64, 0u64);
+        for n in 0u32..200_000 {
+            let seq = n as u16;
+            counter.handle_write(rtp_packet(seq, 1)).unwrap();
+            if n % 100 == 0 {
+                counter.handle_write(rtp_packet(seq, 1)).unwrap();
+                resends += 1;
+            }
+            if n >= 3_000 && n % 1_000 == 0 {
+                counter
+                    .handle_write(rtp_packet((n - 3_000) as u16, 1))
+                    .unwrap();
+                late += 1;
+            }
+            while counter.poll_write().is_some() {}
+        }
+        let c = snapshot(&link);
+        assert_eq!(c.packets_sent, 200_000);
+        assert_eq!(c.packets_resent, resends + late);
+    }
+
+    #[test]
+    fn test_resend_counter_after_the_wrap_counts_a_pre_wrap_resend() {
+        let link = SharedLink::default();
+        let mut counter = ResendCounter::new(Arc::clone(&link));
+        for seq in [65_530, 65_535, 0, 2] {
+            counter.handle_write(rtp_packet(seq, 1)).unwrap();
+        }
+        // The newest is 2; 65 530 (from before the wrap) is a resend, 3 is new
+        counter.handle_write(rtp_packet(65_530, 1)).unwrap();
+        counter.handle_write(rtp_packet(3, 1)).unwrap();
+        let c = snapshot(&link);
+        assert_eq!((c.packets_sent, c.packets_resent), (5, 1));
+    }
+
+    #[test]
+    fn test_unique_nacks_count_a_repeated_request_once_per_window() {
+        let mut unique = UniqueNacks::default();
+        let t0 = Instant::now();
+        let first = nack(&[(10, 0b11)]); // 10, 11, 12
+        let first = first.as_any().downcast_ref::<TransportLayerNack>().unwrap();
+        assert_eq!(unique.count(first, t0), 3);
+        // The browser repeats it one RTT later, adding 13: only 13 is new
+        let again = nack(&[(10, 0b111)]);
+        let again = again.as_any().downcast_ref::<TransportLayerNack>().unwrap();
+        assert_eq!(unique.count(again, t0 + Duration::from_millis(100)), 1);
+        // After the window, the same packets count again
+        assert_eq!(
+            unique.count(again, t0 + UNIQUE_NACK_WINDOW + Duration::from_millis(200)),
+            4
+        );
     }
 
     #[test]
@@ -355,15 +476,18 @@ mod tests {
         let mut c = LinkCounters {
             nacks: 3,
             packets_asked: 7,
+            packets_asked_unique: 5,
             packets_sent: 1000,
+            bytes_sent: 1_200_000,
             packets_resent: 6,
             bytes_resent: 7_200,
+            reports: 0,
             last_report: None,
         };
         assert_eq!(
             link_line(&c),
-            "video: retransmission: 3 NACKs (7 packets asked), 6 resent (7 KB) of 1000 sent \
-             | RR none yet"
+            "video: retransmission: 3 NACKs (7 packets asked, 5 unique), 6 resent (7 KB) of \
+             1000 sent | RR none yet"
         );
         c.last_report = Some(ReportSample {
             at: Instant::now(),
