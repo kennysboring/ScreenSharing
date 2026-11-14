@@ -32,6 +32,15 @@
 //! moves. It starts at 2 Mbit/s (or the ceiling, if lower) and stays between the floor and the
 //! ceiling (the `--bitrate`).
 //!
+//! Application-limited: when the stream sends under half the target (1 s peaks) for 3 s in a
+//! row with no viewer congested (a still screen), the target and the climb cap are frozen:
+//! nothing climbs, nothing decays, so movement gets the rate it had before. Movement (a second
+//! at half the target or more) ends it, and for the next 10 s the cap is at least the frozen
+//! one. Congestion ends it too (the decrease applies). After 60 s it expires and the target
+//! goes to min(target, 2 Mbit/s): the link may have changed since. A decrease anchors to the
+//! peak sent only when that peak is at least half the target; below, it is 0.85 x target
+//! (a still screen's low rate says nothing about the link).
+//!
 //! Pure: time is a `Duration` on the caller's clock; nothing here reads a clock or does I/O.
 
 use std::{collections::HashMap, collections::VecDeque, time::Duration};
@@ -82,6 +91,12 @@ pub struct Tuning {
     /// `increase_peak_window`
     pub increase_cap_factor: f64,
     pub increase_peak_window: Duration,
+    /// Application-limited: a sent peak under this share of the target...
+    pub app_limited_share: f64,
+    /// ...for this many ticks in a row, with no viewer congested, freezes the target and cap
+    pub app_limited_ticks: u32,
+    /// The freeze expires after this long (the target goes to min(target, START_BPS))
+    pub app_limited_expiry: Duration,
 }
 
 impl Default for Tuning {
@@ -106,6 +121,9 @@ impl Default for Tuning {
             decrease_peak_window: Duration::from_secs(5),
             increase_cap_factor: 1.5,
             increase_peak_window: Duration::from_secs(10),
+            app_limited_share: 0.5,
+            app_limited_ticks: 3,
+            app_limited_expiry: Duration::from_secs(60),
         }
     }
 }
@@ -363,7 +381,22 @@ pub enum Action {
     Uncertain {
         viewer: u32,
     },
+    /// Application-limited: the target and the climb cap are frozen
+    Frozen,
     Hold,
+}
+
+/// The start and the end of an application-limited freeze.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FreezeEvent {
+    /// The stream sends `sent_bps` (1 s peak), under half the target, for 3 s
+    Started { sent_bps: f64 },
+    /// The stream sends half the target or more again
+    Movement,
+    /// A viewer is congested (the decrease applies)
+    Congestion,
+    /// 60 s frozen: the target goes to min(target, 2 Mbit/s)
+    Expired,
 }
 
 /// The start and the end of a time congested at the floor: the worst viewer is congested and
@@ -380,6 +413,8 @@ pub struct Decision {
     pub action: Action,
     /// Set on the tick a time congested at the floor starts or ends
     pub floor: Option<FloorEvent>,
+    /// Set on the tick an application-limited freeze starts or ends
+    pub freeze: Option<FreezeEvent>,
 }
 
 /// The target rate of the shared encoder, from every viewer's samples.
@@ -399,6 +434,16 @@ pub struct RateController {
     /// Since when congested at the floor, and the earlier times added up
     floor_since: Option<Duration>,
     floor_total: Duration,
+    /// The highest rate measured since the last tick (one 1 s peak per tick)
+    tick_sent: Option<f64>,
+    /// Ticks in a row whose peak was under `app_limited_share` of the target
+    low_ticks: u32,
+    /// Frozen since when, with the climb cap of the last moving stretch
+    frozen: Option<(Duration, f64)>,
+    /// After a freeze ends with movement: the cap stays at least this until then
+    cap_floor: Option<(Duration, f64)>,
+    /// The climb cap at the last tick that computed one
+    last_cap: f64,
 }
 
 impl RateController {
@@ -417,6 +462,11 @@ impl RateController {
             last_tick: None,
             floor_since: None,
             floor_total: Duration::ZERO,
+            tick_sent: None,
+            low_ticks: 0,
+            frozen: None,
+            cap_floor: None,
+            last_cap: 0.0,
         }
     }
 
@@ -430,8 +480,9 @@ impl RateController {
         if let Some(previous) = self.last_sample.insert(viewer, sample.at) {
             let interval = sample.at.saturating_sub(previous).as_secs_f64();
             if interval > 0.0 {
-                self.sent
-                    .push_back((sample.at, sample.bytes_sent as f64 * 8.0 / interval));
+                let bps = sample.bytes_sent as f64 * 8.0 / interval;
+                self.sent.push_back((sample.at, bps));
+                self.tick_sent = Some(self.tick_sent.map_or(bps, |peak| peak.max(bps)));
             }
         }
         let keep = tuning.increase_peak_window.max(tuning.decrease_peak_window);
@@ -481,13 +532,19 @@ impl RateController {
         let holding = self
             .last_decrease
             .is_some_and(|at| now.saturating_sub(at) < tuning.hold_after_decrease);
+        let congested = matches!(worst, Some((_, (Condition::Congested, _))));
+        let freeze = self.track_freeze(now, congested);
         let action = match worst {
             Some((viewer, (Condition::Congested, Some(signal)))) => {
                 if holding {
                     Action::Waiting
                 } else {
+                    // Anchored to what the stream sends only when that says something about
+                    // the link: a still screen's trickle does not
                     let mut lower = self.target_bps * tuning.decrease_factor;
-                    if let Some(peak) = self.peak_sent(now, tuning.decrease_peak_window) {
+                    if let Some(peak) = self.peak_sent(now, tuning.decrease_peak_window)
+                        && peak >= self.target_bps * tuning.app_limited_share
+                    {
                         lower = lower.min(peak * tuning.decrease_factor);
                     }
                     self.target_bps = lower.max(self.floor_bps);
@@ -496,13 +553,20 @@ impl RateController {
                 }
             }
             Some((viewer, (Condition::Uncertain, _))) => Action::Uncertain { viewer },
+            _ if self.frozen.is_some() => Action::Frozen,
             Some((_, (Condition::Clean, _))) if !holding => {
+                let floor_of_cap = self
+                    .cap_floor
+                    .filter(|&(until, _)| now < until)
+                    .map_or(0.0, |(_, cap)| cap);
                 let cap = self
                     .peak_sent(now, tuning.increase_peak_window)
                     .map_or(0.0, |peak| peak * tuning.increase_cap_factor)
                     .max(f64::from(MIN_INCREASE_CAP_BPS))
                     .max(self.floor_bps)
+                    .max(floor_of_cap)
                     .min(self.ceiling_bps);
+                self.last_cap = cap;
                 let step = self.ceiling_bps * tuning.increase_per_second * elapsed.as_secs_f64();
                 let raised = (self.target_bps + step).min(cap);
                 if raised > self.target_bps {
@@ -519,7 +583,53 @@ impl RateController {
             target_bps: self.target_bps(),
             action,
             floor,
+            freeze,
         }
+    }
+
+    /// Whether the target is frozen (application-limited).
+    pub fn is_frozen(&self) -> bool {
+        self.frozen.is_some()
+    }
+
+    /// Counts the low ticks and starts or ends the freeze; before the action, so a freeze that
+    /// ends on this tick lets it act.
+    fn track_freeze(&mut self, now: Duration, congested: bool) -> Option<FreezeEvent> {
+        let tuning = self.tuning;
+        let sent = self.tick_sent.take();
+        if let Some(sent) = sent {
+            if sent < self.target_bps * tuning.app_limited_share {
+                self.low_ticks += 1;
+            } else {
+                self.low_ticks = 0;
+            }
+        }
+        if let Some((since, cap)) = self.frozen {
+            if congested {
+                self.frozen = None;
+                return Some(FreezeEvent::Congestion);
+            }
+            if now.saturating_sub(since) >= tuning.app_limited_expiry {
+                self.frozen = None;
+                self.target_bps = self
+                    .target_bps
+                    .min(f64::from(START_BPS))
+                    .max(self.floor_bps);
+                return Some(FreezeEvent::Expired);
+            }
+            if sent.is_some() && self.low_ticks == 0 {
+                self.frozen = None;
+                self.cap_floor = Some((now + tuning.increase_peak_window, cap));
+                return Some(FreezeEvent::Movement);
+            }
+            return None;
+        }
+        if !congested && self.low_ticks >= tuning.app_limited_ticks {
+            let sent_bps = sent.unwrap_or(0.0);
+            self.frozen = Some((now, self.last_cap.max(self.target_bps)));
+            return Some(FreezeEvent::Started { sent_bps });
+        }
+        None
     }
 
     /// Time congested at the floor so far, the current stretch included.
@@ -607,7 +717,10 @@ impl RateApplier {
                 self.reason = format!("viewer {viewer}: {signal}")
             }
             Action::Increase => self.reason = "the links are clean".to_owned(),
-            Action::Waiting | Action::Uncertain { .. } | Action::Hold => {}
+            Action::Waiting | Action::Uncertain { .. } | Action::Frozen | Action::Hold => {}
+        }
+        if decision.freeze == Some(FreezeEvent::Expired) {
+            self.reason = "application-limited for 60 s: back to at most 2 Mbit/s".to_owned();
         }
         let target = decision.target_bps;
         let applied = f64::from(self.applied_bps);
@@ -996,6 +1109,109 @@ mod tests {
         assert_eq!(last.action, Action::Increase, "viewer 1 alone is clean");
     }
 
+    /// A still second: 1.3 Mbit/s (KWin's identical frames), `asked` packets NACKed.
+    fn still(asked: u64) -> Sample {
+        Sample {
+            packets_asked: asked,
+            ..at_rate(1_300_000)
+        }
+    }
+
+    /// At the ceiling after 5 s of a moving screen sending 3 Mbit/s.
+    fn moving_at_ceiling() -> RateController {
+        let mut c = at_ceiling();
+        run(&mut c, 0, (0..5).map(|_| at_rate(3_000_000)));
+        assert_eq!(c.target_bps(), 4_000_000);
+        c
+    }
+
+    #[test]
+    fn test_a_still_screen_freezes_and_movement_gets_the_rate_back_at_once() {
+        let mut c = moving_at_ceiling();
+        let d = run(&mut c, 5, (0..20).map(|_| still(0)));
+        // Three low seconds (1.3 < 2 Mbit/s, half the target), then frozen
+        assert_eq!(
+            d[2].freeze,
+            Some(FreezeEvent::Started {
+                sent_bps: 1_300_000.0
+            })
+        );
+        assert!(c.is_frozen());
+        assert!(d[3..].iter().all(|d| d.action == Action::Frozen));
+        assert!(
+            d.iter().all(|d| d.target_bps == 4_000_000),
+            "nothing decays"
+        );
+        // Movement again, with no signal: the freeze ends and the rate is there at once
+        let d = run(&mut c, 25, (0..5).map(|_| at_rate(3_000_000)));
+        assert_eq!(d[0].freeze, Some(FreezeEvent::Movement));
+        assert!(!c.is_frozen());
+        assert!(d.iter().all(|d| d.target_bps == 4_000_000));
+    }
+
+    #[test]
+    fn test_congestion_during_a_still_screen_lowers_from_the_target_not_the_trickle() {
+        let mut c = moving_at_ceiling();
+        run(&mut c, 5, (0..10).map(|_| still(0)));
+        assert!(c.is_frozen());
+        // 10% NACKed while still: congestion ends the freeze, and the decrease is 0.85 of the
+        // target (the 1.3 Mbit/s sent is under half of it, so it is not the anchor; it would
+        // have given 1.1, the 1.5 Mbit/s floor)
+        // One bad second (the 2 s NACK window keeps it one more tick, inside the 2 s wait)
+        let d = run(&mut c, 15, [still(14)]);
+        assert_eq!(d[0].freeze, Some(FreezeEvent::Congestion));
+        assert!(matches!(d[0].action, Action::Decrease { .. }));
+        assert_eq!(d[0].target_bps, 3_400_000);
+        // Clean and still again: frozen at 3.4; then movement climbs back to 4 in 3 s
+        run(&mut c, 16, (0..7).map(|_| still(0)));
+        assert!(c.is_frozen());
+        assert_eq!(c.target_bps(), 3_400_000);
+        let d = run(&mut c, 23, (0..5).map(|_| at_rate(3_000_000)));
+        let back = d.iter().position(|d| d.target_bps == 4_000_000);
+        // The first moving second already climbs: 3.6, 3.8, 4.0 (the third second)
+        assert_eq!(back, Some(2), "{d:?}");
+    }
+
+    #[test]
+    fn test_a_freeze_expires_after_60_s_to_at_most_2_mbit() {
+        let mut c = moving_at_ceiling();
+        let d = run(&mut c, 5, (0..70).map(|_| still(0)));
+        let started = d
+            .iter()
+            .position(|d| matches!(d.freeze, Some(FreezeEvent::Started { .. })))
+            .expect("frozen");
+        let expired = d
+            .iter()
+            .position(|d| d.freeze == Some(FreezeEvent::Expired))
+            .expect("expired");
+        assert_eq!(expired - started, 60);
+        assert_eq!(d[expired].target_bps, START_BPS);
+        assert!(!c.is_frozen());
+        // The applier says why it lowers the encoder's rate
+        let mut a = RateApplier::new(4_000_000);
+        a.update(S, &decision(4_000_000, Action::Hold));
+        let change = a.update(S * 2, &d[expired]).expect("a change to 2 Mbit/s");
+        assert!(change.reason.starts_with("application-limited"), "{change}");
+    }
+
+    #[test]
+    fn test_a_low_rate_without_the_three_seconds_does_not_freeze() {
+        let mut c = moving_at_ceiling();
+        // Still, moving, still, moving: never three low seconds in a row
+        let d = run(
+            &mut c,
+            5,
+            (0..12).map(|i| {
+                if i % 3 == 2 {
+                    at_rate(3_000_000)
+                } else {
+                    still(0)
+                }
+            }),
+        );
+        assert!(d.iter().all(|d| d.freeze.is_none()), "{d:?}");
+    }
+
     /// A still screen (1.3 Mbit/s: KWin's identical frames still cost ~5.4 KB each at 30 fps)
     /// for 15 s, then a moving one that would take the whole 4 Mbit/s. The encoder sends what
     /// the screen needs, up to the target.
@@ -1029,6 +1245,7 @@ mod tests {
             target_bps,
             action,
             floor: None,
+            freeze: None,
         }
     }
 
@@ -1161,6 +1378,11 @@ mod tests {
                     Action::Decrease { signal, .. } => format!("DECREASE ({signal})"),
                     other => format!("{other:?}"),
                 };
+                match d.freeze {
+                    Some(FreezeEvent::Started { .. }) => action += "  [frozen]",
+                    Some(other) => action += &format!("  [unfrozen: {other:?}]"),
+                    None => {}
+                }
                 match d.floor {
                     Some(FloorEvent::Entered { .. }) => action += "  [congested at the floor]",
                     Some(FloorEvent::Left { after }) => {

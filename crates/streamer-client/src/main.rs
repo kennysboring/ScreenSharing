@@ -659,11 +659,35 @@ impl Adaptation {
             ),
             None => {}
         }
+        match decision.freeze {
+            Some(rate_adapt::FreezeEvent::Started { sent_bps }) => println!(
+                "rate: application-limited (sending {:.0} kbit/s, under half the {} kbit/s \
+                 target): target and climb cap held",
+                sent_bps / 1000.0,
+                decision.target_bps / 1000
+            ),
+            Some(rate_adapt::FreezeEvent::Movement) => {
+                println!("rate: application-limited ended: the stream fills the target again")
+            }
+            Some(rate_adapt::FreezeEvent::Congestion) => {
+                println!("rate: application-limited ended: a viewer is congested")
+            }
+            Some(rate_adapt::FreezeEvent::Expired) => println!(
+                "rate: application-limited for 60 s: target back to at most {} kbit/s",
+                rate_adapt::START_BPS / 1000
+            ),
+            None => {}
+        }
         self.ticks += 1;
         if self.ticks.is_multiple_of(ADAPTATION_STATS_TICKS) {
             println!(
-                "rate: target {} kbit/s; congested at the floor {:.0} s in total{}",
+                "rate: target {} kbit/s{}; congested at the floor {:.0} s in total{}",
                 decision.target_bps / 1000,
+                if self.controller.is_frozen() {
+                    " (application-limited, held)"
+                } else {
+                    ""
+                },
                 self.controller.congested_at_floor(now).as_secs_f64(),
                 if self.controller.is_congested_at_floor() {
                     " (now)"
