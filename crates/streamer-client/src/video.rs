@@ -57,9 +57,31 @@ pub struct EncodedFrame {
 /// H.264 level of `TEST_VIDEO_PATH`: its SPS starts `42 c0 1f`, level_idc 31 (3.1).
 pub const TEST_VIDEO_H264_LEVEL: u8 = 0x1f;
 
+/// Why a session asks for a keyframe (logged by the encoder with the IDR that serves it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyframeReason {
+    /// The session just subscribed
+    Join,
+    /// The browser sent a PLI or FIR
+    Viewer,
+    /// The session fell behind and dropped frames
+    Lag,
+}
+
+/// The encoder's name for a [`KeyframeReason`].
+#[cfg(feature = "vaapi")]
+pub fn idr_reason(reason: KeyframeReason) -> vaapi_encoder::schedule::IdrReason {
+    use vaapi_encoder::schedule::IdrReason;
+    match reason {
+        KeyframeReason::Join => IdrReason::Join,
+        KeyframeReason::Viewer => IdrReason::Viewer,
+        KeyframeReason::Lag => IdrReason::Lag,
+    }
+}
+
 /// How a source takes a keyframe request: a channel to its encoder thread (std mpsc for the
 /// test encoder, a PipeWire channel for the screen).
-pub type RequestKeyframe = Arc<dyn Fn() + Send + Sync>;
+pub type RequestKeyframe = Arc<dyn Fn(KeyframeReason) + Send + Sync>;
 
 /// How a source warms its idle encoder up for a viewer about to join (see
 /// [`FrameSource::viewer_joining`]).
@@ -72,9 +94,9 @@ pub struct KeyframeRequester(Option<RequestKeyframe>);
 
 impl KeyframeRequester {
     /// A no-op when the source cannot produce keyframes or its encoder thread is gone.
-    pub fn request(&self) {
+    pub fn request(&self, reason: KeyframeReason) {
         if let Some(request) = &self.0 {
-            request();
+            request(reason);
         }
     }
 }
@@ -94,13 +116,13 @@ impl FrameSource {
     /// `keyframes`: the encoder thread's request channel, if the source has an encoder.
     pub fn new(
         frames: broadcast::Sender<EncodedFrame>,
-        keyframes: Option<std::sync::mpsc::Sender<()>>,
+        keyframes: Option<std::sync::mpsc::Sender<KeyframeReason>>,
         h264_level: u8,
     ) -> Self {
         let request = keyframes.map(|tx| -> RequestKeyframe {
             // Fails only if the encoder thread is gone: nothing to ask then
-            Arc::new(move || {
-                let _ = tx.send(());
+            Arc::new(move |reason| {
+                let _ = tx.send(reason);
             })
         });
         Self::with_requester(frames, request, h264_level)
@@ -176,7 +198,7 @@ fn spawn_keyframe_listener(track: Arc<TrackLocalStaticRTP>, keyframes: KeyframeR
                 && crate::keyframe::contains_keyframe_request(&packets)
             {
                 println!("keyframe request from the viewer (PLI/FIR)");
-                keyframes.request();
+                keyframes.request(KeyframeReason::Viewer);
             }
         }
     });
@@ -256,7 +278,11 @@ pub fn start_vaapi_test_source(
     .map_err(|e| format!("VA-API source: {e}"))?;
     // The same level the encoder writes in its SPS (4.0 for 1080p30)
     let level = vaapi_encoder::bitstream::level_for(width, height, VAAPI_TEST_FPS) as u8;
-    Ok(FrameSource::new(frames, Some(keyframe_tx), level)
+    let request: RequestKeyframe = Arc::new(move |reason| {
+        // Fails only if the encoder thread is gone: nothing to ask then
+        let _ = keyframe_tx.send(idr_reason(reason));
+    });
+    Ok(FrameSource::with_requester(frames, Some(request), level)
         .with_pacing(pacing_for(rate_control, VAAPI_TEST_FPS)))
 }
 
@@ -298,7 +324,7 @@ pub fn start_session_video(
                 // Holding a sender here would keep the channel from ever closing
                 drop(source);
                 // A live encoder starts a new GOP for us instead of making us wait for one
-                keyframes.request();
+                keyframes.request(KeyframeReason::Join);
                 // Later requests come from this session falling behind (below) and from the
                 // browser when it loses the picture
                 let on_lag = keyframes.clone();
@@ -361,7 +387,8 @@ pub fn start_session_video(
                         Ok::<(), SinkError>(())
                     }
                 };
-                let result = forward_frames(frames_rx, || on_lag.request(), write).await;
+                let result =
+                    forward_frames(frames_rx, || on_lag.request(KeyframeReason::Lag), write).await;
                 if let Some(line) = end_message(&result) {
                     println!("{line}");
                 }
@@ -1161,10 +1188,16 @@ mod tests {
         let (keyframe_tx, keyframe_rx) = std::sync::mpsc::channel();
         let source = FrameSource::new(frames, Some(keyframe_tx), TEST_VIDEO_H264_LEVEL);
 
-        source.clone().keyframe_requester().request();
-        source.keyframe_requester().request();
+        source
+            .clone()
+            .keyframe_requester()
+            .request(KeyframeReason::Join);
+        source.keyframe_requester().request(KeyframeReason::Viewer);
 
-        assert_eq!(keyframe_rx.try_iter().count(), 2);
+        assert_eq!(
+            keyframe_rx.try_iter().collect::<Vec<_>>(),
+            [KeyframeReason::Join, KeyframeReason::Viewer]
+        );
     }
 
     #[test]
@@ -1173,14 +1206,14 @@ mod tests {
         // The file source: nothing to ask, nothing to fail
         FrameSource::new(frames.clone(), None, TEST_VIDEO_H264_LEVEL)
             .keyframe_requester()
-            .request();
+            .request(KeyframeReason::Viewer);
 
         // An encoder thread that is gone: the request is dropped, not a panic
         let (keyframe_tx, keyframe_rx) = std::sync::mpsc::channel();
         drop(keyframe_rx);
         FrameSource::new(frames, Some(keyframe_tx), TEST_VIDEO_H264_LEVEL)
             .keyframe_requester()
-            .request();
+            .request(KeyframeReason::Viewer);
     }
 
     #[test]
@@ -1188,12 +1221,15 @@ mod tests {
         let (frames, _) = broadcast::channel(1);
         let calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
         let counter = Arc::clone(&calls);
-        let request: RequestKeyframe = Arc::new(move || {
+        let request: RequestKeyframe = Arc::new(move |_reason| {
             counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         });
         let source = FrameSource::with_requester(frames, Some(request), 0x28);
-        source.keyframe_requester().request();
-        source.clone().keyframe_requester().request();
+        source.keyframe_requester().request(KeyframeReason::Lag);
+        source
+            .clone()
+            .keyframe_requester()
+            .request(KeyframeReason::Lag);
         assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
     }
 

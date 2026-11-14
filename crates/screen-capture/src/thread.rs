@@ -50,7 +50,7 @@ use vaapi_encoder::{
     libva::{self, Display, Image, Surface, UsageHint, VAImageFormat},
     pacer::{FramePacer, KEEPALIVE, Reason},
     rate::RateControl,
-    schedule::IdrScheduler,
+    schedule::{IdrReason, IdrRequests, IdrScheduler},
     vaapi::{Config as EncoderConfig, Encoder},
     vpp::{self, DRM_FORMAT_MOD_LINEAR, DmaBufLayout, DmaBufXrgb, Vpp},
 };
@@ -68,8 +68,9 @@ pub enum Command {
     Stop,
     /// The portal closed the session: the user stopped sharing
     PortalClosed,
-    /// A session asks for an IDR (it just subscribed, or its browser sent a PLI/FIR)
-    Keyframe,
+    /// A session asks for an IDR (it just subscribed, its browser sent a PLI/FIR, or it fell
+    /// behind)
+    Keyframe(IdrReason),
     /// A viewer is joining while nobody receives: encode once and discard it, so the ~110 ms
     /// an encode costs after ~1 s idle is paid now and not on the viewer's first frame
     WarmUp,
@@ -89,8 +90,8 @@ impl CaptureControl {
         let _ = self.0.send(Command::PortalClosed);
     }
 
-    pub fn request_keyframe(&self) {
-        let _ = self.0.send(Command::Keyframe);
+    pub fn request_keyframe(&self, reason: IdrReason) {
+        let _ = self.0.send(Command::Keyframe(reason));
     }
 
     pub fn warm_up(&self) {
@@ -225,6 +226,8 @@ struct Encoding {
     options: EncodeOptions,
     pacer: FramePacer,
     index: u32,
+    /// The requests the next IDR serves, for its log line
+    requests: IdrRequests,
 }
 
 impl Encoding {
@@ -831,6 +834,9 @@ impl State {
         encoding
             .pacer
             .set_receivers((encoding.options.has_receivers)());
+        if was_idle && !encoding.pacer.is_idle() {
+            encoding.requests.record(IdrReason::Join, Instant::now());
+        }
         if encoding.pacer.is_idle() != was_idle {
             eprintln!(
                 "capture: {}",
@@ -856,6 +862,14 @@ impl State {
             .encode(encoding.index, frame.idr)
             .map_err(|e| format!("encoding: {e}"))?;
         let time = start.elapsed();
+        if let Some(cause) = frame.idr_cause
+            && let Some(line) =
+                encoding
+                    .requests
+                    .served(cause, Instant::now(), std::time::SystemTime::now())
+        {
+            eprintln!("capture: {line}");
+        }
         encoding.index = encoding.index.wrapping_add(1);
         let bytes: usize = nals.iter().map(|n| n.data.len()).sum();
         for s in [&mut stats.window_encode, &mut stats.total_encode] {
@@ -1425,6 +1439,7 @@ fn run(
         pacer: Encoding::new_pacer(&options),
         options,
         index: 0,
+        requests: IdrRequests::default(),
     });
     let state = Rc::new(RefCell::new(State {
         display,
@@ -1590,8 +1605,9 @@ fn run(
                 Command::PortalClosed => {
                     st.shutdown.on_portal_closed();
                 }
-                Command::Keyframe => {
+                Command::Keyframe(reason) => {
                     if let Some(encoding) = &mut st.encoding {
+                        encoding.requests.record(reason, Instant::now());
                         encoding.pacer.request_keyframe();
                     }
                 }

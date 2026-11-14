@@ -1,5 +1,6 @@
 //! WebRTC session with one viewer: creates the offer, applies the answer and the ICE candidates.
 
+use crate::feedback::{self, RESEND_COUNTER_SLOT, ResendCounter, SharedLink};
 use crate::handshake::{self, Handshake, Phase, SharedHandshake};
 use crate::keyframe::{FORWARDER_SLOT, KeyframeRequestForwarder};
 use crate::video::{self, FrameSource};
@@ -30,7 +31,7 @@ use webrtc::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCConfigurationBuilder, RTCIceCandidate, RTCIceCandidateInit, RTCIceConnectionState,
         RTCIceGatheringState, RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
-        RTCSessionDescription, StatsSelector, register_default_interceptors,
+        RTCSessionDescription, register_default_interceptors,
     },
     rtp_transceiver::RtpSender,
 };
@@ -152,6 +153,8 @@ pub struct Session {
     pub handshake: SharedHandshake,
     /// Set when the session is going away (see video::Closing)
     pub closing: video::Closing,
+    /// What the browser's RTCP and the departing packets say about this viewer's link
+    pub link: SharedLink,
 }
 
 impl Session {
@@ -182,7 +185,7 @@ impl Session {
                     println!("no codec negotiated");
                 }
 
-                spawn_retransmission_report(Arc::clone(&self.pc), Arc::clone(&self.closing));
+                spawn_retransmission_report(Arc::clone(&self.link), Arc::clone(&self.closing));
 
                 for candidate in std::mem::take(&mut self.pending) {
                     let _ = self.pc.add_ice_candidate(candidate).await;
@@ -238,17 +241,9 @@ fn interceptors(
 /// How often each session prints its retransmission counts.
 const RETRANSMISSION_REPORT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// The retransmission line from the outbound streams' (NACKs received, packets retransmitted),
-/// cumulative since the session started.
-fn retransmission_line(streams: impl Iterator<Item = (u32, u64)>) -> String {
-    let (nacks, packets) =
-        streams.fold((0u64, 0u64), |(n, p), (sn, sp)| (n + u64::from(sn), p + sp));
-    format!("video: retransmission: {nacks} NACKs received, {packets} packets retransmitted")
-}
-
-/// Every [`RETRANSMISSION_REPORT_INTERVAL`] until the session is closing, prints what
-/// webrtc-rs's NACK responder did (from the connection's outbound RTP stats).
-fn spawn_retransmission_report(pc: Arc<dyn PeerConnection>, closing: video::Closing) {
+/// Every [`RETRANSMISSION_REPORT_INTERVAL`] until the session is closing, prints the link line
+/// (NACKs, resends, the latest receiver report; see `feedback`).
+fn spawn_retransmission_report(link: SharedLink, closing: video::Closing) {
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(RETRANSMISSION_REPORT_INTERVAL);
         ticks.tick().await;
@@ -257,17 +252,7 @@ fn spawn_retransmission_report(pc: Arc<dyn PeerConnection>, closing: video::Clos
             if closing.load(std::sync::atomic::Ordering::Relaxed) {
                 return;
             }
-            let report = pc
-                .get_stats(std::time::Instant::now(), StatsSelector::None)
-                .await;
-            println!(
-                "{}",
-                retransmission_line(
-                    report
-                        .outbound_rtp_streams()
-                        .map(|s| (s.nack_count, s.retransmitted_packets_sent))
-                )
-            );
+            println!("{}", feedback::link_line(&feedback::snapshot(&link)));
         }
     });
 }
@@ -341,11 +326,18 @@ async fn make_offer_with(
 
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(video_codec.clone(), RtpCodecKind::Video)?;
-    // Last in the chain: hands PLI/FIR to the session as track events
-    let registry = interceptors(&mut media_engine, nack)?.with(
-        Slot::from(FORWARDER_SLOT),
-        KeyframeRequestForwarder::default(),
-    );
+    // Last in the chain: hands PLI/FIR to the session as track events, recording the NACKs and
+    // receiver reports; on the wire side, the counter of new and resent packets
+    let link = SharedLink::default();
+    let registry = interceptors(&mut media_engine, nack)?
+        .with(
+            Slot::from(FORWARDER_SLOT),
+            KeyframeRequestForwarder::with_link(Arc::clone(&link)),
+        )
+        .with(
+            Slot::from(RESEND_COUNTER_SLOT),
+            ResendCounter::new(Arc::clone(&link)),
+        );
 
     let (connected_tx, connected_rx) = channel::<()>(1);
 
@@ -403,6 +395,7 @@ async fn make_offer_with(
         source,
         handshake,
         closing,
+        link,
     };
     Ok((offer_sdp, session))
 }
@@ -456,18 +449,6 @@ mod tests {
             "unset for this test"
         );
         assert!(!nack_disabled_for_test());
-    }
-
-    #[test]
-    fn test_retransmission_line_sums_the_streams() {
-        assert_eq!(
-            retransmission_line([(3, 5), (1, 2)].into_iter()),
-            "video: retransmission: 4 NACKs received, 7 packets retransmitted"
-        );
-        assert_eq!(
-            retransmission_line(std::iter::empty()),
-            "video: retransmission: 0 NACKs received, 0 packets retransmitted"
-        );
     }
 
     #[test]

@@ -185,7 +185,8 @@ pub async fn start_screen_source(
         describe(rate_control)
     );
     let warm = control.clone();
-    let request: RequestKeyframe = Arc::new(move || control.request_keyframe());
+    let request: RequestKeyframe =
+        Arc::new(move |reason| control.request_keyframe(crate::video::idr_reason(reason)));
     Ok((
         FrameSource::with_requester(frames, Some(request), level)
             .with_warm_up(Arc::new(move || warm.warm_up()))

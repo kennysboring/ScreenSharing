@@ -4,7 +4,88 @@
 //! Times are `Duration`s on one monotonic clock chosen by the caller (the capture clock for the
 //! screen source, time since start for the test source).
 
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// Why a frame is an IDR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdrCause {
+    /// The first frame
+    First,
+    /// The GOP ran out
+    Periodic,
+    /// A request, once the minimum interval allowed it
+    Requested,
+}
+
+/// Why someone asked for an IDR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdrReason {
+    /// A viewer's session subscribed (or receivers came back after an idle encoder)
+    Join,
+    /// A browser's PLI or FIR: it lost the picture
+    Viewer,
+    /// A session fell behind and dropped frames
+    Lag,
+}
+
+impl IdrReason {
+    const ALL: [IdrReason; 3] = [IdrReason::Join, IdrReason::Viewer, IdrReason::Lag];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            IdrReason::Join => "viewer joined",
+            IdrReason::Viewer => "viewer PLI/FIR",
+            IdrReason::Lag => "session fell behind",
+        }
+    }
+}
+
+/// The IDR requests waiting for an IDR, for one log line per IDR that serves them: when the
+/// first one came, and how many of each reason were merged into it. Real time (`Instant`), as
+/// the line reports wall-clock times.
+#[derive(Debug, Default)]
+pub struct IdrRequests {
+    first: Option<Instant>,
+    counts: [u32; 3],
+}
+
+impl IdrRequests {
+    pub fn record(&mut self, reason: IdrReason, at: Instant) {
+        self.first.get_or_insert(at);
+        self.counts[reason as usize] += 1;
+    }
+
+    /// An IDR was encoded at `at` (wall clock `wall`): the line for the requests it served, if
+    /// any, and they are cleared. No address or other identifying data.
+    pub fn served(&mut self, cause: IdrCause, at: Instant, wall: SystemTime) -> Option<String> {
+        let first = self.first.take()?;
+        let counts = std::mem::take(&mut self.counts);
+        let waited = at.saturating_duration_since(first);
+        let reasons: Vec<String> = IdrReason::ALL
+            .iter()
+            .zip(counts)
+            .filter(|(_, n)| *n > 0)
+            .map(|(reason, n)| format!("{} x{n}", reason.label()))
+            .collect();
+        let unix = |t: SystemTime| {
+            t.duration_since(UNIX_EPOCH)
+                .map_or(0.0, |d| d.as_secs_f64())
+        };
+        let requested = wall.checked_sub(waited).unwrap_or(wall);
+        let served_by = match cause {
+            IdrCause::First => "the first IDR",
+            IdrCause::Periodic => "a periodic IDR",
+            IdrCause::Requested => "a requested IDR",
+        };
+        Some(format!(
+            "keyframe: {} served by {served_by}: requested at {:.3}, encoded at {:.3} ({} ms later)",
+            reasons.join(", "),
+            unix(requested),
+            unix(wall),
+            waited.as_millis()
+        ))
+    }
+}
 
 pub struct IdrScheduler {
     gop: u32,
@@ -50,16 +131,27 @@ impl IdrScheduler {
     /// Decides the frame about to be encoded at `now`. Any IDR, periodic or requested, restarts
     /// the GOP count and satisfies a pending request.
     pub fn next_is_idr(&mut self, now: Duration) -> bool {
-        let idr = self.last_idr.is_none()
-            || self.since_idr >= self.gop
-            || self.request_ready_at().is_some_and(|ready| now >= ready);
-        if idr {
+        self.next_idr(now).is_some()
+    }
+
+    /// [`Self::next_is_idr`], saying why the frame is an IDR.
+    pub fn next_idr(&mut self, now: Duration) -> Option<IdrCause> {
+        let cause = if self.last_idr.is_none() {
+            Some(IdrCause::First)
+        } else if self.since_idr >= self.gop {
+            Some(IdrCause::Periodic)
+        } else if self.request_ready_at().is_some_and(|ready| now >= ready) {
+            Some(IdrCause::Requested)
+        } else {
+            None
+        };
+        if cause.is_some() {
             self.since_idr = 0;
             self.last_idr = Some(now);
             self.pending = false;
         }
         self.since_idr += 1;
-        idr
+        cause
     }
 }
 
@@ -85,6 +177,46 @@ mod tests {
                 scheduler.next_is_idr(start + FRAME * i)
             })
             .collect()
+    }
+
+    #[test]
+    fn test_next_idr_says_why() {
+        let mut s = IdrScheduler::new(3, Duration::from_secs(1));
+        assert_eq!(s.next_idr(Duration::ZERO), Some(IdrCause::First));
+        assert_eq!(s.next_idr(FRAME), None);
+        assert_eq!(s.next_idr(FRAME * 2), None);
+        assert_eq!(s.next_idr(FRAME * 3), Some(IdrCause::Periodic));
+        s.request();
+        // Within the minimum interval: waits
+        assert_eq!(s.next_idr(FRAME * 4), None);
+        assert_eq!(
+            s.next_idr(FRAME * 3 + Duration::from_secs(1)),
+            Some(IdrCause::Requested)
+        );
+    }
+
+    #[test]
+    fn test_idr_requests_line_merges_and_clears() {
+        let t0 = Instant::now();
+        let wall = UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut r = IdrRequests::default();
+        assert_eq!(
+            r.served(IdrCause::Periodic, t0, wall),
+            None,
+            "nothing asked"
+        );
+        r.record(IdrReason::Viewer, t0);
+        r.record(IdrReason::Viewer, t0 + Duration::from_millis(20));
+        r.record(IdrReason::Lag, t0 + Duration::from_millis(30));
+        let line = r
+            .served(IdrCause::Requested, t0 + Duration::from_millis(870), wall)
+            .expect("a line");
+        assert_eq!(
+            line,
+            "keyframe: viewer PLI/FIR x2, session fell behind x1 served by a requested IDR: \
+             requested at 999.130, encoded at 1000.000 (870 ms later)"
+        );
+        assert_eq!(r.served(IdrCause::Periodic, t0, wall), None, "cleared");
     }
 
     #[test]

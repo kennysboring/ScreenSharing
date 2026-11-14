@@ -14,7 +14,7 @@ use crate::{
     kernel,
     pacer::{FramePacer, KEEPALIVE},
     rate::{Mode, RateControl, is_filler},
-    schedule::IdrScheduler,
+    schedule::{IdrReason, IdrRequests, IdrScheduler},
     synthetic,
 };
 use cros_codecs::codec::h264::parser::{Pps, Sps};
@@ -591,7 +591,7 @@ impl Encoder {
 /// Returns once the encoder is open, or with the error that prevented opening it.
 pub fn spawn_test_source(
     config: Config,
-    keyframe_requests: mpsc::Receiver<()>,
+    keyframe_requests: mpsc::Receiver<IdrReason>,
     has_receivers: impl Fn() -> bool + Send + 'static,
     mut publish: impl FnMut(Nal, Duration) + Send + 'static,
 ) -> Result<thread::JoinHandle<()>, Error> {
@@ -619,13 +619,19 @@ pub fn spawn_test_source(
             let period = Duration::from_secs(1) / config.fps;
             let start = Instant::now();
             let mut next = start;
+            // For one log line per IDR that serves requests
+            let mut requests = IdrRequests::default();
             for index in 0u32.. {
-                // Requests from sessions that just subscribed (later also PLIs)
-                while keyframe_requests.try_recv().is_ok() {
+                // Requests from the sessions: subscribing, PLI/FIR, falling behind
+                while let Ok(reason) = keyframe_requests.try_recv() {
+                    requests.record(reason, Instant::now());
                     pacer.request_keyframe();
                 }
                 let was_idle = pacer.is_idle();
                 pacer.set_receivers(has_receivers());
+                if was_idle && !pacer.is_idle() {
+                    requests.record(IdrReason::Join, Instant::now());
+                }
                 if pacer.is_idle() != was_idle {
                     eprintln!(
                         "vaapi: {}",
@@ -646,6 +652,12 @@ pub fn spawn_test_source(
                         return Ok(());
                     };
                     let nals = encoder.encode(index, frame.idr)?;
+                    if let Some(cause) = frame.idr_cause
+                        && let Some(line) =
+                            requests.served(cause, Instant::now(), std::time::SystemTime::now())
+                    {
+                        eprintln!("vaapi: {line}");
+                    }
                     nals.into_iter().for_each(|nal| publish(nal, frame.pts));
                     Ok::<(), Error>(())
                 })();

@@ -504,7 +504,7 @@ async fn run() -> Result<(), String> {
             }
             tokio::time::sleep_until((start + from).into()).await;
             eprintln!("probe: viewer subscribes");
-            control.request_keyframe();
+            control.request_keyframe(vaapi_encoder::schedule::IdrReason::Join);
             tokio::time::sleep_until((start + to).into()).await;
             eprintln!("probe: viewer leaves");
         });

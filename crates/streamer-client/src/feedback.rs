@@ -1,0 +1,376 @@
+//! What one viewer's link is doing, from the sender's side: the browser's NACKs and receiver
+//! reports (read by the keyframe forwarder, see `keyframe`), and the packets that actually left,
+//! new or resent (counted by [`ResendCounter`] on the wire side of the NACK responder).
+//!
+//! webrtc-rs does not provide these: its RTCP stats hook is never called (rtc 0.21.1), and it
+//! counts retransmissions only on an RTX stream, while its NACK responder resends on the
+//! original one. Nothing here holds an address.
+
+use rtc::{
+    interceptor::{Interceptor, Packet, StreamInfo, TaggedPacket},
+    rtcp::{
+        self, receiver_report::ReceiverReport,
+        transport_feedbacks::transport_layer_nack::TransportLayerNack,
+    },
+    sansio::Protocol,
+    shared::error::Error,
+};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+/// Interceptor slot of [`ResendCounter`]: below the NACK responder (4_000), so it sees the
+/// retransmissions, and the sender reports (11_000), on their way out. Slot 3_000 (the library's
+/// pacer) is not used.
+pub const RESEND_COUNTER_SLOT: usize = 3_500;
+
+/// RTP clock rate of the video (H.264), for the receiver reports' jitter.
+const VIDEO_CLOCK_RATE: u32 = 90_000;
+
+/// A receiver report's view of the link, when it came.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReportSample {
+    pub at: Instant,
+    /// Lost since the previous report, 0..=1 (as the receiver counts: retransmissions can make
+    /// it read low, and reordering high)
+    pub fraction_lost: f64,
+    pub jitter: Duration,
+    /// From the report's echo of our last sender report; `None` before the browser got one
+    pub rtt: Option<Duration>,
+}
+
+/// Cumulative counts for one session since it started.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct LinkCounters {
+    /// NACK messages received
+    pub nacks: u64,
+    /// Packets those NACKs asked for
+    pub packets_asked: u64,
+    /// New RTP packets that left
+    pub packets_sent: u64,
+    /// Retransmissions that left
+    pub packets_resent: u64,
+    pub bytes_resent: u64,
+    pub last_report: Option<ReportSample>,
+}
+
+/// Shared by the session's interceptors and the session. Locked only to copy or bump numbers.
+pub type SharedLink = Arc<Mutex<LinkCounters>>;
+
+/// Runs `f` on the counters; a poisoned lock (a panic elsewhere) only loses the update.
+fn update(link: &SharedLink, f: impl FnOnce(&mut LinkCounters)) {
+    if let Ok(mut counters) = link.lock() {
+        f(&mut counters);
+    }
+}
+
+/// A copy of the counters now.
+pub fn snapshot(link: &SharedLink) -> LinkCounters {
+    link.lock().map(|c| *c).unwrap_or_default()
+}
+
+/// How many packets a NACK asks for: each pair names one packet and up to 16 after it.
+pub fn packets_asked(nack: &TransportLayerNack) -> u64 {
+    nack.nacks
+        .iter()
+        .map(|pair| 1 + u64::from(pair.lost_packets.count_ones()))
+        .sum()
+}
+
+/// The middle 32 bits of the NTP time of `t`, the unit of a report's LSR (1/65536 s).
+pub fn ntp_middle(t: SystemTime) -> u32 {
+    let since_unix = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+    // NTP counts from 1900: 2_208_988_800 s before the Unix epoch
+    let seconds = since_unix.as_secs() + 2_208_988_800;
+    let fraction = (u64::from(since_unix.subsec_nanos()) << 32) / 1_000_000_000;
+    let ntp = (seconds << 32) | fraction;
+    (ntp >> 16) as u32
+}
+
+/// RTT from a reception report (RFC 3550 6.4.1): now − LSR − DLSR, all in 1/65536 s. `None`
+/// without a sender report to echo (LSR 0), or if the result is negative or over a minute
+/// (clock trouble rather than a path).
+pub fn rtt(now_middle: u32, last_sender_report: u32, delay: u32) -> Option<Duration> {
+    if last_sender_report == 0 {
+        return None;
+    }
+    let units = now_middle
+        .wrapping_sub(last_sender_report)
+        .wrapping_sub(delay);
+    if units > 60 * 65_536 {
+        return None;
+    }
+    Some(Duration::from_secs_f64(f64::from(units) / 65_536.0))
+}
+
+/// A receiver report's jitter (RTP timestamp units) as time.
+pub fn jitter(units: u32) -> Duration {
+    Duration::from_secs_f64(f64::from(units) / f64::from(VIDEO_CLOCK_RATE))
+}
+
+/// Takes what the RTCP in `packets` says about the link: NACKs and receiver reports. The
+/// sender report times are the wall clock, as webrtc-rs's sender reports use (`now` for when).
+pub fn record_rtcp(link: &SharedLink, packets: &[Box<dyn rtcp::Packet>], now: Instant) {
+    for packet in packets {
+        let packet = packet.as_any();
+        if let Some(nack) = packet.downcast_ref::<TransportLayerNack>() {
+            let asked = packets_asked(nack);
+            update(link, |c| {
+                c.nacks += 1;
+                c.packets_asked += asked;
+            });
+        } else if let Some(report) = packet.downcast_ref::<ReceiverReport>()
+            // One outbound stream per session: its block is the only one
+            && let Some(block) = report.reports.first()
+        {
+            let sample = ReportSample {
+                at: now,
+                fraction_lost: f64::from(block.fraction_lost) / 256.0,
+                jitter: jitter(block.jitter),
+                rtt: rtt(
+                    ntp_middle(SystemTime::now()),
+                    block.last_sender_report,
+                    block.delay,
+                ),
+            };
+            update(link, |c| c.last_report = Some(sample));
+        }
+    }
+}
+
+/// Counts the RTP packets that leave, telling new ones from retransmissions by sequence number
+/// (a packet not newer than the newest sent is a resend). Passes everything through.
+pub struct ResendCounter {
+    link: SharedLink,
+    newest: HashMap<u32, u16>,
+    read_queue: VecDeque<TaggedPacket>,
+    write_queue: VecDeque<TaggedPacket>,
+}
+
+impl ResendCounter {
+    pub fn new(link: SharedLink) -> Self {
+        Self {
+            link,
+            newest: HashMap::new(),
+            read_queue: VecDeque::new(),
+            write_queue: VecDeque::new(),
+        }
+    }
+}
+
+/// Whether `seq` is after `newest`, with wraparound (RFC 3550 A.1).
+fn is_newer(seq: u16, newest: u16) -> bool {
+    let ahead = seq.wrapping_sub(newest);
+    ahead != 0 && ahead < 0x8000
+}
+
+impl Protocol<TaggedPacket, TaggedPacket, ()> for ResendCounter {
+    type Rout = TaggedPacket;
+    type Wout = TaggedPacket;
+    type Eout = ();
+    type Error = Error;
+    type Time = Instant;
+
+    fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        self.read_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_read(&mut self) -> Option<Self::Rout> {
+        self.read_queue.pop_front()
+    }
+
+    fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
+        if let Packet::Rtp(packet) = &msg.message.packet {
+            let seq = packet.header.sequence_number;
+            let newest = self.newest.get(&packet.header.ssrc).copied();
+            if newest.is_none_or(|newest| is_newer(seq, newest)) {
+                self.newest.insert(packet.header.ssrc, seq);
+                update(&self.link, |c| c.packets_sent += 1);
+            } else {
+                let bytes = packet.payload.len() as u64;
+                update(&self.link, |c| {
+                    c.packets_resent += 1;
+                    c.bytes_resent += bytes;
+                });
+            }
+        }
+        self.write_queue.push_back(msg);
+        Ok(())
+    }
+
+    fn poll_write(&mut self) -> Option<Self::Wout> {
+        self.write_queue.pop_front()
+    }
+}
+
+impl Interceptor for ResendCounter {
+    fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+    fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+    fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+}
+
+/// The session's link line: cumulative NACK and resend counts, and the latest receiver report.
+pub fn link_line(c: &LinkCounters) -> String {
+    let report = match c.last_report {
+        Some(r) => format!(
+            "RR loss {:.1}%, jitter {:.1} ms, RTT {}",
+            r.fraction_lost * 100.0,
+            r.jitter.as_secs_f64() * 1000.0,
+            r.rtt
+                .map_or("-".to_owned(), |rtt| format!("{} ms", rtt.as_millis()))
+        ),
+        None => "RR none yet".to_owned(),
+    };
+    format!(
+        "video: retransmission: {} NACKs ({} packets asked), {} resent ({} KB) of {} sent | {report}",
+        c.nacks,
+        c.packets_asked,
+        c.packets_resent,
+        c.bytes_resent / 1000,
+        c.packets_sent
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rtc::{
+        interceptor::AttributedPacket,
+        rtcp::{
+            reception_report::ReceptionReport, transport_feedbacks::transport_layer_nack::NackPair,
+        },
+        rtp,
+    };
+
+    fn nack(pairs: &[(u16, u16)]) -> Box<dyn rtcp::Packet> {
+        Box::new(TransportLayerNack {
+            sender_ssrc: 1,
+            media_ssrc: 2,
+            nacks: pairs
+                .iter()
+                .map(|&(packet_id, lost_packets)| NackPair {
+                    packet_id,
+                    lost_packets,
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn test_packets_asked_counts_the_pair_and_its_bitmap() {
+        let packet = nack(&[(100, 0), (200, 0b101)]);
+        let nack = packet
+            .as_any()
+            .downcast_ref::<TransportLayerNack>()
+            .unwrap();
+        assert_eq!(packets_asked(nack), 1 + 3);
+    }
+
+    #[test]
+    fn test_rtt_is_now_minus_lsr_minus_dlsr() {
+        // 0.5 s since our sender report, 0.4 s of it held by the browser: 100 ms on the path
+        let lsr = 1_000_000;
+        let now = lsr + 65_536 / 2;
+        let dlsr = 65_536 * 4 / 10;
+        let rtt = rtt(now, lsr, dlsr).expect("an RTT");
+        assert!((rtt.as_secs_f64() - 0.1).abs() < 0.001, "{rtt:?}");
+        assert_eq!(super::rtt(now, 0, dlsr), None, "no sender report echoed");
+        assert_eq!(super::rtt(lsr, lsr, dlsr), None, "negative");
+    }
+
+    #[test]
+    fn test_ntp_middle_is_the_ntp_seconds_low_half_and_fraction_high_half() {
+        let t = UNIX_EPOCH + Duration::from_millis(1_500);
+        // NTP seconds 2_208_988_801, fraction 0.5
+        let expected = ((2_208_988_801u64 & 0xffff) << 16) as u32 | 0x8000;
+        assert_eq!(ntp_middle(t), expected);
+    }
+
+    #[test]
+    fn test_jitter_is_in_90_khz_units() {
+        assert_eq!(jitter(900), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn test_record_rtcp_counts_nacks_and_keeps_the_last_report() {
+        let link = SharedLink::default();
+        let report = Box::new(ReceiverReport {
+            ssrc: 1,
+            reports: vec![ReceptionReport {
+                ssrc: 2,
+                fraction_lost: 64,
+                jitter: 450,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let now = Instant::now();
+        record_rtcp(&link, &[report, nack(&[(5, 1)])], now);
+        let c = snapshot(&link);
+        assert_eq!((c.nacks, c.packets_asked), (1, 2));
+        let r = c.last_report.expect("a report");
+        assert_eq!(r.at, now);
+        assert!((r.fraction_lost - 0.25).abs() < 1e-9);
+        assert_eq!(r.jitter, Duration::from_millis(5));
+        assert_eq!(r.rtt, None, "the report echoes no sender report");
+    }
+
+    fn rtp_packet(seq: u16, payload: usize) -> TaggedPacket {
+        let mut packet = rtp::Packet::default();
+        packet.header.ssrc = 7;
+        packet.header.sequence_number = seq;
+        packet.payload = vec![0u8; payload].into();
+        TaggedPacket {
+            now: Instant::now(),
+            transport: Default::default(),
+            message: AttributedPacket::from(Packet::Rtp(packet)),
+        }
+    }
+
+    #[test]
+    fn test_resend_counter_tells_resends_by_sequence_number() {
+        let link = SharedLink::default();
+        let mut counter = ResendCounter::new(Arc::clone(&link));
+        // New packets across the wraparound, then two resends of older ones
+        for seq in [65_534, 65_535, 0, 1] {
+            counter.handle_write(rtp_packet(seq, 1000)).unwrap();
+        }
+        counter.handle_write(rtp_packet(65_535, 1200)).unwrap();
+        counter.handle_write(rtp_packet(1, 800)).unwrap();
+        let c = snapshot(&link);
+        assert_eq!(
+            (c.packets_sent, c.packets_resent, c.bytes_resent),
+            (4, 2, 2000)
+        );
+        // Everything goes on
+        assert_eq!(std::iter::from_fn(|| counter.poll_write()).count(), 6);
+    }
+
+    #[test]
+    fn test_link_line() {
+        let mut c = LinkCounters {
+            nacks: 3,
+            packets_asked: 7,
+            packets_sent: 1000,
+            packets_resent: 6,
+            bytes_resent: 7_200,
+            last_report: None,
+        };
+        assert_eq!(
+            link_line(&c),
+            "video: retransmission: 3 NACKs (7 packets asked), 6 resent (7 KB) of 1000 sent \
+             | RR none yet"
+        );
+        c.last_report = Some(ReportSample {
+            at: Instant::now(),
+            fraction_lost: 0.0125,
+            jitter: Duration::from_micros(4_300),
+            rtt: Some(Duration::from_millis(103)),
+        });
+        assert!(link_line(&c).ends_with("| RR loss 1.2%, jitter 4.3 ms, RTT 103 ms"));
+    }
+}

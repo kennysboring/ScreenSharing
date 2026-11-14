@@ -23,7 +23,7 @@
 //! Pure logic: `now`, the capture pts and the scheduler use one monotonic clock chosen by the
 //! caller (for PipeWire, CLOCK_MONOTONIC: `spa_meta_header.pts` is on it).
 
-use crate::schedule::IdrScheduler;
+use crate::schedule::{IdrCause, IdrScheduler};
 use std::time::Duration;
 
 /// One 90 kHz RTP tick (11 111.1 ns), rounded up: pts this far apart give different RTP
@@ -47,6 +47,8 @@ pub enum Reason {
 pub struct Encode {
     pub pts: Duration,
     pub idr: bool,
+    /// Why it is an IDR (`None` when it is not)
+    pub idr_cause: Option<IdrCause>,
     pub reason: Reason,
 }
 
@@ -163,9 +165,11 @@ impl FramePacer {
         };
         self.last_encode = Some(now);
         self.last_pts = Some(pts);
+        let idr_cause = self.idrs.next_idr(now);
         Some(Encode {
             pts,
-            idr: self.idrs.next_is_idr(now),
+            idr: idr_cause.is_some(),
+            idr_cause,
             reason,
         })
     }
@@ -425,6 +429,8 @@ mod tests {
             Encode {
                 pts: now,
                 idr: true,
+                // The GOP counts frames, few since the last IDR: the request's IDR
+                idr_cause: Some(crate::schedule::IdrCause::Requested),
                 reason: Reason::Resume
             }
         );
