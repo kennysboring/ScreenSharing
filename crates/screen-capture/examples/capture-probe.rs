@@ -7,6 +7,12 @@
 //!      [--rate-control cqp|cbr|vbr] [--bitrate BPS]
 //!      [--rate-steps BPS[,BPS...] [--step-seconds N]]]
 //!
+//! Every mode but `--verify-h264` opens the portal and uses the GPU (the VPP; `--encode` and
+//! `--idle-sweep` also the VCE): it refuses unless the kernel is 6.18 LTS and
+//! `SCREENSHARING_GPU_RUN=1` is set, which only the scripts written for GPU runs do (see
+//! `vaapi_encoder::kernel::gpu_run_allowed`). `--check-args` reads the arguments, says what
+//! the run would do, and exits before the portal or the GPU.
+//!
 //! `--encode` (3c) submits frames to the VCE: run it only on 6.18 LTS with your work saved. It
 //! simulates one viewer between FROM and TO seconds (default 3-20): idle before and after, an
 //! IDR when it joins, a 30 fps cap and 1 s keepalives while it watches. MS milliseconds before
@@ -87,6 +93,8 @@ struct Args {
     pts_gaps: bool,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     idle_sweep: bool,
+    /// Only read the arguments
+    check_args: bool,
 }
 
 fn positive(value: Option<String>, what: &str) -> Result<u64, String> {
@@ -106,7 +114,7 @@ fn diagnostics_only(flag: &str) -> Result<(), String> {
     }
 }
 
-fn parse_args() -> Result<Args, String> {
+fn parse_args(command_line: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
         seconds: 30,
         dump_frame: None,
@@ -125,13 +133,15 @@ fn parse_args() -> Result<Args, String> {
         frames_csv: None,
         pts_gaps: false,
         idle_sweep: false,
+        check_args: false,
     };
     let mut mode: Option<String> = None;
     let mut bitrate: u32 = 4_000_000;
-    let mut it = std::env::args().skip(1);
+    let mut it = command_line.into_iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--seconds" => args.seconds = positive(it.next(), "--seconds")?,
+            "--check-args" => args.check_args = true,
             "--dump-frame" => {
                 args.dump_frame = Some(it.next().ok_or("--dump-frame needs a file path")?.into());
             }
@@ -419,8 +429,70 @@ fn verify_h264(
     Ok(())
 }
 
+/// What the run would do, for `--check-args`.
+fn describe_run(args: &Args) -> String {
+    #[cfg(feature = "diagnostics")]
+    if args.verify_h264.is_some() {
+        return "verify an .h264 file on the CPU (no portal, no GPU)".to_owned();
+    }
+    #[cfg(feature = "diagnostics")]
+    if args.idle_sweep {
+        return "idle sweep: encode synthetic frames on the VCE (no portal)".to_owned();
+    }
+    let mut what = format!(
+        "capture the screen for {} s through the portal (VPP on the GPU)",
+        args.seconds
+    );
+    if args.encode.is_some() {
+        let (from, to) = args.viewer;
+        what += &format!(
+            ", encode on the VCE ({:?}) for a viewer from {} to {} s",
+            args.rate_control,
+            from.as_secs(),
+            to.as_secs()
+        );
+        if !args.rate_steps.is_empty() {
+            let steps: Vec<String> = args
+                .rate_steps
+                .iter()
+                .map(|b| format!("{}k", b / 1000))
+                .collect();
+            what += &format!(
+                ", rate steps {} every {} s",
+                steps.join(", "),
+                args.step_every.as_secs()
+            );
+        }
+    }
+    what
+}
+
+/// Whether the run needs the GPU (and so the gate): every mode but the CPU verification.
+fn uses_gpu(args: &Args) -> bool {
+    #[cfg(feature = "diagnostics")]
+    if args.verify_h264.is_some() {
+        return false;
+    }
+    let _ = args;
+    true
+}
+
 async fn run() -> Result<(), String> {
-    let args = parse_args()?;
+    let args = parse_args(std::env::args().skip(1))?;
+    if args.check_args {
+        eprintln!(
+            "capture-probe: arguments ok; the run would {}",
+            describe_run(&args)
+        );
+        if uses_gpu(&args) {
+            eprintln!(
+                "capture-probe: it needs kernel {}x and {}=1",
+                kernel::SAFE_KERNEL_PREFIX,
+                kernel::GPU_RUN_ENV
+            );
+        }
+        return Ok(());
+    }
     #[cfg(feature = "diagnostics")]
     if let Some(file) = &args.verify_h264 {
         return verify_h264(
@@ -429,14 +501,9 @@ async fn run() -> Result<(), String> {
             args.frames_csv.as_deref(),
         );
     }
-    // Same lock as the encoder: this machine's GPU only runs this work on 6.18 LTS
+    // Every mode from here on uses the GPU: 6.18 LTS, and only from a script made for it
     let release = kernel::running_release().map_err(|e| format!("kernel release: {e}"))?;
-    if !kernel::encode_allowed(&release) {
-        return Err(format!(
-            "kernel {release}: only run on {}x (LTS)",
-            kernel::SAFE_KERNEL_PREFIX
-        ));
-    }
+    kernel::gpu_run_allowed(&release, std::env::var_os(kernel::GPU_RUN_ENV).as_deref())?;
     #[cfg(feature = "diagnostics")]
     if args.idle_sweep {
         return idle_sweep();
@@ -804,5 +871,72 @@ async fn main() -> ExitCode {
             eprintln!("capture-probe: {e}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Argument checks only: these tests never call `run`, so nothing opens the portal or
+    //! touches the GPU.
+    use super::*;
+
+    fn parse(line: &str) -> Result<Args, String> {
+        parse_args(line.split_whitespace().map(str::to_owned))
+    }
+
+    fn refused(line: &str) -> String {
+        match parse(line) {
+            Ok(_) => panic!("accepted: {line}"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn test_check_args_is_read() {
+        let args = parse("--check-args --encode /tmp/x.h264 --rate-control vbr --bitrate 4000000")
+            .expect("valid");
+        assert!(args.check_args);
+        assert!(uses_gpu(&args));
+        let what = describe_run(&args);
+        assert!(what.contains("encode on the VCE"), "{what}");
+    }
+
+    #[test]
+    fn test_the_rate_steps_script_line_is_valid() {
+        // The exact arguments of ~/screensharing-netem/probe-rate-steps.sh
+        let args = parse(
+            "--encode /tmp/x.h264 --viewer 3-45 --seconds 48 --rate-control vbr --bitrate \
+             4000000 --rate-steps 1M,4M,1M,4M,2M,4M --step-seconds 5",
+        )
+        .expect("valid");
+        assert_eq!(
+            args.rate_steps,
+            [
+                1_000_000, 4_000_000, 1_000_000, 4_000_000, 2_000_000, 4_000_000
+            ]
+        );
+        assert!(describe_run(&args).contains("rate steps 1000k, 4000k"));
+    }
+
+    #[test]
+    fn test_rate_steps_are_refused_where_they_cannot_work() {
+        let cqp = refused("--encode /tmp/x.h264 --rate-steps 1M");
+        assert!(cqp.contains("cbr or vbr"), "{cqp}");
+        let no_encode = refused("--rate-control vbr --rate-steps 1M");
+        assert!(no_encode.contains("needs --encode"), "{no_encode}");
+        let too_late =
+            refused("--encode /tmp/x.h264 --rate-control vbr --viewer 3-10 --rate-steps 1M,2M");
+        assert!(too_late.contains("widen --viewer"), "{too_late}");
+        let bad = refused("--bitrate 4M");
+        assert!(bad.contains("--bitrate"), "{bad}");
+    }
+
+    #[test]
+    fn test_gpu_modes_need_the_gate() {
+        // Nothing but the CPU verification avoids the gate; the gate itself is tested in
+        // vaapi_encoder::kernel
+        let capture_only = parse("--seconds 5").expect("valid");
+        assert!(uses_gpu(&capture_only));
+        assert!(kernel::gpu_run_allowed("6.18.60-1-lts", None).is_err());
     }
 }

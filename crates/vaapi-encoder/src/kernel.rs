@@ -9,6 +9,30 @@ pub fn encode_allowed(release: &str) -> bool {
     release.trim().starts_with(SAFE_KERNEL_PREFIX)
 }
 
+/// Environment variable a GPU run must carry, set to `1`: only the scripts written for it set
+/// it (~/screensharing-netem/probe-rate-steps.sh and the scenario scripts), after their own
+/// kernel check. A program run by hand without it refuses before the portal or the GPU.
+pub const GPU_RUN_ENV: &str = "SCREENSHARING_GPU_RUN";
+
+/// Whether a run may open the portal and use the GPU: the kernel first (6.18 LTS), then
+/// [`GPU_RUN_ENV`] set to `1` (`value` is its value, if any). The error says what is missing.
+pub fn gpu_run_allowed(release: &str, value: Option<&std::ffi::OsStr>) -> Result<(), String> {
+    if !encode_allowed(release) {
+        return Err(format!(
+            "kernel {}: GPU work only runs on {SAFE_KERNEL_PREFIX}x (LTS)",
+            release.trim()
+        ));
+    }
+    if value.and_then(|v| v.to_str()) != Some("1") {
+        return Err(format!(
+            "{GPU_RUN_ENV}=1 is not set: GPU runs go through the scripts that set it \
+             (~/screensharing-netem/probe-rate-steps.sh, the scenario scripts); nothing was \
+             opened. Use --check-args to check the arguments alone"
+        ));
+    }
+    Ok(())
+}
+
 /// Release string of the running kernel.
 pub fn running_release() -> std::io::Result<String> {
     Ok(std::fs::read_to_string("/proc/sys/kernel/osrelease")?
@@ -19,6 +43,25 @@ pub fn running_release() -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_gpu_run_needs_the_kernel_then_the_variable() {
+        use std::ffi::OsStr;
+        let one = Some(OsStr::new("1"));
+        assert!(gpu_run_allowed("6.18.60-1-lts", one).is_ok());
+        // The kernel is checked first, whatever the variable says
+        let e = gpu_run_allowed("7.2.11-arch1-1", one).unwrap_err();
+        assert!(e.starts_with("kernel 7.2.11-arch1-1:"), "{e}");
+        for value in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("yes")),
+        ] {
+            let e = gpu_run_allowed("6.18.60-1-lts", value).unwrap_err();
+            assert!(e.starts_with("SCREENSHARING_GPU_RUN=1 is not set"), "{e}");
+        }
+    }
 
     #[test]
     fn test_encode_allowed_only_on_6_18() {
