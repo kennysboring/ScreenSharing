@@ -2,7 +2,10 @@ mod feedback;
 mod handshake;
 mod keyframe;
 mod panel;
+// Pure and tested; the serve loop feeds it in the next stage (7a step 3)
 mod peer;
+#[cfg_attr(not(test), allow(dead_code))]
+mod rate_adapt;
 mod rtp;
 #[cfg(feature = "screen")]
 mod screen;
