@@ -47,6 +47,7 @@ use std::{
 };
 use vaapi_encoder::{
     Nal,
+    bitstream::{PIC_INIT_QP, nal_type, slice_qp},
     libva::{self, Display, Image, Surface, UsageHint, VAImageFormat},
     pacer::{FramePacer, KEEPALIVE, Reason},
     rate::RateControl,
@@ -268,6 +269,13 @@ struct EncodeStats {
     max_time: Duration,
     /// The first encode's time (warm-up encodes are not counted)
     first_time: Option<Duration>,
+    /// QP of each frame's first slice (see `vaapi_encoder::bitstream::slice_qp`): sum, count,
+    /// highest
+    qp_sum: u64,
+    qp_frames: u64,
+    qp_max: Option<u8>,
+    /// Frames that were due but not encoded (the sessions' queues were full)
+    skipped: u64,
 }
 
 impl EncodeStats {
@@ -278,6 +286,56 @@ impl EncodeStats {
             0.0
         }
     }
+
+    fn p_avg_kb(&self) -> f64 {
+        let p_frames = self.frames - self.idrs;
+        if p_frames > 0 {
+            (self.bytes - self.idr_bytes) as f64 / p_frames as f64 / 1000.0
+        } else {
+            0.0
+        }
+    }
+
+    /// `QP avg 41.8, max 42`, or `QP -` without a QP read.
+    fn qp(&self) -> String {
+        match self.qp_max {
+            Some(max) if self.qp_frames > 0 => format!(
+                "QP avg {:.1}, max {max}",
+                self.qp_sum as f64 / self.qp_frames as f64
+            ),
+            _ => "QP -".to_owned(),
+        }
+    }
+
+    fn add_frame(
+        &mut self,
+        idr: bool,
+        keepalive: bool,
+        bytes: usize,
+        time: Duration,
+        qp: Option<u8>,
+    ) {
+        self.frames += 1;
+        self.idrs += u64::from(idr);
+        self.keepalives += u64::from(keepalive);
+        self.bytes += bytes as u64;
+        self.idr_bytes += if idr { bytes as u64 } else { 0 };
+        self.time += time;
+        self.max_time = self.max_time.max(time);
+        self.first_time.get_or_insert(time);
+        if let Some(qp) = qp {
+            self.qp_sum += u64::from(qp);
+            self.qp_frames += 1;
+            self.qp_max = Some(self.qp_max.map_or(qp, |max| max.max(qp)));
+        }
+    }
+}
+
+/// The QP of an encoded frame: its first slice's (see `vaapi_encoder::bitstream::slice_qp`).
+fn frame_qp(nals: &[Nal]) -> Option<u8> {
+    nals.iter()
+        .find(|n| matches!(nal_type(&n.data), Some(1 | 5)))
+        .and_then(|n| slice_qp(&n.data, PIC_INIT_QP))
 }
 
 #[derive(Default)]
@@ -308,6 +366,10 @@ struct Stats {
     pts_unusable: u64,
     window_encode: EncodeStats,
     total_encode: EncodeStats,
+    /// The encodes of the current second, for the per-second line (when the statistics
+    /// interval is longer than a second)
+    second_encode: EncodeStats,
+    second_start: Option<Instant>,
     /// Header pts of the last converted frame, to measure the interval between frames. A long
     /// interval is a hole in the capture (no frame reached us) only with a compositor that
     /// delivers at a steady rate, as KWin does (60 fps even on a still screen). One that only
@@ -430,6 +492,9 @@ struct PatternCapture {
     window_reads: u32,
     errors: u64,
 }
+
+/// The per-second encoder line's interval.
+const SECOND: Duration = Duration::from_secs(1);
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -912,15 +977,19 @@ impl State {
         }
         encoding.index = encoding.index.wrapping_add(1);
         let bytes: usize = nals.iter().map(|n| n.data.len()).sum();
-        for s in [&mut stats.window_encode, &mut stats.total_encode] {
-            s.frames += 1;
-            s.idrs += u64::from(frame.idr);
-            s.keepalives += u64::from(frame.reason == Reason::Keepalive);
-            s.bytes += bytes as u64;
-            s.idr_bytes += if frame.idr { bytes as u64 } else { 0 };
-            s.time += time;
-            s.max_time = s.max_time.max(time);
-            s.first_time.get_or_insert(time);
+        let qp = frame_qp(&nals);
+        for s in [
+            &mut stats.window_encode,
+            &mut stats.total_encode,
+            &mut stats.second_encode,
+        ] {
+            s.add_frame(
+                frame.idr,
+                frame.reason == Reason::Keepalive,
+                bytes,
+                time,
+                qp,
+            );
         }
         for nal in nals {
             (encoding.options.publish)(nal, frame.pts);
@@ -1124,6 +1193,32 @@ impl State {
         }
     }
 
+    /// The encoder's last second, when the statistics interval is longer (the streamer's 10 s):
+    /// frames, IDRs, skips, rate, P and IDR sizes, QP. Nothing while nothing was due.
+    fn report_second(&mut self) {
+        let now = Instant::now();
+        let s = &mut self.stats;
+        let elapsed = s.second_start.replace(now).map(|t| now - t);
+        let e = std::mem::take(&mut s.second_encode);
+        let Some(elapsed) = elapsed else {
+            return;
+        };
+        if self.encoding.is_none() || (e.frames == 0 && e.skipped == 0) {
+            return;
+        }
+        eprintln!(
+            "capture: second: {} frames ({} IDR, {} skipped), {:.0} kbit/s | P avg {:.1} KB, IDR \
+             avg {:.1} KB | {}",
+            e.frames,
+            e.idrs,
+            e.skipped,
+            e.bytes as f64 * 8.0 / 1000.0 / elapsed.as_secs_f64(),
+            e.p_avg_kb(),
+            e.idr_avg_kb(),
+            e.qp()
+        );
+    }
+
     /// One line of statistics for the last interval; resets the interval.
     fn report(&mut self) {
         let now = Instant::now();
@@ -1177,10 +1272,11 @@ impl State {
             } else {
                 0.0
             };
+            // The P size, QP and skips go last: older readers of this line stop before them
             eprintln!(
                 "capture:   encode: {} frames ({} IDR, avg {:.1} KB, {} keepalive), avg \
                  {encode_avg:.2} ms, max {:.2} ms, {:.0} kbit/s, {} | pts lag avg {lag_avg:.2} \
-                 ms, max {:.2} ms, unusable {}",
+                 ms, max {:.2} ms, unusable {} | P avg {:.1} KB, {}, skipped {}",
                 e.frames,
                 e.idrs,
                 e.idr_avg_kb(),
@@ -1193,7 +1289,10 @@ impl State {
                     "active"
                 },
                 ms(s.window_pts_lag_max),
-                s.pts_unusable
+                s.pts_unusable,
+                e.p_avg_kb(),
+                e.qp(),
+                e.skipped
             );
         }
         s.reset_window();
@@ -1345,7 +1444,7 @@ impl State {
             eprintln!(
                 "capture: total encoded {} frames ({} IDR, avg {:.1} KB, {} keepalive), {} bytes, \
                  first encode {:.2} ms, max {:.2} ms, filler NALs dropped {filler}, pts unusable \
-                 {}",
+                 {} | P avg {:.1} KB, {}, skipped {}",
                 e.frames,
                 e.idrs,
                 e.idr_avg_kb(),
@@ -1353,7 +1452,10 @@ impl State {
                 e.bytes,
                 e.first_time.map_or(0.0, ms),
                 ms(e.max_time),
-                s.pts_unusable
+                s.pts_unusable,
+                e.p_avg_kb(),
+                e.qp(),
+                e.skipped
             );
         }
         #[cfg(feature = "diagnostics")]
@@ -1714,6 +1816,18 @@ fn run(
         .update_timer(Some(options.stats_interval), Some(options.stats_interval))
         .into_sync_result()
         .map_err(|e| failed("PipeWire timer", &e))?;
+    // With a statistics line less often than every second, the encoder also gets one a second
+    let second_timer = (options.stats_interval > SECOND).then(|| {
+        let state = Rc::clone(&state);
+        mainloop
+            .loop_()
+            .add_timer(move |_| state.borrow_mut().report_second())
+    });
+    if let Some(t) = &second_timer {
+        t.update_timer(Some(SECOND), Some(SECOND))
+            .into_sync_result()
+            .map_err(|e| failed("PipeWire timer", &e))?;
+    }
 
     stream
         .connect(

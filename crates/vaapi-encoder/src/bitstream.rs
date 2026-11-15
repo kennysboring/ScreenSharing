@@ -213,6 +213,143 @@ pub fn nal_type(nal: &[u8]) -> Option<u8> {
     nal.first().map(|b| b & 0x1f)
 }
 
+/// pic_init_qp of the PPS [`build_headers`] makes (and Mesa writes, byte for byte): the base of
+/// every slice's QP.
+pub const PIC_INIT_QP: i32 = QP as i32;
+
+/// The first `max` bytes of a NAL's payload as RBSP: emulation prevention bytes (the 03 after
+/// two zero bytes) removed.
+fn rbsp(nal: &[u8], max: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(max.min(nal.len()));
+    let mut zeros = 0;
+    for &byte in nal {
+        if out.len() >= max {
+            break;
+        }
+        if zeros >= 2 && byte == 3 {
+            zeros = 0;
+            continue;
+        }
+        zeros = if byte == 0 { zeros + 1 } else { 0 };
+        out.push(byte);
+    }
+    out
+}
+
+/// Reads bits MSB first; `None` past the end.
+struct Bits<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl Bits<'_> {
+    fn bit(&mut self) -> Option<u32> {
+        let byte = self.data.get(self.pos / 8)?;
+        let bit = (byte >> (7 - self.pos % 8)) & 1;
+        self.pos += 1;
+        Some(u32::from(bit))
+    }
+
+    fn u(&mut self, bits: u32) -> Option<u32> {
+        (0..bits).try_fold(0, |value, _| Some((value << 1) | self.bit()?))
+    }
+
+    /// Exp-Golomb ue(v).
+    fn ue(&mut self) -> Option<u32> {
+        let mut zeros = 0;
+        while self.bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        Some((1u32 << zeros) - 1 + self.u(zeros)?)
+    }
+
+    /// Exp-Golomb se(v).
+    fn se(&mut self) -> Option<i32> {
+        let code = self.ue()?;
+        let magnitude = code.div_ceil(2) as i32;
+        Some(if code % 2 == 1 { magnitude } else { -magnitude })
+    }
+}
+
+/// The QP of a coded slice of this stream: `pic_init_qp` (the PPS's) plus the slice header's
+/// slice_qp_delta, as the VCE firmware wrote it. `nal`: a slice NAL (type 1 or 5) without its
+/// start code. The header is read as the SPS/PPS of [`build_headers`] lay it out (7-bit
+/// frame_num, POC type 2, frame pictures only, CAVLC, no weighted prediction, no redundant
+/// pictures), with whatever the firmware chose for the optional parts: a reference count
+/// override, list modifications, adaptive marking. `None` for another NAL, a B or SI slice, a
+/// header cut short, or a QP outside 0..=51.
+pub fn slice_qp(nal: &[u8], pic_init_qp: i32) -> Option<u8> {
+    let (&header, payload) = nal.split_first()?;
+    let nal_ref_idc = (header >> 5) & 3;
+    let idr = match header & 0x1f {
+        5 => true,
+        1 => false,
+        _ => return None,
+    };
+    // A slice header of this stream is well under 64 bytes
+    let data = rbsp(payload, 64);
+    let mut b = Bits {
+        data: &data,
+        pos: 0,
+    };
+    b.ue()?; // first_mb_in_slice
+    // slice_type: P 0/5, I 2/7; B, SP, SI do not occur in Constrained Baseline here
+    let p_slice = match b.ue()? % 5 {
+        0 => true,
+        2 => false,
+        _ => return None,
+    };
+    b.ue()?; // pic_parameter_set_id
+    b.u(FRAME_NUM_BITS as u32)?; // frame_num
+    if idr {
+        b.ue()?; // idr_pic_id
+    }
+    if p_slice {
+        if b.u(1)? == 1 {
+            b.ue()?; // num_ref_idx_l0_active_minus1
+        }
+        // ref_pic_list_modification_flag_l0, then the list until idc 3
+        if b.u(1)? == 1 {
+            loop {
+                match b.ue()? {
+                    3 => break,
+                    0..=2 => {
+                        b.ue()?; // abs_diff_pic_num_minus1 or long_term_pic_num
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+    if nal_ref_idc != 0 {
+        if idr {
+            b.u(2)?; // no_output_of_prior_pics_flag, long_term_reference_flag
+        } else if b.u(1)? == 1 {
+            // adaptive_ref_pic_marking_mode_flag: operations until 0
+            loop {
+                let operation = b.ue()?;
+                match operation {
+                    0 => break,
+                    1 | 2 | 6 | 4 => {
+                        b.ue()?;
+                    }
+                    3 => {
+                        b.ue()?;
+                        b.ue()?;
+                    }
+                    5 => {}
+                    _ => return None,
+                }
+            }
+        }
+    }
+    let qp = pic_init_qp + b.se()?;
+    u8::try_from(qp).ok().filter(|&qp| qp <= 51)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -324,5 +461,173 @@ mod tests {
         assert_eq!(level_for(1920, 1080, 30) as u8, Level::L4 as u8);
         assert_eq!(level_for(1920, 1080, 60) as u8, Level::L4_2 as u8);
         assert_eq!(level_for(1280, 720, 60) as u8, Level::L4 as u8);
+    }
+    /// A slice NAL (no start code) as the firmware might write it: `idr` or P, with an
+    /// override, list modifications ((idc, value) before the closing 3), adaptive marking
+    /// operations ((op, values)), and `delta` as slice_qp_delta.
+    fn slice(
+        nal_ref_idc: u8,
+        idr: bool,
+        frame_num: u32,
+        override_refs: Option<u32>,
+        modifications: &[(u32, u32)],
+        marking: Option<&[(u32, &[u32])]>,
+        delta: i32,
+    ) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        {
+            let mut w = NaluWriter::new(&mut bytes, true);
+            w.write_header(nal_ref_idc, if idr { 5 } else { 1 })
+                .unwrap();
+            w.write_ue(0u32).unwrap(); // first_mb_in_slice
+            w.write_ue(if idr { 7u32 } else { 5 }).unwrap();
+            w.write_ue(0u32).unwrap();
+            w.write_u(FRAME_NUM_BITS, frame_num).unwrap();
+            if idr {
+                w.write_ue(3u32).unwrap(); // idr_pic_id
+            } else {
+                match override_refs {
+                    Some(n) => {
+                        w.write_u(1, 1u32).unwrap();
+                        w.write_ue(n).unwrap();
+                    }
+                    None => {
+                        w.write_u(1, 0u32).unwrap();
+                    }
+                }
+                w.write_u(1, u32::from(!modifications.is_empty())).unwrap();
+                if !modifications.is_empty() {
+                    for &(idc, value) in modifications {
+                        w.write_ue(idc).unwrap();
+                        w.write_ue(value).unwrap();
+                    }
+                    w.write_ue(3u32).unwrap();
+                }
+            }
+            if nal_ref_idc != 0 {
+                if idr {
+                    w.write_u(2, 0u32).unwrap();
+                } else {
+                    match marking {
+                        Some(ops) => {
+                            w.write_u(1, 1u32).unwrap();
+                            for &(op, values) in ops {
+                                w.write_ue(op).unwrap();
+                                for &v in values {
+                                    w.write_ue(v).unwrap();
+                                }
+                            }
+                            w.write_ue(0u32).unwrap();
+                        }
+                        None => {
+                            w.write_u(1, 0u32).unwrap();
+                        }
+                    }
+                }
+            }
+            w.write_se(delta).unwrap();
+            // Some slice data after the header
+            w.write_u(8, 0xa5u32).unwrap();
+            w.write_u(8, 0x5au32).unwrap();
+        }
+        // The writer puts a 4-byte start code first
+        assert_eq!(&bytes[..4], [0, 0, 0, 1]);
+        bytes.split_off(4)
+    }
+
+    #[test]
+    fn test_slice_qp_of_our_own_packed_headers() {
+        // slice_header() writes slice_qp_delta 0: the PPS's QP
+        for idr in [true, false] {
+            let (bytes, _) = slice_header(idr, 5, 1).unwrap();
+            assert_eq!(slice_qp(&bytes[4..], PIC_INIT_QP), Some(26), "idr {idr}");
+        }
+    }
+
+    #[test]
+    fn test_slice_qp_of_idr_and_p_slices() {
+        assert_eq!(
+            slice_qp(&slice(3, true, 0, None, &[], None, -5), PIC_INIT_QP),
+            Some(21)
+        );
+        assert_eq!(
+            slice_qp(&slice(2, false, 17, None, &[], None, 16), PIC_INIT_QP),
+            Some(42)
+        );
+        // With the optional parts the firmware might use
+        let busy = slice(
+            2,
+            false,
+            127,
+            Some(0),
+            &[(0, 2), (1, 0), (2, 4)],
+            Some(&[(1, &[0]), (3, &[1, 2]), (5, &[]), (6, &[1])]),
+            3,
+        );
+        assert_eq!(slice_qp(&busy, PIC_INIT_QP), Some(29));
+        // A non-reference P slice has no marking
+        assert_eq!(
+            slice_qp(&slice(0, false, 3, None, &[], None, 2), PIC_INIT_QP),
+            Some(28)
+        );
+        // Another base QP
+        assert_eq!(
+            slice_qp(&slice(2, false, 3, None, &[], None, 0), 30),
+            Some(30)
+        );
+    }
+
+    #[test]
+    fn test_slice_qp_refuses_what_is_not_a_slice_or_out_of_range() {
+        assert_eq!(slice_qp(&[0x67, 0x42, 0x00], PIC_INIT_QP), None, "an SPS");
+        assert_eq!(slice_qp(&[], PIC_INIT_QP), None);
+        assert_eq!(
+            slice_qp(&slice(2, false, 3, None, &[], None, 40), PIC_INIT_QP),
+            None,
+            "QP 66"
+        );
+        let cut = slice(3, true, 0, None, &[], None, 1);
+        assert_eq!(slice_qp(&cut[..2], PIC_INIT_QP), None, "cut short");
+        // A B slice (type 1 / 6)
+        let mut bytes = Vec::new();
+        {
+            let mut w = NaluWriter::new(&mut bytes, true);
+            w.write_header(2, 1).unwrap();
+            w.write_ue(0u32).unwrap();
+            w.write_ue(6u32).unwrap();
+            w.write_u(8, 0xffu32).unwrap();
+        }
+        assert_eq!(slice_qp(&bytes[4..], PIC_INIT_QP), None);
+    }
+
+    #[test]
+    fn test_rbsp_removes_emulation_prevention_bytes() {
+        assert_eq!(
+            rbsp(&[0, 0, 3, 1, 0, 0, 3, 0, 7, 0, 3], 64),
+            [0, 0, 1, 0, 0, 0, 7, 0, 3]
+        );
+        assert_eq!(rbsp(&[1, 2, 3, 4], 2), [1, 2]);
+        // A header whose raw bits hold 00 00 03 (frame_num 0, then idr_pic_id 2^21 - 1 as
+        // ue(v), 21 leading zeros): the writer inserts an emulation prevention byte, the reader
+        // drops it
+        let mut bytes = Vec::new();
+        {
+            let mut w = NaluWriter::new(&mut bytes, true);
+            w.write_header(3, 5).unwrap();
+            w.write_ue(0u32).unwrap();
+            w.write_ue(7u32).unwrap();
+            w.write_ue(0u32).unwrap();
+            w.write_u(FRAME_NUM_BITS, 0u32).unwrap();
+            w.write_ue(2_097_151u32).unwrap();
+            w.write_u(2, 0u32).unwrap();
+            w.write_se(-1i32).unwrap();
+            w.write_u(8, 0xa5u32).unwrap();
+        }
+        let tricky = &bytes[4..];
+        assert!(
+            tricky.windows(3).any(|w| w == [0, 0, 3]),
+            "an emulation prevention byte: {tricky:02x?}"
+        );
+        assert_eq!(slice_qp(tricky, PIC_INIT_QP), Some(25));
     }
 }

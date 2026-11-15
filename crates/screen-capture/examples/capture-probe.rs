@@ -320,11 +320,11 @@ struct Output {
     /// Frames whose pts was not strictly after the previous frame's
     pts_violations: u64,
     write_error: Option<String>,
-    /// (pts, IDR, bytes) per picture
+    /// (pts, IDR, bytes, QP of its first slice) per picture
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
-    pictures: Vec<(Duration, bool, usize)>,
-    /// The picture being received: IDR, bytes so far
-    picture: (bool, usize),
+    pictures: Vec<(Duration, bool, usize, Option<u8>)>,
+    /// The picture being received: IDR, bytes so far, QP of its first slice
+    picture: (bool, usize, Option<u8>),
 }
 
 impl Output {
@@ -333,10 +333,16 @@ impl Output {
             self.idrs += 1;
             self.picture.0 = true;
         }
+        if self.picture.2.is_none() && matches!(nal_type(&nal.data), Some(1 | 5)) {
+            self.picture.2 = vaapi_encoder::bitstream::slice_qp(
+                &nal.data,
+                vaapi_encoder::bitstream::PIC_INIT_QP,
+            );
+        }
         self.picture.1 += nal.data.len();
         if nal.last_in_frame {
-            let (idr, bytes) = std::mem::take(&mut self.picture);
-            self.pictures.push((pts, idr, bytes));
+            let (idr, bytes, qp) = std::mem::take(&mut self.picture);
+            self.pictures.push((pts, idr, bytes, qp));
             let line = format!("{},{},{}\n", self.frames, pts.as_nanos(), monotonic_ns());
             if let Err(e) = self.times.write_all(line.as_bytes()) {
                 self.write_error.get_or_insert(e.to_string());
@@ -608,7 +614,7 @@ async fn run() -> Result<(), String> {
                 last_pts: None,
                 pts_violations: 0,
                 pictures: Vec::new(),
-                picture: (false, 0),
+                picture: (false, 0, None),
                 write_error: None,
             })))
         }
@@ -765,15 +771,32 @@ async fn run() -> Result<(), String> {
 /// Frame sizes, rates and the VBV check of an `--encode` run.
 #[cfg(feature = "diagnostics")]
 fn report_frame_sizes(
-    pictures: &[(Duration, bool, usize)],
+    pictures: &[(Duration, bool, usize, Option<u8>)],
     rate_control: RateControl,
     steps: &[(Duration, u32)],
 ) {
     use screen_capture::frame_stats::{self, Frame, Sizes};
     let frames: Vec<Frame> = pictures
         .iter()
-        .map(|&(pts, idr, bytes)| Frame { pts, idr, bytes })
+        .map(|&(pts, idr, bytes, _)| Frame { pts, idr, bytes })
         .collect();
+    // QP of the pictures from `from` (pts) until `to`: average, highest, how many read
+    let qp_of = |from: Duration, to: Option<Duration>| {
+        let qps: Vec<u8> = pictures
+            .iter()
+            .filter(|p| p.0 >= from && to.is_none_or(|to| p.0 < to))
+            .filter_map(|p| p.3)
+            .collect();
+        match qps.iter().max() {
+            Some(max) => format!(
+                "QP avg {:.1}, max {max} ({} frames read)",
+                qps.iter().map(|&q| f64::from(q)).sum::<f64>() / qps.len() as f64,
+                qps.len()
+            ),
+            None => "QP not read".to_owned(),
+        }
+    };
+    eprintln!("probe: {}", qp_of(Duration::ZERO, None));
     let interval = Duration::from_secs(1) / MAX_FPS;
     eprintln!("probe: rate control {rate_control:?}");
     eprintln!(
@@ -815,16 +838,18 @@ fn report_frame_sizes(
         return;
     };
     let origin = frames.first().map_or(Duration::ZERO, |f| f.pts);
-    for r in frame_stats::step_report(&frames, steps, initial, GOP_FRAMES) {
+    let reports = frame_stats::step_report(&frames, steps, initial, GOP_FRAMES);
+    for (n, r) in reports.iter().enumerate() {
         let per_second: Vec<String> = r
             .per_second_bps
             .iter()
             .map(|bps| format!("{:.0}", bps / 1000.0))
             .collect();
+        let next = steps.get(n + 1).map(|&(at, _)| at);
         eprintln!(
             "probe: step at {:.1} s, {} -> {} kbit/s: kbit/s per second after it [{}]; frames \
              until it showed: {}; largest 0.5 s in its first second {:.0} kbit (new VBV {:.0} \
-             kbit); IDRs {} ({} off the GOP)",
+             kbit); IDRs {} ({} off the GOP); {}",
             r.at.saturating_sub(origin).as_secs_f64(),
             r.from_bps / 1000,
             r.to_bps / 1000,
@@ -834,7 +859,8 @@ fn report_frame_sizes(
             r.max_half_second_bits as f64 / 1000.0,
             r.vbv_bits as f64 / 1000.0,
             r.idrs,
-            r.idrs_off_gop
+            r.idrs_off_gop,
+            qp_of(r.at, next)
         );
     }
 }

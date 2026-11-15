@@ -1712,6 +1712,66 @@ mod tests {
         assert_eq!(up.reason, "the links are clean");
     }
 
+    /// One "capture: second:" line of the encoder (newer recordings).
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    struct EncoderSecond {
+        frames: u32,
+        idrs: u32,
+        skipped: u32,
+        kbit_per_second: f64,
+        p_avg_kb: f64,
+        idr_avg_kb: f64,
+        qp: Option<(f64, u8)>,
+    }
+
+    /// Reads `capture: second: 30 frames (1 IDR, 0 skipped), 15120 kbit/s | P avg 57.3 KB, IDR
+    /// avg 148.0 KB | QP avg 41.8, max 42` (or `QP -`).
+    fn parse_encoder_second(text: &str) -> Option<EncoderSecond> {
+        let rest = text.strip_prefix("capture: second: ")?;
+        let number = |s: &str| s.trim().parse::<f64>().ok();
+        let (frames, rest) = rest.split_once(" frames (")?;
+        let (idrs, rest) = rest.split_once(" IDR, ")?;
+        let (skipped, rest) = rest.split_once(" skipped), ")?;
+        let (rate, rest) = rest.split_once(" kbit/s | P avg ")?;
+        let (p_avg, rest) = rest.split_once(" KB, IDR avg ")?;
+        let (idr_avg, rest) = rest.split_once(" KB | ")?;
+        let qp = rest
+            .strip_prefix("QP avg ")
+            .and_then(|q| q.split_once(", max "))
+            .and_then(|(avg, max)| Some((number(avg)?, max.trim().parse::<u8>().ok()?)));
+        Some(EncoderSecond {
+            frames: frames.trim().parse().ok()?,
+            idrs: idrs.trim().parse().ok()?,
+            skipped: skipped.trim().parse().ok()?,
+            kbit_per_second: number(rate)?,
+            p_avg_kb: number(p_avg)?,
+            idr_avg_kb: number(idr_avg)?,
+            qp,
+        })
+    }
+
+    #[test]
+    fn test_encoder_second_lines_are_read() {
+        let line = "capture: second: 30 frames (1 IDR, 2 skipped), 15120 kbit/s | P avg 57.3 KB, \
+                    IDR avg 148.0 KB | QP avg 41.8, max 42";
+        assert_eq!(
+            parse_encoder_second(line),
+            Some(EncoderSecond {
+                frames: 30,
+                idrs: 1,
+                skipped: 2,
+                kbit_per_second: 15_120.0,
+                p_avg_kb: 57.3,
+                idr_avg_kb: 148.0,
+                qp: Some((41.8, 42)),
+            })
+        );
+        let no_qp = "capture: second: 3 frames (0 IDR, 0 skipped), 80 kbit/s | P avg 3.3 KB, IDR \
+                     avg 0.0 KB | QP -";
+        assert_eq!(parse_encoder_second(no_qp).map(|e| e.qp), Some(None));
+        assert_eq!(parse_encoder_second("capture:   encode: 292 frames"), None);
+    }
+
     /// Offline, open-loop replay of a recorded netem run: feeds the controller what the
     /// browser's stats recorded, one sample per second from the subscription, and prints each
     /// decision. Open loop: the recorded network never saw the lower rates, so only the first
@@ -1735,6 +1795,20 @@ mod tests {
                     .then(|| t.parse().ok())?
             })
             .expect("a subscription line");
+        // The encoder's seconds, when the recording has them: (time from the subscription, line)
+        let encoder_seconds: Vec<(f64, EncoderSecond)> = log
+            .lines()
+            .filter_map(|l| {
+                let (t, text) = l.split_once(' ')?;
+                Some((t.parse::<f64>().ok()? - t0, parse_encoder_second(text)?))
+            })
+            .collect();
+        let encoder_at = |t: f64| {
+            encoder_seconds
+                .iter()
+                .find(|(at, _)| *at > t - 1.0 && *at <= t)
+                .map(|&(_, e)| e)
+        };
         let csv = std::fs::read_to_string(dir.join("receiver.csv")).expect("receiver.csv");
         let mut lines = csv.lines();
         let header: Vec<&str> = lines.next().expect("header").split(',').collect();
@@ -1767,7 +1841,8 @@ mod tests {
         let mut prev: Option<&Vec<f64>> = None;
         let mut second = 1.0;
         println!(
-            "  t(s)  sent kbit/s  nack%  jitter  RRloss  target  jbase  cap   IDR  action (why held)"
+            "  t(s)  sent kbit/s  nack%  jitter  RRloss  target  jbase  cap   IDR  produced  QP     \
+             action (why held)"
         );
         for row in &rows {
             let t = row[wall] - t0;
@@ -1826,9 +1901,16 @@ mod tests {
                     }
                     None => {}
                 }
+                // The encoder's own second, if the recording has it
+                let (produced, qp) = encoder_at(t).map_or(("-".to_owned(), "-".to_owned()), |e| {
+                    (
+                        format!("{:.0}", e.kbit_per_second),
+                        e.qp.map_or("-".to_owned(), |(avg, max)| format!("{avg:.0}/{max}")),
+                    )
+                });
                 println!(
                     "{t:6.1} {:9.0} {:6.1} {:6.1}ms {:6.1}% {:7} {jitter_base:>6} {:5.0} {:>4}  \
-                     {action}",
+                     {produced:>8}  {qp:>5}  {action}",
                     sent_bytes as f64 * 8.0 / interval.max(0.001) / 1000.0,
                     100.0 * asked as f64 / sent.max(1) as f64,
                     jitter.as_secs_f64() * 1000.0,
