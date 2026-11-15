@@ -91,6 +91,24 @@ pub struct RateSetter {
     pub set: Arc<dyn Fn(u32) + Send + Sync>,
 }
 
+/// The encoder's current target rate (bit/s), as the sessions' NACK responders read it for their
+/// resend budget; unknown (`None`) for a source without a rate (the test file, CQP).
+#[derive(Clone, Default)]
+pub struct TargetRate(Arc<std::sync::atomic::AtomicU32>);
+
+impl TargetRate {
+    pub fn get(&self) -> Option<u32> {
+        match self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            0 => None,
+            bps => Some(bps),
+        }
+    }
+
+    pub fn set(&self, bps: u32) {
+        self.0.store(bps, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The sessions' pacing, shared: the controller changes it with the encoder's rate.
 #[derive(Clone)]
 struct SharedPacing {
@@ -126,6 +144,7 @@ pub struct FrameSource {
     warm_up: Option<WarmUp>,
     pacing: Option<SharedPacing>,
     rate: Option<RateSetter>,
+    target: TargetRate,
     h264_level: u8,
 }
 
@@ -156,6 +175,7 @@ impl FrameSource {
             warm_up: None,
             pacing: None,
             rate: None,
+            target: TargetRate::default(),
             h264_level,
         }
     }
@@ -165,6 +185,9 @@ impl FrameSource {
     /// Without a peak (CQP) they write each frame's packets at once.
     #[cfg_attr(not(feature = "vaapi"), allow(dead_code))]
     pub fn with_pacing(mut self, peak_bps: Option<u32>, fps: u32, factor: f64) -> Self {
+        if let Some(peak) = peak_bps {
+            self.target.set(peak);
+        }
         self.pacing = peak_bps.map(|peak| SharedPacing {
             current: Arc::new(tokio::sync::watch::channel(Pacing::for_stream(peak, fps, factor)).0),
             fps,
@@ -178,8 +201,14 @@ impl FrameSource {
         self.pacing.as_ref().map(|p| p.current.subscribe())
     }
 
+    /// The encoder's target rate, followed as it changes.
+    pub fn target_rate(&self) -> TargetRate {
+        self.target.clone()
+    }
+
     /// The encoder's rate changed to `peak_bps`: every session's bucket follows.
     pub fn rate_changed(&self, peak_bps: u32) {
+        self.target.set(peak_bps);
         if let Some(p) = &self.pacing {
             p.current
                 .send_replace(Pacing::for_stream(peak_bps, p.fps, p.factor));

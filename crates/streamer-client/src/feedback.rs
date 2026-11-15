@@ -60,6 +60,13 @@ pub struct LinkCounters {
     /// Retransmissions that left
     pub packets_resent: u64,
     pub bytes_resent: u64,
+    /// Packets asked for again that the NACK responder did not resend (see `nack_responder`):
+    /// sent over a second ago (or no longer held), before the start of the latest keyframe,
+    /// resent too recently (within the RTT, at least 100 ms), or over the resend budget
+    pub denied_age: u64,
+    pub denied_keyframe: u64,
+    pub denied_interval: u64,
+    pub denied_budget: u64,
     /// Receiver reports received (a new one shows as a change)
     pub reports: u64,
     /// IDRs that started leaving (a new one shows as a change): the rate controller leaves a
@@ -72,7 +79,7 @@ pub struct LinkCounters {
 pub type SharedLink = Arc<Mutex<LinkCounters>>;
 
 /// Runs `f` on the counters; a poisoned lock (a panic elsewhere) only loses the update.
-fn update(link: &SharedLink, f: impl FnOnce(&mut LinkCounters)) {
+pub fn update(link: &SharedLink, f: impl FnOnce(&mut LinkCounters)) {
     if let Ok(mut counters) = link.lock() {
         f(&mut counters);
     }
@@ -313,15 +320,21 @@ pub fn link_line(c: &LinkCounters) -> String {
         ),
         None => "RR none yet".to_owned(),
     };
+    // The denials go last, after the report: older readers of this line stop before them
     format!(
         "video: retransmission: {} NACKs ({} packets asked, {} unique), {} resent ({} KB) of {} \
-         sent | {report}",
+         sent | {report} | not resent: {} too old, {} before the keyframe, {} too soon, {} over \
+         budget",
         c.nacks,
         c.packets_asked,
         c.packets_asked_unique,
         c.packets_resent,
         c.bytes_resent / 1000,
-        c.packets_sent
+        c.packets_sent,
+        c.denied_age,
+        c.denied_keyframe,
+        c.denied_interval,
+        c.denied_budget
     )
 }
 
@@ -557,6 +570,10 @@ mod tests {
             bytes_sent: 1_200_000,
             packets_resent: 6,
             bytes_resent: 7_200,
+            denied_age: 4,
+            denied_keyframe: 3,
+            denied_interval: 2,
+            denied_budget: 1,
             reports: 0,
             keyframes_sent: 0,
             last_report: None,
@@ -564,7 +581,8 @@ mod tests {
         assert_eq!(
             link_line(&c),
             "video: retransmission: 3 NACKs (7 packets asked, 5 unique), 6 resent (7 KB) of \
-             1000 sent | RR none yet"
+             1000 sent | RR none yet | not resent: 4 too old, 3 before the keyframe, 2 too soon, \
+             1 over budget"
         );
         c.last_report = Some(ReportSample {
             at: Instant::now(),
@@ -572,7 +590,7 @@ mod tests {
             jitter: Duration::from_micros(4_300),
             rtt: Some(Duration::from_millis(103)),
         });
-        assert!(link_line(&c).ends_with("| RR loss 1.2%, jitter 4.3 ms, RTT 103 ms"));
+        assert!(link_line(&c).contains("| RR loss 1.2%, jitter 4.3 ms, RTT 103 ms | not resent:"));
     }
 
     #[test]

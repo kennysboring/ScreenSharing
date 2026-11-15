@@ -3,6 +3,7 @@
 use crate::feedback::{self, RESEND_COUNTER_SLOT, ResendCounter, SharedLink};
 use crate::handshake::{self, Handshake, Phase, SharedHandshake};
 use crate::keyframe::{FORWARDER_SLOT, KeyframeRequestForwarder};
+use crate::nack_responder::NackResponder;
 use crate::video::{self, FrameSource};
 use common::{IceServer, SignalMessage, ViewerId};
 use rtc::{
@@ -31,7 +32,7 @@ use webrtc::{
         MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
         RTCConfigurationBuilder, RTCIceCandidate, RTCIceCandidateInit, RTCIceConnectionState,
         RTCIceGatheringState, RTCIceServer, RTCPeerConnectionIceEvent, RTCPeerConnectionState,
-        RTCSessionDescription, register_default_interceptors,
+        RTCSessionDescription,
     },
     rtp_transceiver::RtpSender,
 };
@@ -224,17 +225,28 @@ fn nack_disabled_for_test() -> bool {
     std::env::var_os(TEST_DISABLE_NACK_ENV).is_some_and(|v| v == "1")
 }
 
-/// webrtc-rs's default interceptors. With `nack`, as they are: generic NACK offered and answered
-/// from a 1024-packet send buffer (configure_nack). Without, the same minus configure_nack.
+/// webrtc-rs's default interceptors (register_default_interceptors) but for NACK. With a
+/// `nack` responder: generic NACK offered (`a=rtcp-fb:<pt> nack`, as configure_nack registers
+/// it) and answered by ours, in webrtc-rs's responder slot (see `nack_responder`); webrtc-rs's
+/// NACK generator is left out, as the streamer receives no media. Without, no generic NACK
+/// (PLI and FIR stay).
 fn interceptors(
     media_engine: &mut MediaEngine,
-    nack: bool,
+    nack: Option<NackResponder>,
 ) -> Result<Registry, rtc::shared::error::Error> {
-    if nack {
-        return register_default_interceptors(Registry::new(), media_engine);
+    let mut registry = Registry::new();
+    if let Some(responder) = nack {
+        media_engine.register_feedback(
+            RTCPFeedback {
+                typ: "nack".to_owned(),
+                parameter: String::new(),
+            },
+            RtpCodecKind::Video,
+        );
+        registry = registry.with(Slot::NackResponder, responder);
     }
     configure_simulcast_extension_headers(media_engine)?;
-    let registry = configure_twcc_receiver_only(Registry::new(), media_engine)?;
+    let registry = configure_twcc_receiver_only(registry, media_engine)?;
     Ok(configure_rtcp_reports(registry))
 }
 
@@ -329,7 +341,8 @@ async fn make_offer_with(
     // Last in the chain: hands PLI/FIR to the session as track events, recording the NACKs and
     // receiver reports; on the wire side, the counter of new and resent packets
     let link = SharedLink::default();
-    let registry = interceptors(&mut media_engine, nack)?
+    let responder = nack.then(|| NackResponder::new(Arc::clone(&link), source.target_rate()));
+    let registry = interceptors(&mut media_engine, responder)?
         .with(
             Slot::from(FORWARDER_SLOT),
             KeyframeRequestForwarder::with_link(Arc::clone(&link)),
