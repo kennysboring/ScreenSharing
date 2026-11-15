@@ -97,6 +97,10 @@ pub async fn start_screen_source(
     let (format_tx, format_rx) = oneshot::channel();
     let watch = frames.clone();
     let publish = frames.clone();
+    // The sessions' queues, read by the encoder before each frame, and its skips
+    let pressure = crate::pressure::QueuePressure::new();
+    let queue = Arc::clone(&pressure);
+    let skipped = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let options = CaptureOptions {
         stats_interval: STATS_INTERVAL,
         on_format: Some(Box::new(move |width, height| {
@@ -118,6 +122,9 @@ pub async fn start_screen_source(
                     published: std::time::Instant::now(),
                 });
             }),
+            // Skip frames while the sessions' queues are full (see `pressure`)
+            queue_wait: Some(Box::new(move || queue.max_wait(std::time::Instant::now()))),
+            skipped_total: Some(Arc::clone(&skipped)),
         }),
         ..Default::default()
     };
@@ -185,6 +192,7 @@ pub async fn start_screen_source(
     let request: RequestKeyframe =
         Arc::new(move |reason| control.request_keyframe(crate::video::idr_reason(reason)));
     let mut source = FrameSource::with_requester(frames, Some(request), level)
+        .with_backpressure(pressure, skipped)
         .with_warm_up(Arc::new(move || warm.warm_up()))
         .with_pacing(
             rate_control.peak_bits_per_second(),

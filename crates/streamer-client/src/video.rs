@@ -1,4 +1,5 @@
 use crate::{
+    pressure::{PressureSlot, QueuePressure},
     rtp::{RTP_HEADER_SIZE, RtpStamper},
     send_pacer::{Pacing, SendStats, TokenBucket, queue_limit},
 };
@@ -145,6 +146,10 @@ pub struct FrameSource {
     pacing: Option<SharedPacing>,
     rate: Option<RateSetter>,
     target: TargetRate,
+    /// The sessions' send queues, for the encoder's backpressure (see `pressure`)
+    pressure: Arc<QueuePressure>,
+    /// Frames the encoder skipped for the queues, in all (a source with an encoder sets it)
+    skipped: Arc<std::sync::atomic::AtomicU64>,
     h264_level: u8,
 }
 
@@ -176,6 +181,8 @@ impl FrameSource {
             pacing: None,
             rate: None,
             target: TargetRate::default(),
+            pressure: QueuePressure::new(),
+            skipped: Arc::default(),
             h264_level,
         }
     }
@@ -199,6 +206,29 @@ impl FrameSource {
     /// The current pacing, followed as it changes; `None` without pacing.
     pub fn pacing(&self) -> Option<tokio::sync::watch::Receiver<Pacing>> {
         self.pacing.as_ref().map(|p| p.current.subscribe())
+    }
+
+    /// The sessions' queues shared with an encoder that skips frames when they are full: the
+    /// encoder reads `pressure`, and counts its skips in `skipped`.
+    #[cfg_attr(not(feature = "screen"), allow(dead_code))]
+    pub fn with_backpressure(
+        mut self,
+        pressure: Arc<QueuePressure>,
+        skipped: Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        self.pressure = pressure;
+        self.skipped = skipped;
+        self
+    }
+
+    /// The sessions' send queues (each session claims a slot).
+    pub fn pressure(&self) -> Arc<QueuePressure> {
+        Arc::clone(&self.pressure)
+    }
+
+    /// Frames the encoder skipped for the sessions' queues, in all.
+    pub fn frames_skipped(&self) -> u64 {
+        self.skipped.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// The encoder's target rate, followed as it changes.
@@ -403,6 +433,15 @@ pub fn start_session_video(
             Ok(Some(())) => {
                 // Subscribe only now, so no frames pile up while ICE is negotiating
                 let frames_rx = source.subscribe();
+                // This session's queue, as the encoder's backpressure sees it
+                let slot = source.pressure().claim();
+                if slot.is_none() {
+                    println!(
+                        "video: over {} sessions: this one is not counted in the encoder's \
+                         backpressure",
+                        crate::pressure::SLOTS
+                    );
+                }
                 // The warm-up at join only helps if this comes within ~1 s of it
                 if let Ok(h) = handshake.lock() {
                     println!("{}", h.line(Instant::now()));
@@ -489,6 +528,7 @@ pub fn start_session_video(
                     frames_rx,
                     || on_lag.request(KeyframeReason::Lag),
                     current_pacing,
+                    slot.as_ref(),
                     write,
                 )
                 .await;
@@ -628,7 +668,7 @@ where
     F: FnMut(EncodedFrame) -> Fut,
     Fut: Future<Output = Result<(), E>>,
 {
-    forward_frames_paced(frames_rx, request_keyframe, || None, sink).await
+    forward_frames_paced(frames_rx, request_keyframe, || None, None, sink).await
 }
 
 /// Passes each frame from the source to `sink`, holding them back until an SPS. If the session
@@ -636,13 +676,15 @@ where
 /// current pacing and the last keyframe's size, see `send_pacer::queue_limit`), waits for the
 /// next SPS again and asks for one with `request_keyframe` (see [`LagRequests`]). A keyframe's
 /// own NALs are never dropped for waiting. Ends when the source closes, or with the sink's
-/// error (in production, a failed write: the viewer left).
+/// error (in production, a failed write: the viewer left). `slot` follows how long the oldest
+/// frame not yet sent has waited (the encoder's backpressure, see `pressure`).
 ///
 /// The decisions live here and the I/O in `sink`, so they can be tested without WebRTC.
 async fn forward_frames_paced<E, F, Fut>(
     mut frames_rx: broadcast::Receiver<EncodedFrame>,
     mut request_keyframe: impl FnMut(),
     current_pacing: impl Fn() -> Option<Pacing>,
+    slot: Option<&PressureSlot>,
     mut sink: F,
 ) -> Result<(), E>
 where
@@ -655,8 +697,17 @@ where
     let (mut keyframe_bytes, mut last_keyframe_bytes) = (None::<usize>, 0);
 
     loop {
+        // About to wait for a frame with none left behind: nothing waits
+        if let Some(slot) = slot
+            && frames_rx.is_empty()
+        {
+            slot.empty();
+        }
         match frames_rx.recv().await {
             Ok(frame) => {
+                if let Some(slot) = slot {
+                    slot.waiting_since(frame.published);
+                }
                 let nal = nal_type(&frame.data);
                 if nal == Some(7) {
                     lag.keyframe_arrived();
@@ -1009,6 +1060,74 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_a_full_queue_shows_in_the_pressure_and_makes_the_encoder_skip() {
+        // A session that takes 40 ms to send each frame, fed one every 10 ms: its queue grows
+        // ~30 ms a frame. The pressure the encoder reads goes over 100 ms; past the queue limit
+        // (300 ms without pacing) the session drops until the next SPS and the queue empties
+        let pressure = QueuePressure::new();
+        let slot = pressure.claim().expect("a slot");
+        let (tx, rx) = broadcast::channel(64);
+        let producer = async move {
+            for nal in [7, 8, 5] {
+                send(&tx, frame(nal, 0));
+            }
+            for i in 1..=30 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                send(&tx, frame(1, i * 33));
+            }
+            // Dropping the sender ends the session once it is through
+        };
+        let session = forward_frames_paced(
+            rx,
+            || {},
+            || None,
+            Some(&slot),
+            |_frame| async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok::<(), ()>(())
+            },
+        );
+        // What the encoder's thread would read before each frame, every 10 ms
+        let reader = async {
+            let start = std::time::Instant::now();
+            let mut waits = Vec::new();
+            while start.elapsed() < Duration::from_millis(900) {
+                waits.push(pressure.max_wait(std::time::Instant::now()));
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            waits
+        };
+        let ((), result, waits) = tokio::join!(producer, session, reader);
+        assert_eq!(result, Ok(()));
+        let max = waits.iter().max().copied().unwrap_or_default();
+        assert!(max > Duration::from_millis(100), "max {max:?}");
+        assert_eq!(waits.last(), Some(&Duration::ZERO), "empty at the end");
+
+        // The encoder's pacer fed these waits, a captured frame each time: it skips over
+        // 100 ms and resumes under 33 ms
+        #[cfg(feature = "vaapi")]
+        {
+            use vaapi_encoder::{pacer::FramePacer, schedule::IdrScheduler};
+            let mut pacer = FramePacer::new(
+                100,
+                Duration::from_secs(1),
+                IdrScheduler::new(1000, Duration::from_secs(1)),
+            );
+            pacer.set_receivers(true);
+            let mut encoded = Vec::new();
+            for (i, &wait) in waits.iter().enumerate() {
+                let t = Duration::from_millis(10 * i as u64 + 10);
+                pacer.frame_arrived(t);
+                encoded.push(pacer.poll_under(t, wait).is_some());
+            }
+            assert!(pacer.skipped() > 0, "{waits:?}");
+            let first_skip = encoded.iter().position(|&e| !e).expect("a skip");
+            assert!(waits[first_skip] > Duration::from_millis(100));
+            assert!(encoded[first_skip..].contains(&true), "resumed: {waits:?}");
+        }
+    }
+
     fn send(tx: &broadcast::Sender<EncodedFrame>, frame: EncodedFrame) {
         assert!(tx.send(frame).is_ok(), "the receiver should be subscribed");
     }
@@ -1156,6 +1275,7 @@ mod tests {
             rx,
             || requests += 1,
             move || pacing,
+            None,
             |f: EncodedFrame| {
                 written.push(nal_type(&f.data));
                 std::future::ready(Ok::<(), ()>(()))

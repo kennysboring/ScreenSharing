@@ -20,6 +20,15 @@
 //! would drop or misplace the frame. pts are also strictly increasing, by at least one 90 kHz
 //! RTP tick, so two frames never share an RTP timestamp.
 //!
+//! Backpressure ([`FramePacer::poll_under`]): the caller gives the longest time a NAL has been
+//! waiting in the sessions' send queues. Over [`SKIP_ABOVE`] the new frames are not encoded
+//! (skipped: the link cannot take them, and encoding them would only make the sessions drop
+//! frames until the next keyframe) until it is under [`RESUME_BELOW`]. Skipping before the
+//! encoder keeps the reference chain whole, which dropping an encoded P frame does not. A
+//! requested IDR (a viewer's PLI, a session that fell behind) waits until the wait is under
+//! [`RESUME_BELOW`]: an IDR into a full queue is what keeps it full. The first and the periodic
+//! IDRs and the 1 s keepalive go out as usual (at most one frame a second while skipping).
+//!
 //! Pure logic: `now`, the capture pts and the scheduler use one monotonic clock chosen by the
 //! caller (for PipeWire, CLOCK_MONOTONIC: `spa_meta_header.pts` is on it).
 
@@ -32,6 +41,12 @@ pub const MIN_PTS_STEP: Duration = Duration::from_nanos(11_112);
 
 /// Longest time without a frame while someone watches.
 pub const KEEPALIVE: Duration = Duration::from_secs(1);
+/// New frames are skipped once a NAL has waited longer than this in a session's queue...
+pub const SKIP_ABOVE: Duration = Duration::from_millis(100);
+/// ...until the longest wait is under this; a requested IDR also waits for it.
+pub const RESUME_BELOW: Duration = Duration::from_millis(33);
+/// While a requested IDR is held, how often [`FramePacer::next_wakeup`] asks to be polled again.
+pub const HELD_IDR_RECHECK: Duration = Duration::from_millis(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -64,6 +79,16 @@ pub struct FramePacer {
     idle: bool,
     /// Receivers came back and the IDR for them has not been sent yet
     resuming: bool,
+    /// Backpressure: skipping new frames (see the module documentation)
+    skipping: bool,
+    /// New frames skipped, in all
+    skipped: u64,
+    /// Requested IDRs that had to wait for the queues, in all; and whether the pending request
+    /// was already counted
+    idrs_held: u64,
+    held_counted: bool,
+    /// While a requested IDR is held: poll again from this time
+    recheck_at: Option<Duration>,
 }
 
 impl FramePacer {
@@ -78,7 +103,27 @@ impl FramePacer {
             last_pts: None,
             idle: true,
             resuming: false,
+            skipping: false,
+            skipped: 0,
+            idrs_held: 0,
+            held_counted: false,
+            recheck_at: None,
         }
+    }
+
+    /// New frames skipped because of the sessions' queues, in all.
+    pub fn skipped(&self) -> u64 {
+        self.skipped
+    }
+
+    /// Requested IDRs that waited for the sessions' queues, in all.
+    pub fn idrs_held(&self) -> u64 {
+        self.idrs_held
+    }
+
+    /// Whether new frames are being skipped now.
+    pub fn is_skipping(&self) -> bool {
+        self.skipping
     }
 
     /// Whether anyone receives the frames. With nobody, the pacer goes idle; when the first
@@ -119,8 +164,21 @@ impl FramePacer {
     }
 
     /// What to do at `now`: `Some` means encode the input surface now. Call it after every
-    /// event and when the timer set from [`Self::next_wakeup`] fires.
+    /// event and when the timer set from [`Self::next_wakeup`] fires. Without backpressure.
     pub fn poll(&mut self, now: Duration) -> Option<Encode> {
+        self.poll_under(now, Duration::ZERO)
+    }
+
+    /// [`Self::poll`] while the longest wait in the sessions' send queues is `queue_wait` (see
+    /// the module documentation).
+    pub fn poll_under(&mut self, now: Duration, queue_wait: Duration) -> Option<Encode> {
+        if self.skipping {
+            self.skipping = queue_wait >= RESUME_BELOW;
+        } else {
+            self.skipping = queue_wait > SKIP_ABOVE;
+        }
+        let idr_allowed = queue_wait < RESUME_BELOW;
+        self.recheck_at = None;
         if self.idle {
             return None;
         }
@@ -142,18 +200,24 @@ impl FramePacer {
             self.pending_frame = None;
             (now, Reason::Resume)
         } else if let Some(capture_pts) = self.pending_frame.take() {
+            if self.skipping {
+                self.skipped += 1;
+                self.note_held_idr(now);
+                return None;
+            }
             (capture_pts, Reason::NewFrame)
         } else {
             let last = self.last_encode?;
-            if self
+            let idr_ready = self
                 .idrs
                 .request_ready_at()
-                .is_some_and(|ready| now >= ready)
-            {
+                .is_some_and(|ready| now >= ready);
+            if idr_ready && idr_allowed {
                 (now, Reason::Keyframe)
             } else if now >= last + self.keepalive {
                 (now, Reason::Keepalive)
             } else {
+                self.note_held_idr(now);
                 return None;
             }
         };
@@ -165,13 +229,36 @@ impl FramePacer {
         };
         self.last_encode = Some(now);
         self.last_pts = Some(pts);
-        let idr_cause = self.idrs.next_idr(now);
+        // The resume IDR is for receivers that have nothing yet: never held
+        let idr_cause = self
+            .idrs
+            .next_idr_allowing(now, idr_allowed || reason == Reason::Resume);
+        if idr_cause.is_some() {
+            self.held_counted = false;
+        } else {
+            self.note_held_idr(now);
+        }
         Some(Encode {
             pts,
             idr: idr_cause.is_some(),
             idr_cause,
             reason,
         })
+    }
+
+    /// A requested IDR is ready but held for the queues: count it once, and poll again soon.
+    fn note_held_idr(&mut self, now: Duration) {
+        if self
+            .idrs
+            .request_ready_at()
+            .is_some_and(|ready| now >= ready)
+        {
+            if !self.held_counted {
+                self.idrs_held += 1;
+                self.held_counted = true;
+            }
+            self.recheck_at = Some(now + HELD_IDR_RECHECK);
+        }
     }
 
     /// When [`Self::poll`] can next return `Some` if no event comes first; `None` while idle or
@@ -194,7 +281,8 @@ impl FramePacer {
         }
         let mut deadline = last + self.keepalive;
         if let Some(ready) = self.idrs.request_ready_at() {
-            deadline = deadline.min(ready);
+            // A held IDR: not before the recheck (it would be polled in a loop)
+            deadline = deadline.min(self.recheck_at.map_or(ready, |at| ready.max(at)));
         }
         Some(deadline.max(allowed))
     }
@@ -514,5 +602,103 @@ mod tests {
                 .any(|(m, e)| *m > 2400 && e.reason == Reason::Keepalive),
             "keepalives come back after the idle period"
         );
+    }
+    /// A pacer at 30 fps with a picture encoded at `start` (the first IDR), a periodic IDR
+    /// every `gop` frames.
+    fn running(start: Duration, gop: u32) -> FramePacer {
+        let mut p = FramePacer::new(30, SECOND, IdrScheduler::new(gop, SECOND));
+        p.set_receivers(true);
+        p.frame_arrived(start);
+        assert!(p.poll(start).unwrap().idr);
+        p
+    }
+
+    /// A new frame at `at`, polled with the sessions' longest wait `wait_ms`.
+    fn frame_under(p: &mut FramePacer, at: Duration, wait_ms: u64) -> Option<Encode> {
+        p.frame_arrived(at);
+        p.poll_under(at, Duration::from_millis(wait_ms))
+    }
+
+    #[test]
+    fn test_backpressure_skips_over_100_ms_until_under_33_ms() {
+        let mut p = running(SECOND, 1000);
+        let frame = 34 * MS;
+        let mut t = SECOND;
+        let mut encoded = Vec::new();
+        // The longest wait as the frames come: rising over 100 ms, falling under 33
+        for wait in [0, 50, 101, 150, 90, 40, 33, 32, 60, 99, 100, 101] {
+            t += frame;
+            encoded.push(frame_under(&mut p, t, wait).is_some());
+        }
+        assert_eq!(
+            encoded,
+            [
+                true, true, false, false, false, false, false, true, true, true, true, false
+            ]
+        );
+        assert_eq!(p.skipped(), 6);
+        assert!(p.is_skipping());
+    }
+
+    #[test]
+    fn test_a_requested_idr_waits_for_the_queues() {
+        let mut p = running(SECOND, 1000);
+        let mut t = 3 * SECOND;
+        p.request_keyframe();
+        // 50 ms of queue: not skipping (never over 100), but the IDR waits; the frames go as P
+        for wait in [50, 40, 33] {
+            t += 34 * MS;
+            let e = frame_under(&mut p, t, wait).expect("encoded");
+            assert!(!e.idr, "held at {wait} ms");
+        }
+        assert_eq!(p.idrs_held(), 1, "one request, counted once");
+        // Past the fps cap with nothing new: still held, and polled again only after the
+        // recheck interval, not in a loop (the request was ready long ago)
+        t += 40 * MS;
+        assert_eq!(p.poll_under(t, 50 * MS), None);
+        let wakeup = p.next_wakeup().expect("a wakeup");
+        assert_eq!(wakeup, t + HELD_IDR_RECHECK);
+        // Under 33 ms: the IDR goes, at once (no new frame needed)
+        t += HELD_IDR_RECHECK;
+        let e = p.poll_under(t, 32 * MS).expect("the IDR");
+        assert!(e.idr);
+        assert_eq!(e.idr_cause, Some(IdrCause::Requested));
+        assert_eq!(e.reason, Reason::Keyframe);
+        // A later request is counted again if held
+        p.request_keyframe();
+        t += 2 * SECOND;
+        assert!(!frame_under(&mut p, t, 80).expect("P").idr);
+        assert_eq!(p.idrs_held(), 2);
+    }
+
+    #[test]
+    fn test_periodic_idrs_and_keepalives_are_not_held() {
+        // A GOP of 3 frames under 60 ms of queue: the periodic IDR still comes
+        let mut p = running(SECOND, 3);
+        let mut t = SECOND;
+        let idrs: Vec<bool> = (0..6)
+            .map(|_| {
+                t += 34 * MS;
+                frame_under(&mut p, t, 60).expect("encoded").idr
+            })
+            .collect();
+        assert_eq!(idrs, [false, false, true, false, false, true]);
+        // Skipping (200 ms) on a still screen: the keepalive still goes after 1 s
+        let mut still = running(SECOND, 1000);
+        assert_eq!(frame_under(&mut still, SECOND + 34 * MS, 200), None);
+        let keepalive = still.poll_under(2 * SECOND, 200 * MS).expect("keepalive");
+        assert_eq!(keepalive.reason, Reason::Keepalive);
+        assert!(!keepalive.idr);
+    }
+
+    #[test]
+    fn test_the_resume_idr_is_never_held() {
+        let mut p = idle_pacer();
+        p.set_receivers(true);
+        p.frame_arrived(SECOND);
+        // Even with a full queue somewhere (it cannot be: no receivers before)
+        let first = p.poll_under(SECOND + MS, 500 * MS).expect("resume");
+        assert!(first.idr);
+        assert_eq!(first.reason, Reason::Resume);
     }
 }

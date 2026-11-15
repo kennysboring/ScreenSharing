@@ -120,6 +120,12 @@ pub struct EncodeOptions {
     pub has_receivers: Box<dyn Fn() -> bool + Send>,
     /// Each NAL with the pts of its picture
     pub publish: Box<dyn FnMut(Nal, Duration) + Send>,
+    /// Backpressure: the longest a NAL has been waiting in the receivers' send queues; over
+    /// 100 ms new frames are skipped until it is under 33 ms, and a requested IDR waits for it
+    /// (see `vaapi_encoder::pacer::FramePacer::poll_under`). `None`: no backpressure.
+    pub queue_wait: Option<Box<dyn Fn() -> Duration + Send>>,
+    /// Frames skipped for the queues, in all, for whoever reads it (the rate controller)
+    pub skipped_total: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
 /// Called once with the negotiated picture size, when the capture is ready.
@@ -276,6 +282,8 @@ struct EncodeStats {
     qp_max: Option<u8>,
     /// Frames that were due but not encoded (the sessions' queues were full)
     skipped: u64,
+    /// Requested IDRs that waited for the sessions' queues
+    idrs_held: u64,
 }
 
 impl EncodeStats {
@@ -959,7 +967,29 @@ impl State {
         else {
             return Ok(());
         };
-        let Some(frame) = encoding.pacer.poll(monotonic_now()) else {
+        let queue_wait = encoding
+            .options
+            .queue_wait
+            .as_ref()
+            .map_or(Duration::ZERO, |wait| wait());
+        let (skipped_before, held_before) = (encoding.pacer.skipped(), encoding.pacer.idrs_held());
+        let polled = encoding.pacer.poll_under(monotonic_now(), queue_wait);
+        let skipped = encoding.pacer.skipped() - skipped_before;
+        let held = encoding.pacer.idrs_held() - held_before;
+        if skipped > 0 || held > 0 {
+            for s in [
+                &mut stats.window_encode,
+                &mut stats.total_encode,
+                &mut stats.second_encode,
+            ] {
+                s.skipped += skipped;
+                s.idrs_held += held;
+            }
+            if let Some(total) = &encoding.options.skipped_total {
+                total.fetch_add(skipped, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let Some(frame) = polled else {
             return Ok(());
         };
         let start = Instant::now();
@@ -1276,7 +1306,7 @@ impl State {
             eprintln!(
                 "capture:   encode: {} frames ({} IDR, avg {:.1} KB, {} keepalive), avg \
                  {encode_avg:.2} ms, max {:.2} ms, {:.0} kbit/s, {} | pts lag avg {lag_avg:.2} \
-                 ms, max {:.2} ms, unusable {} | P avg {:.1} KB, {}, skipped {}",
+                 ms, max {:.2} ms, unusable {} | P avg {:.1} KB, {}, skipped {}, IDRs held {}",
                 e.frames,
                 e.idrs,
                 e.idr_avg_kb(),
@@ -1292,7 +1322,8 @@ impl State {
                 s.pts_unusable,
                 e.p_avg_kb(),
                 e.qp(),
-                e.skipped
+                e.skipped,
+                e.idrs_held
             );
         }
         s.reset_window();
@@ -1444,7 +1475,7 @@ impl State {
             eprintln!(
                 "capture: total encoded {} frames ({} IDR, avg {:.1} KB, {} keepalive), {} bytes, \
                  first encode {:.2} ms, max {:.2} ms, filler NALs dropped {filler}, pts unusable \
-                 {} | P avg {:.1} KB, {}, skipped {}",
+                 {} | P avg {:.1} KB, {}, skipped {}, IDRs held {}",
                 e.frames,
                 e.idrs,
                 e.idr_avg_kb(),
@@ -1455,7 +1486,8 @@ impl State {
                 s.pts_unusable,
                 e.p_avg_kb(),
                 e.qp(),
-                e.skipped
+                e.skipped,
+                e.idrs_held
             );
         }
         #[cfg(feature = "diagnostics")]

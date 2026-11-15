@@ -554,6 +554,9 @@ pub struct RateController {
     tick_sent: Option<f64>,
     /// A sample since the last tick carried an IDR: the tick is left out of the freeze test
     tick_keyframe: bool,
+    /// The encoder skipped frames since the last tick (the sessions' queues were full): the
+    /// tick is left out of the freeze test too, the low rate is the link's, not the screen's
+    tick_skipped: bool,
     /// Time application-limited so far (across short exits), and since when not
     limited_total: Duration,
     not_limited_since: Option<Duration>,
@@ -585,6 +588,7 @@ impl RateController {
             floor_total: Duration::ZERO,
             tick_sent: None,
             tick_keyframe: false,
+            tick_skipped: false,
             limited_total: Duration::ZERO,
             not_limited_since: None,
             low_ticks: 0,
@@ -624,6 +628,11 @@ impl RateController {
             .entry(viewer)
             .or_insert_with(|| Viewer::new(sample.at))
             .observe(sample, &tuning);
+    }
+
+    /// The encoder skipped frames since the last tick (backpressure).
+    pub fn encoder_skipped(&mut self) {
+        self.tick_skipped = true;
     }
 
     /// The viewer's session closed.
@@ -769,11 +778,13 @@ impl RateController {
         let tuning = self.tuning;
         let sent = self.tick_sent.take();
         let keyframe = std::mem::take(&mut self.tick_keyframe);
+        let skipped = std::mem::take(&mut self.tick_skipped);
         // A tick is limited (low and no congestion), not limited (movement or congestion), or,
-        // with an IDR or no sample, neither: it neither counts nor breaks the stretch
+        // with an IDR, frames skipped for the queues, or no sample, neither: it neither counts
+        // nor breaks the stretch
         let limited = match sent {
             _ if congested => Some(false),
-            Some(_) if keyframe => None,
+            Some(_) if keyframe || skipped => None,
             Some(sent) => Some(sent < self.target_bps * tuning.app_limited_share),
             None => None,
         };
@@ -1399,6 +1410,41 @@ mod tests {
             keyframe_bytes: 150_000,
             ..at_rate(2_500_000)
         }
+    }
+
+    #[test]
+    fn test_seconds_with_skipped_frames_are_neutral_for_the_freeze() {
+        // The encoder skipping frames (the queues full): the rate falls under half the target
+        // because of the link, not the screen. Those ticks neither freeze nor end a freeze
+        let mut skipping = moving_at_ceiling();
+        let d: Vec<Decision> = (0..6)
+            .map(|i| {
+                let mut s = still(0);
+                s.at = S * (5 + i);
+                skipping.observe(1, s);
+                skipping.encoder_skipped();
+                skipping.tick(s.at)
+            })
+            .collect();
+        assert!(d.iter().all(|d| d.freeze.is_none()), "{d:?}");
+        assert!(!skipping.is_frozen());
+        // The same seconds without skips: frozen after 3
+        let mut still_screen = moving_at_ceiling();
+        let d = run(&mut still_screen, 5, (0..6).map(|_| still(0)));
+        assert!(matches!(d[2].freeze, Some(FreezeEvent::Started { .. })));
+        // Frozen, a skipping second does not end it either
+        let mut s = still(0);
+        s.at = S * 11;
+        still_screen.observe(
+            1,
+            Sample {
+                ..at_rate(3_000_000)
+            },
+        );
+        still_screen.observe(1, s);
+        still_screen.encoder_skipped();
+        assert!(still_screen.tick(s.at).freeze.is_none());
+        assert!(still_screen.is_frozen());
     }
 
     #[test]

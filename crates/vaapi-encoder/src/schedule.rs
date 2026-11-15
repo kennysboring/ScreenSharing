@@ -136,11 +136,21 @@ impl IdrScheduler {
 
     /// [`Self::next_is_idr`], saying why the frame is an IDR.
     pub fn next_idr(&mut self, now: Duration) -> Option<IdrCause> {
+        self.next_idr_allowing(now, true)
+    }
+
+    /// [`Self::next_idr`], with requested IDRs held back unless `requested_allowed`: a
+    /// request then stays pending (the first and the periodic IDRs are not held).
+    pub fn next_idr_allowing(
+        &mut self,
+        now: Duration,
+        requested_allowed: bool,
+    ) -> Option<IdrCause> {
         let cause = if self.last_idr.is_none() {
             Some(IdrCause::First)
         } else if self.since_idr >= self.gop {
             Some(IdrCause::Periodic)
-        } else if self.request_ready_at().is_some_and(|ready| now >= ready) {
+        } else if requested_allowed && self.request_ready_at().is_some_and(|ready| now >= ready) {
             Some(IdrCause::Requested)
         } else {
             None

@@ -647,6 +647,9 @@ async fn run() -> Result<(), String> {
                     o.take(&nal, pts);
                 }
             }),
+            // The probe has no sessions: no backpressure
+            queue_wait: None,
+            skipped_total: None,
         }
     });
     let (control, handle) = thread::spawn(

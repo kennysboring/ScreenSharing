@@ -4,6 +4,7 @@ mod keyframe;
 mod nack_responder;
 mod panel;
 mod peer;
+mod pressure;
 mod rate_adapt;
 mod rtp;
 #[cfg(feature = "screen")]
@@ -596,6 +597,8 @@ struct Adaptation {
     /// The hold reason last printed since the last rate change (its kind, see
     /// `HoldReason::kind`): a "rate: hold:" line only when it changes
     last_hold: Option<(u8, u8)>,
+    /// The encoder's skipped frames at the last tick (see `pressure`)
+    last_skipped: u64,
 }
 
 impl Adaptation {
@@ -612,6 +615,7 @@ impl Adaptation {
             started: tokio::time::Instant::now(),
             ticks: 0,
             last_hold: None,
+            last_skipped: 0,
         }
     }
 
@@ -646,6 +650,12 @@ impl Adaptation {
             self.previous.remove(&id);
             self.controller.forget(id.0);
         }
+        // Frames skipped for the queues since the last tick: the low rate is the link's
+        let skipped = source.frames_skipped();
+        if skipped > self.last_skipped {
+            self.controller.encoder_skipped();
+        }
+        self.last_skipped = skipped;
         let decision = self.controller.tick(now);
         if let Some(change) = self.applier.update(now, &decision) {
             self.last_hold = None;
