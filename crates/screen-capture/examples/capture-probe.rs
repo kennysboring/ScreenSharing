@@ -10,8 +10,9 @@
 //! Every mode but `--verify-h264` opens the portal and uses the GPU (the VPP; `--encode` and
 //! `--idle-sweep` also the VCE): it refuses unless the kernel is 6.18 LTS and
 //! `SCREENSHARING_GPU_RUN=1` is set, which only the scripts written for GPU runs do (see
-//! `vaapi_encoder::kernel::gpu_run_allowed`). `--check-args` reads the arguments, says what
-//! the run would do, and exits before the portal or the GPU.
+//! `vaapi_encoder::kernel::gpu_run_allowed`). `--check-args` reads the arguments, checks the
+//! output paths as the run would (each directory exists, no file exists yet, none inside a git
+//! work tree), says what the run would do, and exits before the portal or the GPU.
 //!
 //! `--encode` (3c) submits frames to the VCE: run it only on 6.18 LTS with your work saved. It
 //! simulates one viewer between FROM and TO seconds (default 3-20): idle before and after, an
@@ -506,6 +507,20 @@ fn describe_run(args: &Args) -> String {
     what
 }
 
+/// The files the run would write (`--dump-frame`, `--show-damage`, `--encode` and its
+/// `.pts.csv`): each directory must exist, no file may exist yet, and none may be inside a git
+/// work tree. `--check-args` runs it too, so a script finds out before the portal and the GPU.
+fn check_output_paths(args: &Args) -> Result<(), String> {
+    let times = args.encode.as_deref().map(times_path);
+    for path in [&args.dump_frame, &args.show_damage, &args.encode, &times]
+        .into_iter()
+        .flatten()
+    {
+        dump::check_dump_path(path)?;
+    }
+    Ok(())
+}
+
 /// Whether the run needs the GPU (and so the gate): every mode but the CPU verification.
 fn uses_gpu(args: &Args) -> bool {
     #[cfg(feature = "diagnostics")]
@@ -519,6 +534,7 @@ fn uses_gpu(args: &Args) -> bool {
 async fn run() -> Result<(), String> {
     let args = parse_args(std::env::args().skip(1))?;
     if args.check_args {
+        check_output_paths(&args)?;
         eprintln!(
             "capture-probe: arguments ok; the run would {}",
             describe_run(&args)
@@ -551,12 +567,7 @@ async fn run() -> Result<(), String> {
     if let Some(per_mode) = args.readback_bench {
         readback_bench_synthetic(per_mode)?;
     }
-    for path in [&args.dump_frame, &args.show_damage, &args.encode]
-        .into_iter()
-        .flatten()
-    {
-        dump::check_dump_path(path)?;
-    }
+    check_output_paths(&args)?;
     let store = TokenStore::from_env().map_err(|e| format!("restore token: {e}"))?;
     if args.forget_screen {
         store
@@ -1011,6 +1022,62 @@ mod tests {
         assert!(uses_gpu(&args));
         let what = describe_run(&args);
         assert!(what.contains("encode on the VCE"), "{what}");
+    }
+
+    /// A new directory under the system's temporary one, removed on drop (outside any work
+    /// tree on a normal system).
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("capture-probe-test-{name}-{}", std::process::id()));
+            std::fs::create_dir(&dir).expect("new temp dir");
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn with_encode(path: &std::path::Path) -> Args {
+        parse(&format!(
+            "--check-args --encode {} --rate-control vbr",
+            path.display()
+        ))
+        .expect("valid")
+    }
+
+    #[test]
+    fn test_check_args_refuses_an_output_inside_a_work_tree() {
+        // What the probe refused on 2026-11-15, now caught by --check-args: the harness'
+        // results directory became a git work tree
+        let dir = TempDir::new("worktree");
+        std::fs::create_dir_all(dir.0.join("harness/.git")).expect("fake .git");
+        std::fs::create_dir_all(dir.0.join("harness/results/run")).expect("run dir");
+        let inside = with_encode(&dir.0.join("harness/results/run/out.h264"));
+        let refused = check_output_paths(&inside).expect_err("inside a work tree");
+        assert!(refused.contains("git work tree"), "{refused}");
+        // This repository too
+        let repo = with_encode(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("out.h264"));
+        assert!(check_output_paths(&repo).is_err());
+    }
+
+    #[test]
+    fn test_check_args_accepts_a_new_output_outside_a_work_tree() {
+        let dir = TempDir::new("outside");
+        let out = dir.0.join("out.h264");
+        assert_eq!(check_output_paths(&with_encode(&out)), Ok(()));
+        // The .pts.csv beside it is written too: one already there is refused
+        std::fs::write(times_path(&out), b"x").expect("write");
+        let refused = check_output_paths(&with_encode(&out)).expect_err("csv exists");
+        assert!(refused.contains("already exists"), "{refused}");
+        // A directory that does not exist
+        let missing = with_encode(&dir.0.join("missing/out.h264"));
+        assert!(check_output_paths(&missing).is_err());
     }
 
     #[test]
