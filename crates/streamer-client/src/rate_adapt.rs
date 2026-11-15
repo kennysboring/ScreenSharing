@@ -150,6 +150,8 @@ pub struct Sample {
     pub new_report: bool,
     /// An IDR started leaving in the interval
     pub keyframe: bool,
+    /// Bytes of keyframe packets (SPS, PPS, IDR slices) among `bytes_sent`
+    pub keyframe_bytes: u64,
     pub rtt: Option<Duration>,
     pub jitter: Option<Duration>,
     /// The report's loss fraction (0..=1)
@@ -429,8 +431,8 @@ pub enum HoldReason {
     /// At the ceiling (the `--bitrate`)
     Ceiling,
     /// Every viewer clean, but the climb is capped at `cap_bps`: 1.5 times the peak sent over
-    /// the last 10 s without the seconds an IDR started in (`peak_bps`; `None` when every
-    /// second had one), never under 1 Mbit/s nor the floor
+    /// the last 10 s without the keyframes' bytes (`peak_bps`; `None` without a rate measured),
+    /// never under 1 Mbit/s nor the floor
     ClimbCap { cap_bps: f64, peak_bps: Option<f64> },
     /// The worst viewer is neither congested nor clean, because of this signal: NACKs between
     /// the clean and congested shares, the RTT 50 ms or more over its baseline, or the jitter
@@ -482,15 +484,14 @@ impl std::fmt::Display for HoldReason {
             HoldReason::ClimbCap { cap_bps, peak_bps } => match peak_bps {
                 Some(peak) => write!(
                     f,
-                    "climb cap {} kbit/s (1.5 x the 10 s peak sent without IDR seconds, {} \
-                     kbit/s)",
+                    "climb cap {} kbit/s (1.5 x the 10 s peak sent without the keyframes' bytes, \
+                     {} kbit/s)",
                     kbit(*cap_bps),
                     kbit(*peak)
                 ),
                 None => write!(
                     f,
-                    "climb cap {} kbit/s (every second of the last 10 s had an IDR: no peak \
-                     without one)",
+                    "climb cap {} kbit/s (no rate measured in the last 10 s)",
                     kbit(*cap_bps)
                 ),
             },
@@ -539,9 +540,9 @@ pub struct RateController {
     ceiling_bps: f64,
     target_bps: f64,
     viewers: HashMap<u32, Viewer>,
-    /// The rate each sample measured (bits per second), every viewer's, for the peaks, and
-    /// whether an IDR started in it
-    sent: VecDeque<(Duration, f64, bool)>,
+    /// The rate each sample measured (bits per second), every viewer's, for the peaks: all of
+    /// it, and without the keyframes' bytes
+    sent: VecDeque<(Duration, f64, f64)>,
     /// Each viewer's previous sample time, to turn bytes into a rate
     last_sample: HashMap<u32, Duration>,
     last_decrease: Option<Duration>,
@@ -604,7 +605,9 @@ impl RateController {
             let interval = sample.at.saturating_sub(previous).as_secs_f64();
             if interval > 0.0 {
                 let bps = sample.bytes_sent as f64 * 8.0 / interval;
-                self.sent.push_back((sample.at, bps, sample.keyframe));
+                let without_keyframes =
+                    sample.bytes_sent.saturating_sub(sample.keyframe_bytes) as f64 * 8.0 / interval;
+                self.sent.push_back((sample.at, bps, without_keyframes));
                 self.tick_sent = Some(self.tick_sent.map_or(bps, |peak| peak.max(bps)));
             }
         }
@@ -630,12 +633,13 @@ impl RateController {
     }
 
     /// The highest rate measured over the last `window` before `now`, if any; without the
-    /// seconds an IDR started in when `without_idrs` (an IDR alone is not what the screen needs).
-    fn peak_sent(&self, now: Duration, window: Duration, without_idrs: bool) -> Option<f64> {
+    /// keyframes' bytes when `without_keyframes` (an IDR is not what the screen needs: only the
+    /// P frames show that, and a second with an IDR still has them).
+    fn peak_sent(&self, now: Duration, window: Duration, without_keyframes: bool) -> Option<f64> {
         self.sent
             .iter()
-            .filter(|&&(t, _, idr)| now.saturating_sub(t) <= window && !(without_idrs && idr))
-            .map(|&(_, bps, _)| bps)
+            .filter(|&&(t, _, _)| now.saturating_sub(t) <= window)
+            .map(|&(_, bps, without)| if without_keyframes { without } else { bps })
             .reduce(f64::max)
     }
 
@@ -951,6 +955,7 @@ mod tests {
             packets_asked: asked,
             new_report: true,
             keyframe: false,
+            keyframe_bytes: 0,
             rtt: Some(100 * MS),
             jitter: Some(5 * MS),
             report_loss: Some(asked as f64 / 250.0),
@@ -1387,9 +1392,11 @@ mod tests {
     }
 
     /// A still second with a periodic IDR: 2.5 Mbit/s, over half the 4 Mbit/s target.
+    /// A still screen's second with a periodic IDR: 1.3 Mbit/s of P frames and a 150 KB IDR.
     fn still_with_idr() -> Sample {
         Sample {
             keyframe: true,
+            keyframe_bytes: 150_000,
             ..at_rate(2_500_000)
         }
     }
@@ -1426,6 +1433,34 @@ mod tests {
             .expect("expired");
         assert_eq!(expired, 59);
         assert_eq!(d[expired].target_bps, START_BPS);
+    }
+
+    #[test]
+    fn test_an_idr_every_second_leaves_the_climb_cap_at_1_5_times_the_p_frames() {
+        // The drop -> IDR cycle of 2026-11-15: an IDR in every second. Leaving those seconds
+        // out left no peak and the cap at the floor; leaving out only the IDR's bytes keeps the
+        // P frames: 2 Mbit/s of them, a 150 KB IDR on top, the cap at 3 Mbit/s
+        let mut c = controller();
+        let d = run(
+            &mut c,
+            0,
+            (0..20).map(|_| Sample {
+                keyframe: true,
+                keyframe_bytes: 150_000,
+                ..at_rate(2_000_000 + 150_000 * 8)
+            }),
+        );
+        let held = d.last().expect("decisions");
+        assert_eq!(held.target_bps, 3_000_000);
+        match held.hold {
+            Some(HoldReason::ClimbCap { cap_bps, peak_bps }) => {
+                assert!((cap_bps - 3_000_000.0).abs() < 1.0, "{cap_bps}");
+                assert!((peak_bps.unwrap_or(0.0) - 2_000_000.0).abs() < 1.0);
+            }
+            other => panic!("{other:?}"),
+        }
+        // It climbed there from the 2 Mbit/s start: +200 kbit/s a second
+        assert_eq!(d[1].action, Action::Increase);
     }
 
     #[test]
@@ -1606,14 +1641,15 @@ mod tests {
         assert_eq!(d[2].hold, Some(HoldReason::Ceiling));
         assert_eq!(d[2].hold.unwrap().kind(), (0, 0));
 
-        // Every second with an IDR: no peak without one, the cap is the floor (1.5 Mbit/s)
-        // under the 2 Mbit/s start
+        // Every second all IDR: nothing sent without the keyframes' bytes, the cap is the
+        // floor (1.5 Mbit/s) under the 2 Mbit/s start
         let mut idrs = controller();
         let d = run(
             &mut idrs,
             0,
             (0..4).map(|_| Sample {
                 keyframe: true,
+                keyframe_bytes: 3_000_000 / 8,
                 ..at_rate(3_000_000)
             }),
         );
@@ -1622,13 +1658,13 @@ mod tests {
             reason,
             HoldReason::ClimbCap {
                 cap_bps: f64::from(FLOOR_1080P30_BPS),
-                peak_bps: None
+                peak_bps: Some(0.0)
             }
         );
         assert!(
             reason
                 .to_string()
-                .contains("every second of the last 10 s had an IDR")
+                .contains("without the keyframes' bytes, 0 kbit/s")
         );
         assert_eq!(d[3].target_bps, START_BPS);
     }
@@ -1809,6 +1845,39 @@ mod tests {
                 .find(|(at, _)| *at > t - 1.0 && *at <= t)
                 .map(|&(_, e)| e)
         };
+        // The 10 s encode lines' IDR average (KB), by the time each window ends
+        let idr_windows: Vec<(f64, f64)> = log
+            .lines()
+            .filter_map(|l| {
+                let (t, text) = l.split_once(' ')?;
+                let rest = text.strip_prefix("capture:   encode: ")?;
+                let (_, rest) = rest.split_once(" IDR, avg ")?;
+                let (kb, _) = rest.split_once(" KB")?;
+                Some((t.parse::<f64>().ok()? - t0, kb.parse::<f64>().ok()?))
+            })
+            .collect();
+        // An IDR's size near `t` (bytes): the encoder's second when the recording has it, else
+        // the IDR average of the 10 s window around `t` (the nearest one with IDRs: the first
+        // window starts some seconds into the run)
+        let idr_bytes_at = |t: f64| {
+            encoder_at(t)
+                .filter(|e| e.idrs > 0)
+                .map(|e| e.idr_avg_kb)
+                .or_else(|| {
+                    idr_windows
+                        .iter()
+                        .filter(|&&(_, kb)| kb > 0.0)
+                        .min_by(|a, b| {
+                            let off = |end: f64| (end - 5.0 - t).abs();
+                            off(a.0).total_cmp(&off(b.0))
+                        })
+                        .map(|&(_, kb)| kb)
+                })
+                .map(|kb| kb * 1000.0)
+        };
+        if encoder_seconds.is_empty() && idr_windows.is_empty() {
+            println!("no IDR sizes in the log: the keyframes' bytes count as 0");
+        }
         let csv = std::fs::read_to_string(dir.join("receiver.csv")).expect("receiver.csv");
         let mut lines = csv.lines();
         let header: Vec<&str> = lines.next().expect("header").split(',').collect();
@@ -1853,8 +1922,13 @@ mod tests {
                 let sent = (row[recv] - p[recv]).max(0.0) as u64;
                 let sent_bytes = (row[bytes] - p[bytes]).max(0.0) as u64;
                 let asked = (row[nack] - p[nack]).max(0.0) as u64;
-                // The receiver decoded a keyframe in the second: the IDR's second
-                let keyframe = row[keyframes] > p[keyframes];
+                // The receiver decoded a keyframe in the second: the IDR's second, and its bytes
+                // (as many IDRs as it decoded, of the size the encoder reported near then)
+                let keyframes_decoded = (row[keyframes] - p[keyframes]).max(0.0);
+                let keyframe = keyframes_decoded > 0.0;
+                let keyframe_bytes = idr_bytes_at(t)
+                    .map_or(0, |b| (b * keyframes_decoded) as u64)
+                    .min(sent_bytes);
                 let lost = (row[lost] - p[lost]).max(0.0);
                 let report_loss = (lost / (sent as f64 + lost).max(1.0)).min(1.0);
                 let at = Duration::from_secs_f64(t);
@@ -1868,6 +1942,7 @@ mod tests {
                         packets_asked: asked,
                         new_report: true,
                         keyframe,
+                        keyframe_bytes,
                         rtt: None,
                         jitter: Some(jitter),
                         report_loss: Some(report_loss),

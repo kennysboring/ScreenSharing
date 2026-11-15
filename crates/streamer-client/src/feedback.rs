@@ -72,6 +72,9 @@ pub struct LinkCounters {
     /// IDRs that started leaving (a new one shows as a change): the rate controller leaves a
     /// second with an IDR out of its application-limited test
     pub keyframes_sent: u64,
+    /// Payload bytes of the keyframes' packets that left (their whole access units: SPS, PPS
+    /// and the IDR slices): the controller's climb cap leaves them out of the rate sent
+    pub keyframe_bytes_sent: u64,
     pub last_report: Option<ReportSample>,
 }
 
@@ -197,6 +200,9 @@ impl UniqueNacks {
 pub struct ResendCounter {
     link: SharedLink,
     newest: HashMap<u32, u16>,
+    /// Per stream: the RTP timestamp of the access unit being sent, and whether it is a
+    /// keyframe's
+    unit: HashMap<u32, (u32, bool)>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }
@@ -206,6 +212,7 @@ impl ResendCounter {
         Self {
             link,
             newest: HashMap::new(),
+            unit: HashMap::new(),
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
         }
@@ -223,6 +230,21 @@ pub fn starts_idr(payload: &[u8]) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether an RTP payload of H.264 carries an SPS (a single NAL, the first in a STAP-A, or the
+/// first fragment of one) or starts an IDR slice: a packet of a keyframe's access unit.
+pub fn keyframe_packet(payload: &[u8]) -> bool {
+    let sps = match payload {
+        [header, ..] if header & 0x1f == 7 => true,
+        // STAP-A: the indicator, then a 16-bit size, then the first NAL's header
+        [indicator, _, _, first, ..] if indicator & 0x1f == 24 => first & 0x1f == 7,
+        [indicator, fu_header, ..] if indicator & 0x1f == 28 => {
+            fu_header & 0x80 != 0 && fu_header & 0x1f == 7
+        }
+        _ => false,
+    };
+    sps || starts_idr(payload)
 }
 
 /// Whether `seq` is after `newest`, with wraparound (RFC 3550 A.1).
@@ -255,10 +277,23 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for ResendCounter {
                 self.newest.insert(packet.header.ssrc, seq);
                 let bytes = packet.payload.len() as u64;
                 let idr = starts_idr(&packet.payload);
+                // A keyframe's access unit: every packet with its timestamp, from the first
+                // one that shows it (the STAP-A with the SPS comes first)
+                let timestamp = packet.header.timestamp;
+                let unit = self
+                    .unit
+                    .entry(packet.header.ssrc)
+                    .or_insert((timestamp, false));
+                if unit.0 != timestamp {
+                    *unit = (timestamp, false);
+                }
+                unit.1 |= keyframe_packet(&packet.payload);
+                let keyframe_bytes = if unit.1 { bytes } else { 0 };
                 update(&self.link, |c| {
                     c.packets_sent += 1;
                     c.bytes_sent += bytes;
                     c.keyframes_sent += u64::from(idr);
+                    c.keyframe_bytes_sent += keyframe_bytes;
                 });
             } else {
                 let bytes = packet.payload.len() as u64;
@@ -302,6 +337,9 @@ pub fn sample_between(
             .saturating_sub(previous.packets_asked_unique),
         new_report,
         keyframe: now.keyframes_sent != previous.keyframes_sent,
+        keyframe_bytes: now
+            .keyframe_bytes_sent
+            .saturating_sub(previous.keyframe_bytes_sent),
         rtt: report.and_then(|r| r.rtt),
         jitter: report.map(|r| r.jitter),
         report_loss: report.map(|r| r.fraction_lost),
@@ -468,6 +506,69 @@ mod tests {
     }
 
     #[test]
+    fn test_keyframe_packets_are_recognised() {
+        assert!(keyframe_packet(&[0x67, 0x42]), "a single SPS");
+        assert!(
+            keyframe_packet(&[0x78, 0x00, 0x04, 0x67]),
+            "STAP-A, SPS first"
+        );
+        assert!(keyframe_packet(&[0x65, 0x88]), "a single IDR slice");
+        assert!(keyframe_packet(&[0x7c, 0x85]), "FU-A start of an IDR");
+        assert!(!keyframe_packet(&[0x7c, 0x45]), "FU-A end of an IDR");
+        assert!(
+            !keyframe_packet(&[0x78, 0x00, 0x04, 0x68]),
+            "STAP-A, PPS first"
+        );
+        assert!(!keyframe_packet(&[0x41, 0x9a]), "a P slice");
+        assert!(!keyframe_packet(&[]));
+    }
+
+    #[test]
+    fn test_resend_counter_counts_the_keyframes_access_unit_bytes() {
+        let link = SharedLink::default();
+        let mut counter = ResendCounter::new(Arc::clone(&link));
+        let packet = |seq: u16, timestamp: u32, payload: Vec<u8>| {
+            let mut p = rtp::Packet::default();
+            p.header.ssrc = 7;
+            p.header.sequence_number = seq;
+            p.header.timestamp = timestamp;
+            p.payload = payload.into();
+            TaggedPacket {
+                now: Instant::now(),
+                transport: Default::default(),
+                message: AttributedPacket::from(Packet::Rtp(p)),
+            }
+        };
+        let filled = |head: &[u8], len: usize| {
+            let mut v = head.to_vec();
+            v.resize(len, 0x88);
+            v
+        };
+        // A P frame (100 B), the keyframe's unit: STAP-A with SPS and PPS (20 B), the IDR in
+        // two FU-A fragments (1000 B, 500 B), then a P frame (300 B) and its resend
+        for p in [
+            packet(1, 3000, filled(&[0x41], 100)),
+            packet(2, 6000, filled(&[0x78, 0x00, 0x04, 0x67], 20)),
+            packet(3, 6000, filled(&[0x7c, 0x85], 1000)),
+            packet(4, 6000, filled(&[0x7c, 0x45], 500)),
+            packet(5, 9000, filled(&[0x41], 300)),
+            packet(3, 6000, filled(&[0x7c, 0x85], 1000)),
+        ] {
+            counter.handle_write(p).unwrap();
+        }
+        let c = snapshot(&link);
+        assert_eq!(c.bytes_sent, 1920);
+        assert_eq!(c.keyframes_sent, 1);
+        assert_eq!(
+            c.keyframe_bytes_sent, 1520,
+            "SPS/PPS and the IDR, not the resend"
+        );
+        // The sample carries them
+        let sample = sample_between(&LinkCounters::default(), &c, Duration::from_secs(1));
+        assert_eq!((sample.bytes_sent, sample.keyframe_bytes), (1920, 1520));
+    }
+
+    #[test]
     fn test_starts_idr_on_a_single_nal_or_the_first_fragment() {
         assert!(starts_idr(&[0x65, 0x88]), "a single IDR slice");
         assert!(starts_idr(&[0x7c, 0x85, 0x88]), "FU-A, start, type 5");
@@ -576,6 +677,7 @@ mod tests {
             denied_budget: 1,
             reports: 0,
             keyframes_sent: 0,
+            keyframe_bytes_sent: 0,
             last_report: None,
         };
         assert_eq!(

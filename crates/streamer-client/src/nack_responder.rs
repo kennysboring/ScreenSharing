@@ -19,7 +19,7 @@
 //! [`ResendCounter`](crate::feedback::ResendCounter), below this slot, counts them. The denials
 //! are counted per reason in the session's link counters.
 
-use crate::feedback::{self, SharedLink, starts_idr};
+use crate::feedback::{self, SharedLink, keyframe_packet};
 use crate::video::TargetRate;
 use rtc::{
     interceptor::{Attribute, AttributedPacket, Interceptor, Packet, StreamInfo, TaggedPacket},
@@ -63,21 +63,6 @@ struct Held {
     at: Instant,
     bytes: usize,
     last_resent: Option<Instant>,
-}
-
-/// Whether an RTP payload of H.264 carries an SPS (a single NAL or the first in a STAP-A, or
-/// the first fragment of one) or starts an IDR slice: a keyframe's access unit.
-fn keyframe_packet(payload: &[u8]) -> bool {
-    let sps = match payload {
-        [header, ..] if header & 0x1f == 7 => true,
-        // STAP-A: the indicator, then a 16-bit size, then the first NAL's header
-        [indicator, _, _, first, ..] if indicator & 0x1f == 24 => first & 0x1f == 7,
-        [indicator, fu_header, ..] if indicator & 0x1f == 28 => {
-            fu_header & 0x80 != 0 && fu_header & 0x1f == 7
-        }
-        _ => false,
-    };
-    sps || starts_idr(payload)
 }
 
 /// Whether `seq` is before `other`, with wraparound (RFC 3550 A.1).
@@ -606,24 +591,6 @@ mod tests {
         assert_eq!(ask(&mut r, nack, t0), [1, 2]);
         assert_eq!(denials(&link), (0, 2, 0, 0));
         assert_eq!(r.streams[&SSRC].newest, Some(2));
-    }
-
-    #[test]
-    fn test_keyframe_packets_are_recognised() {
-        assert!(keyframe_packet(&[0x67, 0x42]), "a single SPS");
-        assert!(
-            keyframe_packet(&[0x78, 0x00, 0x04, 0x67]),
-            "STAP-A, SPS first"
-        );
-        assert!(keyframe_packet(&[0x65, 0x88]), "a single IDR slice");
-        assert!(keyframe_packet(&[0x7c, 0x85]), "FU-A start of an IDR");
-        assert!(!keyframe_packet(&[0x7c, 0x45]), "FU-A end of an IDR");
-        assert!(
-            !keyframe_packet(&[0x78, 0x00, 0x04, 0x68]),
-            "STAP-A, PPS first"
-        );
-        assert!(!keyframe_packet(&[0x41, 0x9a]), "a P slice");
-        assert!(!keyframe_packet(&[]));
     }
 
     #[test]
