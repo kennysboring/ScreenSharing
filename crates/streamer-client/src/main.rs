@@ -593,6 +593,9 @@ struct Adaptation {
     previous: HashMap<ViewerId, feedback::LinkCounters>,
     started: tokio::time::Instant,
     ticks: u64,
+    /// The hold reason last printed since the last rate change (its kind, see
+    /// `HoldReason::kind`): a "rate: hold:" line only when it changes
+    last_hold: Option<(u8, u8)>,
 }
 
 impl Adaptation {
@@ -608,6 +611,7 @@ impl Adaptation {
             previous: HashMap::new(),
             started: tokio::time::Instant::now(),
             ticks: 0,
+            last_hold: None,
         }
     }
 
@@ -644,10 +648,18 @@ impl Adaptation {
         }
         let decision = self.controller.tick(now);
         if let Some(change) = self.applier.update(now, &decision) {
+            self.last_hold = None;
             println!("{change}");
             (self.setter.set)(change.to_bps);
             // The sessions' buckets follow the encoder's rate
             source.rate_changed(change.to_bps);
+        }
+        // Why the target is not moving, once per change of reason between rate changes
+        if let Some(hold) = decision.hold
+            && self.last_hold != Some(hold.kind())
+        {
+            self.last_hold = Some(hold.kind());
+            println!("rate: hold: {hold}");
         }
         match decision.floor {
             Some(rate_adapt::FloorEvent::Entered { viewer, signal }) => println!(

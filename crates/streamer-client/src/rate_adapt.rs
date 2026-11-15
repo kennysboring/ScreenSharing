@@ -369,8 +369,14 @@ impl Viewer {
         let jitter_clean = jitter.is_none_or(|(now, base)| clean_jitter(now, Some(base)));
         if nacks < tuning.nack_clean && rtt_clean && jitter_clean {
             (Condition::Clean, None)
+        } else if nacks >= tuning.nack_clean {
+            // Neither: the signal that is not clean, for the hold reason
+            (Condition::Neither, Some(Signal::Nacks(nacks)))
+        } else if let Some((now, baseline)) = rtt.filter(|_| !rtt_clean) {
+            (Condition::Neither, Some(Signal::Rtt { now, baseline }))
         } else {
-            (Condition::Neither, None)
+            let (now, baseline) = jitter.unwrap_or_default();
+            (Condition::Neither, Some(Signal::Jitter { now, baseline }))
         }
     }
 }
@@ -417,6 +423,102 @@ pub enum FloorEvent {
     Left { after: Duration },
 }
 
+/// Why the target did not move at a tick (no decrease, no increase).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum HoldReason {
+    /// At the ceiling (the `--bitrate`)
+    Ceiling,
+    /// Every viewer clean, but the climb is capped at `cap_bps`: 1.5 times the peak sent over
+    /// the last 10 s without the seconds an IDR started in (`peak_bps`; `None` when every
+    /// second had one), never under 1 Mbit/s nor the floor
+    ClimbCap { cap_bps: f64, peak_bps: Option<f64> },
+    /// The worst viewer is neither congested nor clean, because of this signal: NACKs between
+    /// the clean and congested shares, the RTT 50 ms or more over its baseline, or the jitter
+    /// at or over twice its baseline + 5 ms
+    NotClean { viewer: u32, signal: Signal },
+    /// A decrease was due, but the last one was under 2 s ago
+    WaitingAfterDecrease,
+    /// Clean, but the last decrease was under 2 s ago
+    AfterDecrease,
+    /// A viewer has been silent for a while
+    Silent { viewer: u32 },
+    /// Application-limited: the target and the climb cap are frozen
+    Frozen,
+    /// The tick a freeze expired: the target is where the expiry put it
+    Expired,
+    /// No viewer
+    NoViewers,
+}
+
+impl HoldReason {
+    /// Which reason, without its values: the log line changes only when this does.
+    pub fn kind(&self) -> (u8, u8) {
+        let signal = |s: &Signal| match s {
+            Signal::Nacks(_) => 0,
+            Signal::Rtt { .. } => 1,
+            Signal::Jitter { .. } => 2,
+            Signal::ReportLoss(_) => 3,
+            Signal::Silent(_) => 4,
+        };
+        match self {
+            HoldReason::Ceiling => (0, 0),
+            HoldReason::ClimbCap { .. } => (1, 0),
+            HoldReason::NotClean { signal: s, .. } => (2, signal(s)),
+            HoldReason::WaitingAfterDecrease => (3, 0),
+            HoldReason::AfterDecrease => (4, 0),
+            HoldReason::Silent { .. } => (5, 0),
+            HoldReason::Frozen => (6, 0),
+            HoldReason::Expired => (7, 0),
+            HoldReason::NoViewers => (8, 0),
+        }
+    }
+}
+
+impl std::fmt::Display for HoldReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let kbit = |bps: f64| (bps / 1000.0).round();
+        match self {
+            HoldReason::Ceiling => write!(f, "at the ceiling"),
+            HoldReason::ClimbCap { cap_bps, peak_bps } => match peak_bps {
+                Some(peak) => write!(
+                    f,
+                    "climb cap {} kbit/s (1.5 x the 10 s peak sent without IDR seconds, {} \
+                     kbit/s)",
+                    kbit(*cap_bps),
+                    kbit(*peak)
+                ),
+                None => write!(
+                    f,
+                    "climb cap {} kbit/s (every second of the last 10 s had an IDR: no peak \
+                     without one)",
+                    kbit(*cap_bps)
+                ),
+            },
+            HoldReason::NotClean { viewer, signal } => {
+                write!(f, "viewer {viewer} not clean: ")?;
+                match signal {
+                    Signal::Jitter { now, baseline } => write!(
+                        f,
+                        "jitter {:.1} ms vs baseline {:.1} ms (clean under {:.1} ms)",
+                        now.as_secs_f64() * 1000.0,
+                        baseline.as_secs_f64() * 1000.0,
+                        baseline.as_secs_f64() * 2000.0 + 5.0
+                    ),
+                    other => write!(f, "{other}"),
+                }
+            }
+            HoldReason::WaitingAfterDecrease => {
+                write!(f, "congested, but the last decrease was under 2 s ago")
+            }
+            HoldReason::AfterDecrease => write!(f, "clean, the last decrease under 2 s ago"),
+            HoldReason::Silent { viewer } => write!(f, "viewer {viewer} silent"),
+            HoldReason::Frozen => write!(f, "application-limited (frozen)"),
+            HoldReason::Expired => write!(f, "the application-limited freeze just expired"),
+            HoldReason::NoViewers => write!(f, "no viewer"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Decision {
     pub target_bps: u32,
@@ -425,6 +527,8 @@ pub struct Decision {
     pub floor: Option<FloorEvent>,
     /// Set on the tick an application-limited freeze starts or ends
     pub freeze: Option<FreezeEvent>,
+    /// Why the target did not move, on a tick it did not
+    pub hold: Option<HoldReason>,
 }
 
 /// The target rate of the shared encoder, from every viewer's samples.
@@ -555,9 +659,11 @@ impl RateController {
             .is_some_and(|at| now.saturating_sub(at) < tuning.hold_after_decrease);
         let congested = matches!(worst, Some((_, (Condition::Congested, _))));
         let freeze = self.track_freeze(now, elapsed, congested);
+        let mut hold = None;
         let action = match worst {
             Some((viewer, (Condition::Congested, Some(signal)))) => {
                 if holding {
+                    hold = Some(HoldReason::WaitingAfterDecrease);
                     Action::Waiting
                 } else {
                     // Anchored to what the stream sends only when that says something about
@@ -573,8 +679,14 @@ impl RateController {
                     Action::Decrease { viewer, signal }
                 }
             }
-            Some((viewer, (Condition::Uncertain, _))) => Action::Uncertain { viewer },
-            _ if self.frozen.is_some() => Action::Frozen,
+            Some((viewer, (Condition::Uncertain, _))) => {
+                hold = Some(HoldReason::Silent { viewer });
+                Action::Uncertain { viewer }
+            }
+            _ if self.frozen.is_some() => {
+                hold = Some(HoldReason::Frozen);
+                Action::Frozen
+            }
             // The tick a freeze expires leaves the target where the expiry put it
             Some((_, (Condition::Clean, _)))
                 if !holding && freeze != Some(FreezeEvent::Expired) =>
@@ -583,8 +695,8 @@ impl RateController {
                     .cap_floor
                     .filter(|&(until, _)| now < until)
                     .map_or(0.0, |(_, cap)| cap);
-                let cap = self
-                    .peak_sent(now, tuning.increase_peak_window, true)
+                let peak = self.peak_sent(now, tuning.increase_peak_window, true);
+                let cap = peak
                     .map_or(0.0, |peak| peak * tuning.increase_cap_factor)
                     .max(f64::from(MIN_INCREASE_CAP_BPS))
                     .max(self.floor_bps)
@@ -597,8 +709,32 @@ impl RateController {
                     self.target_bps = raised;
                     Action::Increase
                 } else {
+                    hold = Some(if self.target_bps >= self.ceiling_bps {
+                        HoldReason::Ceiling
+                    } else {
+                        HoldReason::ClimbCap {
+                            cap_bps: cap,
+                            peak_bps: peak,
+                        }
+                    });
                     Action::Hold
                 }
+            }
+            Some((_, (Condition::Clean, _))) => {
+                hold = Some(if freeze == Some(FreezeEvent::Expired) {
+                    HoldReason::Expired
+                } else {
+                    HoldReason::AfterDecrease
+                });
+                Action::Hold
+            }
+            Some((viewer, (Condition::Neither, Some(signal)))) => {
+                hold = Some(HoldReason::NotClean { viewer, signal });
+                Action::Hold
+            }
+            None => {
+                hold = Some(HoldReason::NoViewers);
+                Action::Hold
             }
             _ => Action::Hold,
         };
@@ -608,6 +744,7 @@ impl RateController {
             action,
             floor,
             freeze,
+            hold,
         }
     }
 
@@ -1429,12 +1566,94 @@ mod tests {
         assert_eq!(at_ceiling, Some(24), "{targets:?}");
     }
 
+    #[test]
+    fn test_jitter_between_clean_and_congested_holds_until_its_baseline_expires() {
+        // What held C (2026-11-15) at 2.4 Mbit/s from 3 to 32 s: jitter 30 ms for 2 s (the
+        // baseline), then 100 ms: under 4x the baseline (not congested), over 2x + 5 ms (not
+        // clean). The target holds until the clean samples leave the 30 s window; then 100 ms
+        // is the baseline, clean, and the climb resumes
+        let mut c = controller();
+        let samples = (0..40).map(|i| Sample {
+            jitter: Some(if i < 2 { 30 * MS } else { 100 * MS }),
+            ..at_rate(3_000_000)
+        });
+        let d = run(&mut c, 0, samples);
+        assert_eq!(d[1].action, Action::Increase);
+        let reason = HoldReason::NotClean {
+            viewer: 1,
+            signal: Signal::Jitter {
+                now: 100 * MS,
+                baseline: 30 * MS,
+            },
+        };
+        let jitter_hold = Some(reason);
+        for (i, decision) in d.iter().enumerate().take(32).skip(2) {
+            assert_eq!(decision.hold, jitter_hold, "t = {i} s");
+            assert_eq!(decision.target_bps, d[1].target_bps);
+        }
+        assert_eq!(d[32].action, Action::Increase, "baseline expired at 32 s");
+        assert_eq!(d[32].hold, None);
+        assert_eq!(
+            reason.to_string(),
+            "viewer 1 not clean: jitter 100.0 ms vs baseline 30.0 ms (clean under 65.0 ms)"
+        );
+    }
+
+    #[test]
+    fn test_hold_reasons_at_the_ceiling_and_at_the_climb_cap() {
+        let mut top = at_ceiling();
+        let d = run(&mut top, 0, (0..3).map(|_| at_rate(3_000_000)));
+        assert_eq!(d[2].hold, Some(HoldReason::Ceiling));
+        assert_eq!(d[2].hold.unwrap().kind(), (0, 0));
+
+        // Every second with an IDR: no peak without one, the cap is the floor (1.5 Mbit/s)
+        // under the 2 Mbit/s start
+        let mut idrs = controller();
+        let d = run(
+            &mut idrs,
+            0,
+            (0..4).map(|_| Sample {
+                keyframe: true,
+                ..at_rate(3_000_000)
+            }),
+        );
+        let reason = d[3].hold.expect("held");
+        assert_eq!(
+            reason,
+            HoldReason::ClimbCap {
+                cap_bps: f64::from(FLOOR_1080P30_BPS),
+                peak_bps: None
+            }
+        );
+        assert!(
+            reason
+                .to_string()
+                .contains("every second of the last 10 s had an IDR")
+        );
+        assert_eq!(d[3].target_bps, START_BPS);
+    }
+
+    #[test]
+    fn test_moving_ticks_carry_no_hold_reason() {
+        let mut c = controller();
+        let d = run(
+            &mut c,
+            0,
+            [at_rate(3_000_000), at_rate(3_000_000), sample(50)],
+        );
+        assert_eq!(d[1].action, Action::Increase);
+        assert_eq!(d[1].hold, None);
+        assert!(matches!(d[2].action, Action::Decrease { .. }));
+        assert_eq!(d[2].hold, None);
+    }
+
     fn decision(target_bps: u32, action: Action) -> Decision {
         Decision {
             target_bps,
             action,
             floor: None,
             freeze: None,
+            hold: None,
         }
     }
 
@@ -1547,7 +1766,9 @@ mod tests {
         let mut c = RateController::new(FLOOR_1080P30_BPS, ceiling, Tuning::default());
         let mut prev: Option<&Vec<f64>> = None;
         let mut second = 1.0;
-        println!("  t(s)  sent kbit/s  nack%  jitter  RRloss  target  action");
+        println!(
+            "  t(s)  sent kbit/s  nack%  jitter  RRloss  target  jbase  cap   IDR  action (why held)"
+        );
         for row in &rows {
             let t = row[wall] - t0;
             if t < second {
@@ -1583,6 +1804,16 @@ mod tests {
                     Action::Decrease { signal, .. } => format!("DECREASE ({signal})"),
                     other => format!("{other:?}"),
                 };
+                if let Some(hold) = d.hold {
+                    action += &format!(" ({hold})");
+                }
+                let jitter_base = c
+                    .viewers
+                    .get(&1)
+                    .and_then(|v| v.jitter_base.min())
+                    .map_or("-".to_owned(), |b| {
+                        format!("{:.0}ms", b.as_secs_f64() * 1000.0)
+                    });
                 match d.freeze {
                     Some(FreezeEvent::Started { .. }) => action += "  [frozen]",
                     Some(other) => action += &format!("  [unfrozen: {other:?}]"),
@@ -1596,12 +1827,15 @@ mod tests {
                     None => {}
                 }
                 println!(
-                    "{t:6.1} {:9.0} {:6.1} {:6.1}ms {:6.1}% {:7}  {action}",
+                    "{t:6.1} {:9.0} {:6.1} {:6.1}ms {:6.1}% {:7} {jitter_base:>6} {:5.0} {:>4}  \
+                     {action}",
                     sent_bytes as f64 * 8.0 / interval.max(0.001) / 1000.0,
                     100.0 * asked as f64 / sent.max(1) as f64,
                     jitter.as_secs_f64() * 1000.0,
                     report_loss * 100.0,
-                    d.target_bps / 1000
+                    d.target_bps / 1000,
+                    c.last_cap / 1000.0,
+                    if keyframe { "yes" } else { "" }
                 );
             }
             prev = Some(row);
