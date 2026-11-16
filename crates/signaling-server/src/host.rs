@@ -1,5 +1,6 @@
 //! Host WebSocket: checks the host token, then relays signaling between the host and the viewers.
 
+use crate::keepalive::{Keepalive, KeepaliveTiming, Tick};
 use crate::rooms::close_message;
 use crate::rooms::{
     MAX_MESSAGE_SIZE, SharedState, is_current_host, register_host, remove_viewer, unregister_host,
@@ -29,6 +30,7 @@ pub async fn ws_host(
     State(state): State<SharedState>,
     Extension(turn): Extension<SharedTurn>,
     Extension(shutdown): Extension<Shutdown>,
+    Extension(keepalive): Extension<KeepaliveTiming>,
     header: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<response::Response, StatusCode> {
@@ -57,7 +59,7 @@ pub async fn ws_host(
     Ok(ws
         .max_message_size(MAX_MESSAGE_SIZE)
         .on_upgrade(move |socket| {
-            web_socket_upgrade_host(socket, receiver, id, state, room_id, stopping)
+            web_socket_upgrade_host(socket, receiver, id, state, room_id, stopping, keepalive)
         }))
 }
 
@@ -68,10 +70,12 @@ async fn web_socket_upgrade_host(
     state: SharedState,
     room_id: String,
     mut stopping: Stopping,
+    keepalive: KeepaliveTiming,
 ) {
     println!("WebSocket established");
 
     let (mut sink, mut stream) = socket.split();
+    let mut keepalive = Keepalive::new(keepalive);
 
     loop {
         tokio::select! {
@@ -95,11 +99,19 @@ async fn web_socket_upgrade_host(
             ws_stream = stream.next() => {
                 match ws_stream {
                     Some(Ok(Message::Text(msg))) => if !handle_host_message(&msg, &state, &room_id, id_host) { break; },
+                    Some(Ok(Message::Pong(_))) => keepalive.pong(),
                     Some(Ok(Message::Close(_))) => break,
                     Some(Err(_)) => break,
                     None => break,
                     _ => continue,
 
+                }
+            }
+            tick = keepalive.tick() => match tick {
+                Tick::Ping => if sink.send(Message::Ping(Default::default())).await.is_err() { break; },
+                Tick::Dead => {
+                    println!("host: no pong within the keepalive timeout, closing");
+                    break;
                 }
             }
         }

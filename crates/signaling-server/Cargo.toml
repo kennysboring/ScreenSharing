@@ -17,9 +17,15 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # HMAC-SHA1 and base64 for the TURN credentials (ring already backs rustls)
 ring = "0.17"
 base64 = "0.22"
+# TCP keepalive on the accepted sockets (limits.rs)
+socket2 = { version = "0.6", features = ["all"] }
 
 [dev-dependencies]
+# Virtual time (start_paused) for the keepalive's timing tests
+tokio = { workspace = true, features = ["test-util"] }
 # Test certificates, a TLS client, and calling the routers directly
 rcgen = "0.14"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 tower = { version = "0.5", features = ["util"] }
+# A WebSocket client for the keepalive tests
+tokio-tungstenite = { workspace = true }

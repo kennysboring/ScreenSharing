@@ -1,5 +1,6 @@
 //! Viewer WebSocket: adds the viewer to the room, then relays its signaling to the host.
 
+use crate::keepalive::{Keepalive, KeepaliveTiming, Tick};
 use crate::rooms::{
     CAPACITY_CHANNEL, MAX_MESSAGE_SIZE, Room, SharedState, close_message, remove_viewer,
 };
@@ -93,6 +94,7 @@ pub async fn ws_viewer(
     State(state): State<SharedState>,
     Extension(turn): Extension<SharedTurn>,
     Extension(shutdown): Extension<Shutdown>,
+    Extension(keepalive): Extension<KeepaliveTiming>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Result<Response, StatusCode> {
@@ -113,7 +115,9 @@ pub async fn ws_viewer(
             Ok(ws
                 .max_message_size(MAX_MESSAGE_SIZE)
                 .on_upgrade(move |socket| {
-                    web_socket_upgrade_viewer(socket, receiver, id, state, room_id, stopping)
+                    web_socket_upgrade_viewer(
+                        socket, receiver, id, state, room_id, stopping, keepalive,
+                    )
                 }))
         }
         // Upgraded only to say why and close: the page waits and tries again
@@ -134,10 +138,12 @@ async fn web_socket_upgrade_viewer(
     state: SharedState,
     room_id: String,
     mut stopping: Stopping,
+    keepalive: KeepaliveTiming,
 ) {
     println!("viewer connected");
 
     let (mut sink, mut stream) = socket.split();
+    let mut keepalive = Keepalive::new(keepalive);
 
     loop {
         tokio::select! {
@@ -161,10 +167,20 @@ async fn web_socket_upgrade_viewer(
             ws_stream = stream.next() => {
                 match ws_stream {
                     Some(Ok(Message::Text(msg))) => if !handle_viewer_message(&msg, &state, &room_id, id) {break;},
+                    Some(Ok(Message::Pong(_))) => keepalive.pong(),
                     Some(Ok(Message::Close(_))) => break,
                     Some(Err(_)) => break,
                     None => break,
                     _ => continue,
+                }
+            }
+            tick = keepalive.tick() => match tick {
+                Tick::Ping => if sink.send(Message::Ping(Default::default())).await.is_err() { break; },
+                Tick::Dead => {
+                    // Gone without closing (its network, most likely): free its place and
+                    // tell the host (ViewerLeft, below)
+                    println!("viewer: no pong within the keepalive timeout, closing");
+                    break;
                 }
             }
         }
@@ -343,5 +359,154 @@ mod tests {
         }
         assert!(matches!(admit_viewer(&mut r, None), Admission::Unavailable));
         assert_eq!(r.viewers.len(), MAX_VIEWERS_PER_ROOM);
+    }
+    // ---- Keepalive over a real server and WebSocket clients ----
+
+    /// A server on a free local port with the viewer route, a per-IP limit, and a 100 ms ping
+    /// with a 300 ms pong timeout; a room "r" whose host is the returned receiver.
+    async fn keepalive_server() -> (
+        std::net::SocketAddr,
+        crate::limits::IpLimit,
+        tokio::sync::mpsc::Receiver<ServerToHost>,
+        axum_server::Handle<std::net::SocketAddr>,
+    ) {
+        use axum::{Router, routing::get};
+        let (host_tx, host_rx) = channel(CAPACITY_CHANNEL);
+        let state: SharedState = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::rooms::AllRooms(HashMap::from([(
+                "r".to_owned(),
+                room(Some(Host {
+                    id: Uuid::new_v4(),
+                    sender: host_tx,
+                })),
+            )])),
+        ));
+        let app = Router::new()
+            .route("/ws/viewer/{room_id}", get(ws_viewer))
+            .layer(Extension(SharedTurn::new(None)))
+            .layer(Extension(Shutdown::new()))
+            .layer(Extension(KeepaliveTiming {
+                ping_every: std::time::Duration::from_millis(100),
+                pong_within: std::time::Duration::from_millis(300),
+            }))
+            .with_state(state);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.set_nonblocking(true).expect("nonblocking");
+        let addr = listener.local_addr().expect("addr");
+        let limit = crate::limits::IpLimit::new(4);
+        let handle = axum_server::Handle::new();
+        let server = crate::limits::plain_server(
+            listener,
+            limit.clone(),
+            crate::limits::HEADER_READ_TIMEOUT,
+        )
+        .expect("server")
+        .handle(handle.clone());
+        tokio::spawn(server.serve(app.into_make_service()));
+        (addr, limit, host_rx, handle)
+    }
+
+    /// A viewer's WebSocket to room "r", as the page opens it (same Origin).
+    async fn viewer_socket(
+        addr: std::net::SocketAddr,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("ws://{addr}/ws/viewer/r")
+            .into_client_request()
+            .expect("request");
+        request
+            .headers_mut()
+            .insert(ORIGIN, format!("http://{addr}").parse().expect("origin"));
+        tokio_tungstenite::connect_async(request)
+            .await
+            .expect("connect")
+            .0
+    }
+
+    /// The next message the host gets other than ViewerJoined, within `wait`.
+    async fn host_hears(
+        rx: &mut tokio::sync::mpsc::Receiver<ServerToHost>,
+        wait: std::time::Duration,
+    ) -> Option<ServerToHost> {
+        tokio::time::timeout(wait, async {
+            loop {
+                match rx.recv().await {
+                    Some(ServerToHost::ViewerJoined { .. }) => continue,
+                    other => return other,
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    #[tokio::test]
+    async fn test_a_viewer_that_stops_answering_is_closed_and_the_host_told() {
+        let (addr, limit, mut host_rx, handle) = keepalive_server().await;
+        let ip = addr.ip();
+        // Connected, then never read again: no pong goes back (the client answers pings only
+        // while it reads), and the TCP connection stays open on this side
+        let socket = viewer_socket(addr).await;
+        assert_eq!(limit.open(ip), 1);
+        let started = std::time::Instant::now();
+        let heard = host_hears(&mut host_rx, std::time::Duration::from_secs(3)).await;
+        assert_eq!(
+            heard,
+            Some(ServerToHost::ViewerLeft {
+                viewer_id: ViewerId(0)
+            })
+        );
+        // At the first tick past 300 ms without a pong: 400 ms (and some slack)
+        let after = started.elapsed();
+        assert!(
+            after >= std::time::Duration::from_millis(300)
+                && after < std::time::Duration::from_millis(1500),
+            "{after:?}"
+        );
+        // The server closed its side: the IP's place is free again
+        let freed = std::time::Instant::now();
+        while limit.open(ip) != 0 {
+            assert!(
+                freed.elapsed() < std::time::Duration::from_secs(2),
+                "place not freed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        drop(socket);
+        handle.shutdown();
+    }
+
+    #[tokio::test]
+    async fn test_a_viewer_that_answers_pings_stays_connected() {
+        let (addr, limit, mut host_rx, handle) = keepalive_server().await;
+        // Split as the streamer's client is, reading only its stream half for 1.5 s:
+        // tungstenite answers each ping with a pong as it reads
+        let (mut sink, mut stream) = viewer_socket(addr).await.split();
+        let mut pings = 0;
+        let until = tokio::time::Instant::now() + std::time::Duration::from_millis(1500);
+        while let Ok(Some(message)) = tokio::time::timeout_at(until, stream.next()).await {
+            match message.expect("a message") {
+                tokio_tungstenite::tungstenite::Message::Ping(_) => pings += 1,
+                tokio_tungstenite::tungstenite::Message::Close(_) => panic!("closed"),
+                _ => {}
+            }
+        }
+        assert!(pings >= 10, "{pings} pings in 1.5 s");
+        assert_eq!(
+            host_hears(&mut host_rx, std::time::Duration::from_millis(100)).await,
+            None
+        );
+        assert_eq!(limit.open(addr.ip()), 1, "still connected");
+        // Its own close is the usual ViewerLeft
+        sink.close().await.expect("close");
+        assert_eq!(
+            host_hears(&mut host_rx, std::time::Duration::from_secs(2)).await,
+            Some(ServerToHost::ViewerLeft {
+                viewer_id: ViewerId(0)
+            })
+        );
+        handle.shutdown();
     }
 }

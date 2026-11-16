@@ -1,6 +1,7 @@
 mod api;
 mod config;
 mod host;
+mod keepalive;
 mod limits;
 mod rooms;
 mod shutdown;
@@ -69,6 +70,7 @@ async fn main() -> std::process::ExitCode {
         .layer(Extension(Arc::new(room_secret)))
         .layer(Extension(turn))
         .layer(Extension(shutdown.clone()))
+        .layer(Extension(keepalive::KeepaliveTiming::default()))
         .with_state(mutex);
 
     // One count shared by every listener: the limit is per client IP, whatever the port

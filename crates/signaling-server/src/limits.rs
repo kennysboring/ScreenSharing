@@ -72,6 +72,7 @@ impl<S> Accept<TcpStream, S> for IpLimit {
         }
         *open += 1;
         drop(counts);
+        set_tcp_keepalive(&stream);
         ready(Ok((
             Counted {
                 inner: stream,
@@ -81,6 +82,17 @@ impl<S> Accept<TcpStream, S> for IpLimit {
             service,
         )))
     }
+}
+
+/// TCP keepalive on an accepted connection: probes after 60 s idle, every 10 s, 5 of them,
+/// so a peer gone without a FIN is noticed in about 2 minutes even with nothing to send (the
+/// WebSocket ping, see `keepalive`, notices sooner). A failure only loses the probes.
+fn set_tcp_keepalive(stream: &TcpStream) {
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(60))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(5);
+    let _ = socket2::SockRef::from(stream).set_tcp_keepalive(&keepalive);
 }
 
 /// An accepted connection; closing it frees its place.
@@ -232,5 +244,22 @@ mod tests {
         idle.write_all(b"GET / HT").await.unwrap();
         assert!(closed_within(&mut idle, Duration::from_secs(3)).await);
         wait_for_open(&limit, addr.ip(), 0).await;
+    }
+    #[tokio::test]
+    async fn test_accepted_sockets_get_tcp_keepalive() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let sock = socket2::SockRef::from(&stream);
+        assert!(!sock.keepalive().unwrap(), "off by default");
+        set_tcp_keepalive(&stream);
+        assert!(sock.keepalive().unwrap());
+        assert_eq!(sock.tcp_keepalive_time().unwrap(), Duration::from_secs(60));
+        assert_eq!(
+            sock.tcp_keepalive_interval().unwrap(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(sock.tcp_keepalive_retries().unwrap(), 5);
     }
 }
