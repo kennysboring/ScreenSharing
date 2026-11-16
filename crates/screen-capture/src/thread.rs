@@ -1828,7 +1828,8 @@ fn run(
                 Command::Keyframe(reason) => {
                     if let Some(encoding) = &mut st.encoding {
                         encoding.requests.record(reason, Instant::now());
-                        encoding.pacer.request_keyframe();
+                        // Held for the sessions' queues at most as long as its reason allows
+                        encoding.pacer.request_keyframe_for(reason, monotonic_now());
                     }
                 }
                 Command::WarmUp => st.warm_up(),

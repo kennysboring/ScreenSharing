@@ -5,6 +5,12 @@
 //! A session's "queue" is the frames the source published that it has not finished sending:
 //! the one its pacer is spreading out, and those behind it in the broadcast channel. Its slot
 //! holds when the oldest of them was published (the frame it is on), or that it has none.
+//!
+//! Only a healthy session counts: connected (a slot is claimed once it is), not closing, and
+//! with a receiver report within the last [`HEALTH_WINDOW`]. A viewer that died, or whose
+//! reports stopped, would otherwise hold every other viewer's frame rate down through the
+//! shared encoder. Each slot also holds until when its session counts; a task per session
+//! ([`SessionHealth`]) moves it forward with each report.
 
 use std::{
     sync::{
@@ -16,6 +22,10 @@ use std::{
 
 /// Sessions with a slot; one beyond these is not counted (and says so once).
 pub const SLOTS: usize = 32;
+/// A session counts until this long after its latest receiver report.
+pub const HEALTH_WINDOW: Duration = Duration::from_secs(3);
+/// How often each session's health is brought up to date.
+pub const HEALTH_CHECK: Duration = Duration::from_millis(250);
 
 /// A slot nobody holds.
 const FREE: u64 = 0;
@@ -27,6 +37,8 @@ const OFFSET: u64 = 2;
 pub struct QueuePressure {
     epoch: Instant,
     slots: [AtomicU64; SLOTS],
+    /// Per slot: until when (microseconds from `epoch`) its session counts; 0: it does not
+    counted_until: [AtomicU64; SLOTS],
 }
 
 impl QueuePressure {
@@ -34,6 +46,7 @@ impl QueuePressure {
         Arc::new(Self {
             epoch: Instant::now(),
             slots: std::array::from_fn(|_| AtomicU64::new(FREE)),
+            counted_until: std::array::from_fn(|_| AtomicU64::new(0)),
         })
     }
 
@@ -43,23 +56,32 @@ impl QueuePressure {
             slot.compare_exchange(FREE, EMPTY, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         })?;
+        // Not counted until its health says so (its first receiver report)
+        self.counted_until[index].store(0, Ordering::Release);
         Some(PressureSlot {
             shared: Arc::clone(self),
             index,
         })
     }
 
-    /// The longest any session's oldest frame has been waiting at `now` (zero if none waits).
+    /// The longest any healthy session's oldest frame has been waiting at `now` (zero if none
+    /// waits).
     #[cfg_attr(not(feature = "screen"), allow(dead_code))]
     pub fn max_wait(&self, now: Instant) -> Duration {
-        let now_us = now.saturating_duration_since(self.epoch).as_micros() as u64;
+        let now_us = self.micros(now);
         self.slots
             .iter()
-            .map(|slot| slot.load(Ordering::Acquire))
+            .zip(&self.counted_until)
+            .filter(|(_, until)| until.load(Ordering::Acquire) > now_us)
+            .map(|(slot, _)| slot.load(Ordering::Acquire))
             .filter(|&value| value >= OFFSET)
             .map(|value| Duration::from_micros(now_us.saturating_sub(value - OFFSET)))
             .max()
             .unwrap_or_default()
+    }
+
+    fn micros(&self, t: Instant) -> u64 {
+        t.saturating_duration_since(self.epoch).as_micros() as u64
     }
 }
 
@@ -82,6 +104,61 @@ impl PressureSlot {
     pub fn empty(&self) {
         self.shared.slots[self.index].store(EMPTY, Ordering::Release);
     }
+
+    /// The session counts until `until` (`None`: not at all).
+    pub fn count_until(&self, until: Option<Instant>) {
+        let us = until.map_or(0, |t| self.shared.micros(t).max(1));
+        self.shared.counted_until[self.index].store(us, Ordering::Release);
+    }
+}
+
+/// Until when a session counts in the backpressure: [`HEALTH_WINDOW`] after its latest
+/// receiver report; never while it is closing or before its first report.
+pub fn counted_until(closing: bool, last_report: Option<Instant>) -> Option<Instant> {
+    if closing {
+        return None;
+    }
+    last_report.map(|at| at + HEALTH_WINDOW)
+}
+
+/// One session's health for the backpressure, brought up to date every [`HEALTH_CHECK`].
+pub struct SessionHealth {
+    connected: Instant,
+    logged: bool,
+}
+
+impl SessionHealth {
+    /// The session connected (and claimed its slot) at `connected`.
+    pub fn new(connected: Instant) -> Self {
+        Self {
+            connected,
+            logged: false,
+        }
+    }
+
+    /// Sets the slot from the session's state at `now`; the first time an open session stops
+    /// counting for want of reports (once it had [`HEALTH_WINDOW`] to send one), the line to
+    /// print.
+    pub fn update(
+        &mut self,
+        slot: &PressureSlot,
+        closing: bool,
+        last_report: Option<Instant>,
+        now: Instant,
+    ) -> Option<&'static str> {
+        let until = counted_until(closing, last_report);
+        slot.count_until(until);
+        let stale = until.is_none_or(|until| now >= until);
+        let had_time = now.saturating_duration_since(self.connected) >= HEALTH_WINDOW;
+        if !closing && stale && had_time && !self.logged {
+            self.logged = true;
+            return Some(
+                "video: no receiver report from this viewer for 3 s: its queue no longer holds \
+                 back the encoder (backpressure)",
+            );
+        }
+        None
+    }
 }
 
 impl Drop for PressureSlot {
@@ -95,6 +172,7 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+    const SECOND: Duration = Duration::from_secs(1);
 
     #[test]
     fn test_the_longest_wait_of_all_sessions() {
@@ -102,6 +180,9 @@ mod tests {
         let t0 = pressure.epoch + Duration::from_secs(10);
         let a = pressure.claim().expect("a slot");
         let b = pressure.claim().expect("a slot");
+        for slot in [&a, &b] {
+            slot.count_until(Some(t0 + Duration::from_secs(60)));
+        }
         assert_eq!(pressure.max_wait(t0), Duration::ZERO, "nothing waits");
         a.waiting_since(t0 - 40 * MS);
         b.waiting_since(t0 - 120 * MS);
@@ -132,5 +213,129 @@ mod tests {
         assert!(pressure.claim().is_none());
         drop(held);
         assert!(pressure.claim().is_some());
+    }
+    #[test]
+    fn test_only_healthy_sessions_count() {
+        let pressure = QueuePressure::new();
+        let t0 = pressure.epoch + Duration::from_secs(10);
+        let slot = pressure.claim().expect("a slot");
+        slot.waiting_since(t0 - 200 * MS);
+        // Connected, no report yet: not counted
+        assert_eq!(pressure.max_wait(t0), Duration::ZERO);
+        // A report: counted for 3 s after it
+        slot.count_until(counted_until(false, Some(t0)));
+        assert_eq!(pressure.max_wait(t0 + 2_999 * MS), 3_199 * MS);
+        assert_eq!(pressure.max_wait(t0 + 3_000 * MS), Duration::ZERO);
+        // Closing: not counted, whatever its reports
+        slot.count_until(counted_until(true, Some(t0)));
+        assert_eq!(pressure.max_wait(t0), Duration::ZERO);
+        // A slot claimed again starts uncounted
+        drop(slot);
+        let again = pressure.claim().expect("a slot");
+        again.waiting_since(t0 - 100 * MS);
+        assert_eq!(pressure.max_wait(t0), Duration::ZERO);
+    }
+
+    #[test]
+    fn test_the_first_stale_report_is_logged_once_and_not_while_closing() {
+        let pressure = QueuePressure::new();
+        let t0 = pressure.epoch + Duration::from_secs(10);
+        let slot = pressure.claim().expect("a slot");
+        let mut health = SessionHealth::new(t0);
+        // No report in the first 3 s: not counted, but not reported either (it is new)
+        assert_eq!(health.update(&slot, false, None, t0 + 2 * SECOND), None);
+        // Reports, then none for 3 s: reported once
+        assert_eq!(
+            health.update(&slot, false, Some(t0 + 3 * SECOND), t0 + 4 * SECOND),
+            None
+        );
+        assert!(
+            health
+                .update(&slot, false, Some(t0 + 3 * SECOND), t0 + 6 * SECOND)
+                .is_some()
+        );
+        assert_eq!(
+            health.update(&slot, false, Some(t0 + 3 * SECOND), t0 + 9 * SECOND),
+            None
+        );
+        // A session that closes is not "stale"
+        let mut leaving = SessionHealth::new(t0);
+        assert_eq!(
+            leaving.update(&slot, true, Some(t0), t0 + 10 * SECOND),
+            None
+        );
+    }
+
+    /// Viewer A's queue stops for 10 s (its viewer died: no more reports), viewer B is fine.
+    /// The encoder, polled every frame at 30 fps with the health brought up to date every
+    /// 250 ms, stops skipping for A's sake within ~5 s. The longest wait it read at each frame.
+    fn stuck_viewer_waits() -> Vec<(Duration, Duration)> {
+        let pressure = QueuePressure::new();
+        let t0 = pressure.epoch + Duration::from_secs(10);
+        let (a, b) = (pressure.claim().expect("a"), pressure.claim().expect("b"));
+        let (mut health_a, mut health_b) = (SessionHealth::new(t0), SessionHealth::new(t0));
+        // A's last report came just before its queue stopped; B reports every second
+        let a_report = t0;
+        a.waiting_since(t0);
+        let mut waits = Vec::new();
+        let mut next_check = t0;
+        for frame in 0..300 {
+            let now = t0 + Duration::from_millis(frame * 33);
+            if now >= next_check {
+                let b_report = t0 + Duration::from_secs((now - t0).as_secs());
+                health_a.update(&a, false, Some(a_report), now);
+                health_b.update(&b, false, Some(b_report), now);
+                next_check += HEALTH_CHECK;
+            }
+            // B sends each frame within 10 ms
+            b.waiting_since(now - 10 * MS);
+            waits.push((now - t0, pressure.max_wait(now)));
+        }
+        waits
+    }
+
+    #[test]
+    fn test_a_stuck_session_stops_holding_the_others_back_within_5_s() {
+        let waits = stuck_viewer_waits();
+        let last_over_100 = waits
+            .iter()
+            .filter(|(_, wait)| *wait > 100 * MS)
+            .map(|(t, _)| *t)
+            .max()
+            .expect("A held it back at first");
+        assert!(last_over_100 < 5 * SECOND, "{last_over_100:?}");
+        // From then on only B's 10 ms counts
+        assert!(
+            waits
+                .iter()
+                .filter(|(t, _)| *t > 5 * SECOND)
+                .all(|(_, w)| *w == 10 * MS)
+        );
+    }
+
+    /// The same through the encoder's pacer: it skips while A counts, and encodes every frame
+    /// from ~3.25 s on.
+    #[cfg(feature = "vaapi")]
+    #[test]
+    fn test_a_stuck_session_stops_the_encoder_skipping_within_5_s() {
+        use vaapi_encoder::{pacer::FramePacer, schedule::IdrScheduler};
+        let mut pacer = FramePacer::new(30, SECOND, IdrScheduler::new(1000, SECOND));
+        pacer.set_receivers(true);
+        let mut last_skip = None;
+        for (t, wait) in stuck_viewer_waits() {
+            let now = t + SECOND;
+            pacer.frame_arrived(now);
+            // A None can also be the 30 fps cap: only the skip counter says skipped
+            let skipped = pacer.skipped();
+            pacer.poll_under(now, wait);
+            if pacer.skipped() > skipped {
+                last_skip = Some(t);
+            }
+        }
+        let last_skip = last_skip.expect("skipped while A counted");
+        assert!(
+            last_skip > SECOND && last_skip < 5 * SECOND,
+            "{last_skip:?}"
+        );
     }
 }

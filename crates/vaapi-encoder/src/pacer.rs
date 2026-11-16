@@ -25,14 +25,16 @@
 //! (skipped: the link cannot take them, and encoding them would only make the sessions drop
 //! frames until the next keyframe) until it is under [`RESUME_BELOW`]. Skipping before the
 //! encoder keeps the reference chain whole, which dropping an encoded P frame does not. A
-//! requested IDR (a viewer's PLI, a session that fell behind) waits until the wait is under
-//! [`RESUME_BELOW`]: an IDR into a full queue is what keeps it full. The first and the periodic
-//! IDRs and the 1 s keepalive go out as usual (at most one frame a second while skipping).
+//! requested IDR waits until the wait is under [`RESUME_BELOW`] (an IDR into a full queue is
+//! what keeps it full), but not forever ([`idr_patience`]): a new viewer's 300 ms, a PLI's or
+//! a fallen-behind session's 1 s, from the request; then it goes out, skipping or not. The
+//! first, resume and periodic IDRs and the 1 s keepalive go out as usual (at most one frame a
+//! second while skipping).
 //!
 //! Pure logic: `now`, the capture pts and the scheduler use one monotonic clock chosen by the
 //! caller (for PipeWire, CLOCK_MONOTONIC: `spa_meta_header.pts` is on it).
 
-use crate::schedule::{IdrCause, IdrScheduler};
+use crate::schedule::{IdrCause, IdrReason, IdrScheduler};
 use std::time::Duration;
 
 /// One 90 kHz RTP tick (11 111.1 ns), rounded up: pts this far apart give different RTP
@@ -47,6 +49,18 @@ pub const SKIP_ABOVE: Duration = Duration::from_millis(100);
 pub const RESUME_BELOW: Duration = Duration::from_millis(33);
 /// While a requested IDR is held, how often [`FramePacer::next_wakeup`] asks to be polled again.
 pub const HELD_IDR_RECHECK: Duration = Duration::from_millis(10);
+/// A request without a reason ([`FramePacer::request_keyframe`]) waits at most this long.
+pub const DEFAULT_IDR_PATIENCE: Duration = Duration::from_secs(1);
+
+/// The longest a requested IDR waits for the sessions' queues: a new viewer has nothing to show
+/// until its IDR, so 300 ms; a PLI or a session that fell behind already lost the picture and
+/// its IDR would land in the full queue, 1 s.
+pub fn idr_patience(reason: IdrReason) -> Duration {
+    match reason {
+        IdrReason::Join => Duration::from_millis(300),
+        IdrReason::Viewer | IdrReason::Lag => Duration::from_secs(1),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reason {
@@ -89,6 +103,9 @@ pub struct FramePacer {
     held_counted: bool,
     /// While a requested IDR is held: poll again from this time
     recheck_at: Option<Duration>,
+    /// The pending request: since when, and the shortest patience among its reasons
+    idr_requested_at: Option<Duration>,
+    idr_patience: Option<Duration>,
 }
 
 impl FramePacer {
@@ -108,6 +125,8 @@ impl FramePacer {
             idrs_held: 0,
             held_counted: false,
             recheck_at: None,
+            idr_requested_at: None,
+            idr_patience: None,
         }
     }
 
@@ -149,9 +168,29 @@ impl FramePacer {
         self.pending_frame = Some(capture_pts);
     }
 
-    /// A session asked for an IDR.
+    /// A session asked for an IDR; held for the queues at most [`DEFAULT_IDR_PATIENCE`] from
+    /// the first poll that sees it.
     pub fn request_keyframe(&mut self) {
         self.idrs.request();
+        self.idr_patience = Some(
+            self.idr_patience
+                .map_or(DEFAULT_IDR_PATIENCE, |p| p.min(DEFAULT_IDR_PATIENCE)),
+        );
+    }
+
+    /// A session asked for an IDR at `now` because of `reason`; held for the queues at most
+    /// [`idr_patience`] of it (the shortest of the pending requests' wins).
+    pub fn request_keyframe_for(&mut self, reason: IdrReason, now: Duration) {
+        self.idrs.request();
+        let patience = idr_patience(reason);
+        // The deadline of this request, against the pending one's
+        let pending = self
+            .idr_requested_at
+            .zip(self.idr_patience)
+            .map(|(at, p)| at + p);
+        let deadline = pending.map_or(now + patience, |d| d.min(now + patience));
+        self.idr_requested_at = Some(now);
+        self.idr_patience = Some(deadline.saturating_sub(now));
     }
 
     fn has_picture(&self) -> bool {
@@ -177,7 +216,17 @@ impl FramePacer {
         } else {
             self.skipping = queue_wait > SKIP_ABOVE;
         }
-        let idr_allowed = queue_wait < RESUME_BELOW;
+        // A pending request's patience runs from when it came (or from now, if it came without
+        // a time)
+        if self.idrs.pending() {
+            self.idr_requested_at.get_or_insert(now);
+        }
+        let out_of_patience = self.idrs.pending()
+            && self
+                .idr_requested_at
+                .zip(self.idr_patience)
+                .is_some_and(|(at, patience)| now >= at + patience);
+        let idr_allowed = queue_wait < RESUME_BELOW || out_of_patience;
         self.recheck_at = None;
         if self.idle {
             return None;
@@ -200,7 +249,12 @@ impl FramePacer {
             self.pending_frame = None;
             (now, Reason::Resume)
         } else if let Some(capture_pts) = self.pending_frame.take() {
-            if self.skipping {
+            let idr_due = out_of_patience
+                && self
+                    .idrs
+                    .request_ready_at()
+                    .is_some_and(|ready| now >= ready);
+            if self.skipping && !idr_due {
                 self.skipped += 1;
                 self.note_held_idr(now);
                 return None;
@@ -235,6 +289,8 @@ impl FramePacer {
             .next_idr_allowing(now, idr_allowed || reason == Reason::Resume);
         if idr_cause.is_some() {
             self.held_counted = false;
+            self.idr_requested_at = None;
+            self.idr_patience = None;
         } else {
             self.note_held_idr(now);
         }
@@ -700,5 +756,109 @@ mod tests {
         let first = p.poll_under(SECOND + MS, 500 * MS).expect("resume");
         assert!(first.idr);
         assert_eq!(first.reason, Reason::Resume);
+    }
+    /// Frames every 34 ms from `from` (a new frame each), polled under `wait_ms`, until the
+    /// first IDR: its time, and how many frames were encoded and skipped before it.
+    fn until_idr(p: &mut FramePacer, from: Duration, wait_ms: u64) -> (Duration, u32, u64) {
+        let skipped = p.skipped();
+        let mut encoded = 0;
+        let mut t = from;
+        for _ in 0..100 {
+            t += 34 * MS;
+            if let Some(e) = frame_under(p, t, wait_ms) {
+                if e.idr {
+                    return (t - from, encoded, p.skipped() - skipped);
+                }
+                encoded += 1;
+            }
+        }
+        panic!("no IDR in 3.4 s");
+    }
+
+    #[test]
+    fn test_a_joining_viewers_idr_waits_at_most_300_ms() {
+        // The queues full (200 ms: skipping): the new viewer's IDR goes on the first frame
+        // after 300 ms anyway, not skipped
+        let mut p = running(SECOND, 1000);
+        let t = 3 * SECOND;
+        p.request_keyframe_for(IdrReason::Join, t);
+        let (after, encoded, skipped) = until_idr(&mut p, t, 200);
+        assert_eq!(after, 306 * MS, "the first frame from 300 ms");
+        assert_eq!((encoded, skipped), (0, 8));
+        assert!(p.is_skipping(), "still skipping after it");
+    }
+
+    #[test]
+    fn test_a_pli_or_a_lagging_sessions_idr_waits_at_most_1_s() {
+        for reason in [IdrReason::Viewer, IdrReason::Lag] {
+            // 60 ms of queue: not skipping, but too full for an IDR: P frames for 1 s
+            let mut p = running(SECOND, 1000);
+            let t = 3 * SECOND;
+            p.request_keyframe_for(reason, t);
+            let (after, encoded, skipped) = until_idr(&mut p, t, 60);
+            assert_eq!(after, 1020 * MS, "{reason:?}");
+            assert_eq!((encoded, skipped), (29, 0), "{reason:?}");
+            assert_eq!(p.idrs_held(), 1);
+        }
+    }
+
+    #[test]
+    fn test_the_shortest_patience_of_the_pending_requests_wins() {
+        // A PLI (1 s), then a viewer joins 500 ms later (300 ms): the IDR goes at 800 ms
+        let mut p = running(SECOND, 1000);
+        let t = 3 * SECOND;
+        p.request_keyframe_for(IdrReason::Viewer, t);
+        let mut now = t;
+        for _ in 0..14 {
+            now += 34 * MS;
+            assert!(!frame_under(&mut p, now, 60).expect("P").idr);
+        }
+        p.request_keyframe_for(IdrReason::Join, t + 500 * MS);
+        let (after, _, _) = until_idr(&mut p, now, 60);
+        assert_eq!(now + after, t + 816 * MS);
+        // And the next request starts its own count
+        p.request_keyframe_for(IdrReason::Viewer, 5 * SECOND);
+        let (after, _, _) = until_idr(&mut p, 5 * SECOND, 60);
+        assert_eq!(after, 1020 * MS);
+    }
+
+    #[test]
+    fn test_a_held_idr_goes_without_a_new_frame_when_its_time_is_up() {
+        // A still screen (no new frames) and full queues: the IDR goes at 300 ms on a recheck
+        let mut p = running(SECOND, 1000);
+        let t = 3 * SECOND;
+        p.request_keyframe_for(IdrReason::Join, t);
+        let mut now = t;
+        let mut polls = 0;
+        let idr = loop {
+            now = p.next_wakeup().expect("a wakeup").max(now);
+            polls += 1;
+            // A keepalive may go first (nothing was encoded for 2 s); then the IDR
+            if let Some(e) = p.poll_under(now, 200 * MS)
+                && e.idr
+            {
+                break (now, e);
+            }
+            assert!(now < t + SECOND, "no IDR");
+        };
+        assert_eq!(idr.1.reason, Reason::Keyframe);
+        assert!(
+            idr.0 >= t + 300 * MS && idr.0 <= t + 310 * MS,
+            "{:?}",
+            idr.0 - t
+        );
+        // Rechecked every 10 ms, not polled in a loop
+        assert!(polls <= 33, "{polls} polls");
+    }
+
+    #[test]
+    fn test_a_request_without_a_reason_waits_at_most_1_s() {
+        let mut p = running(SECOND, 1000);
+        let t = 3 * SECOND;
+        p.request_keyframe();
+        // The count starts at the first poll that sees it (the frame at 34 ms): the first
+        // frame from 1.034 s
+        let (after, _, _) = until_idr(&mut p, t, 60);
+        assert_eq!(after, 1054 * MS);
     }
 }

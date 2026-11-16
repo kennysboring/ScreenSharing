@@ -427,20 +427,27 @@ pub fn start_session_video(
     source: FrameSource,
     handshake: crate::handshake::SharedHandshake,
     closing: Closing,
+    link: crate::feedback::SharedLink,
 ) {
     tokio::spawn(async move {
         match tokio::time::timeout(CONNECT_TIMEOUT, connected_rx.recv()).await {
             Ok(Some(())) => {
                 // Subscribe only now, so no frames pile up while ICE is negotiating
                 let frames_rx = source.subscribe();
-                // This session's queue, as the encoder's backpressure sees it
-                let slot = source.pressure().claim();
-                if slot.is_none() {
-                    println!(
+                // This session's queue, as the encoder's backpressure sees it, while it is
+                // healthy (see `pressure`)
+                let slot = source.pressure().claim().map(Arc::new);
+                match &slot {
+                    Some(slot) => spawn_pressure_health(
+                        Arc::downgrade(slot),
+                        Arc::clone(&link),
+                        Arc::clone(&closing),
+                    ),
+                    None => println!(
                         "video: over {} sessions: this one is not counted in the encoder's \
                          backpressure",
                         crate::pressure::SLOTS
-                    );
+                    ),
                 }
                 // The warm-up at join only helps if this comes within ~1 s of it
                 if let Ok(h) = handshake.lock() {
@@ -528,7 +535,7 @@ pub fn start_session_video(
                     frames_rx,
                     || on_lag.request(KeyframeReason::Lag),
                     current_pacing,
-                    slot.as_ref(),
+                    slot.as_deref(),
                     write,
                 )
                 .await;
@@ -538,6 +545,33 @@ pub fn start_session_video(
             }
             Ok(None) => println!("Connection closed before it was established"),
             Err(_) => println!("Connection timed out while waiting to connect"),
+        }
+    });
+}
+
+/// Every [`HEALTH_CHECK`](crate::pressure::HEALTH_CHECK) while the session holds its slot:
+/// whether it counts in the encoder's backpressure, from its latest receiver report and whether
+/// it is closing. Holds the slot weakly: the session's end frees it.
+fn spawn_pressure_health(
+    slot: std::sync::Weak<PressureSlot>,
+    link: crate::feedback::SharedLink,
+    closing: Closing,
+) {
+    tokio::spawn(async move {
+        let mut health = crate::pressure::SessionHealth::new(std::time::Instant::now());
+        let mut ticks = tokio::time::interval(crate::pressure::HEALTH_CHECK);
+        loop {
+            ticks.tick().await;
+            let Some(slot) = slot.upgrade() else {
+                return;
+            };
+            let last_report = crate::feedback::snapshot(&link).last_report.map(|r| r.at);
+            let closing = closing.load(std::sync::atomic::Ordering::Relaxed);
+            if let Some(line) =
+                health.update(&slot, closing, last_report, std::time::Instant::now())
+            {
+                println!("{line}");
+            }
         }
     });
 }
@@ -1067,6 +1101,8 @@ mod tests {
         // (300 ms without pacing) the session drops until the next SPS and the queue empties
         let pressure = QueuePressure::new();
         let slot = pressure.claim().expect("a slot");
+        // A healthy session: a report just came
+        slot.count_until(Some(std::time::Instant::now() + Duration::from_secs(60)));
         let (tx, rx) = broadcast::channel(64);
         let producer = async move {
             for nal in [7, 8, 5] {

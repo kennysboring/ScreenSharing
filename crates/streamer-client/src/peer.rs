@@ -180,6 +180,7 @@ impl Session {
                             self.source.clone(),
                             Arc::clone(&self.handshake),
                             Arc::clone(&self.closing),
+                            Arc::clone(&self.link),
                         );
                     }
                 } else {
