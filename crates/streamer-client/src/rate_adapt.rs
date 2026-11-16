@@ -8,14 +8,18 @@
 //! - congested: NACKs ask for 5% or more of the packets (over 2 s), or for 2 new reports in a
 //!   row the RTT is 150 ms over its baseline or the jitter 4 times its baseline and 15 ms over
 //!   it, or the report loses 10% while NACKs ask for 2% or more, or nothing (no report, no
-//!   NACK) has come for 5 s;
+//!   NACK) has come for 5 s (once per silence: see below);
 //! - uncertain: nothing has come for 3 s; the rate cannot climb;
 //! - clean: NACKs under 2%, RTT under baseline + 50 ms, jitter under twice its baseline + 5 ms;
 //! - otherwise neither, and the rate holds.
 //!
 //! A delay must last: one IDR's burst through a tight link raises the jitter for one report,
 //! and that is our own doing, not congestion. A viewer that went silent cannot be trusted:
-//! its link may be the one that broke. It counts until its session closes.
+//! its link may be the one that broke, or its browser may have stopped (a hung tab, its ICE
+//! still answering, so its session stays open). 3 s without a report or a NACK: no climbing;
+//! 5 s: one decrease (anchored as any other), and no more for that silence; 10 s: it leaves
+//! the calculation ([`SilenceEvent::Ignored`]) until a report or a NACK comes again
+//! ([`SilenceEvent::Back`]). One stopped tab can cost the others one step, never the floor.
 //!
 //! Random loss of about 1% (Wi-Fi, a noisy path) shows as NACKs for about 1% of the packets,
 //! with no delay: clean, so it never lowers the rate. Baselines are the minimum over the last
@@ -87,8 +91,10 @@ pub struct Tuning {
     pub delay_persistence: u32,
     /// Without a report or a NACK for this long a viewer is uncertain (no climbing)...
     pub silent_uncertain: Duration,
-    /// ...and for this long, congested
+    /// ...for this long, congested once (one decrease per silence)...
     pub silent_congested: Duration,
+    /// ...and for this long, left out of the calculation until it is heard again
+    pub silent_ignored: Duration,
     /// A decrease goes to `decrease_factor` times the peak sent over this window, if lower
     pub decrease_peak_window: Duration,
     /// The climb stops at `increase_cap_factor` times the peak sent over
@@ -125,6 +131,7 @@ impl Default for Tuning {
             delay_persistence: 2,
             silent_uncertain: Duration::from_secs(3),
             silent_congested: Duration::from_secs(5),
+            silent_ignored: Duration::from_secs(10),
             decrease_peak_window: Duration::from_secs(5),
             increase_cap_factor: 1.5,
             increase_peak_window: Duration::from_secs(10),
@@ -255,6 +262,13 @@ struct Viewer {
     last_rtt: Option<Duration>,
     last_jitter: Option<Duration>,
     last_report_loss: Option<f64>,
+    /// This silence already cost its one decrease
+    silence_decreased: bool,
+    /// Silent long enough to be left out of the calculation; whether that was reported; and
+    /// a viewer left out that was heard again, to report
+    ignored: bool,
+    ignore_reported: bool,
+    back_pending: bool,
 }
 
 impl Viewer {
@@ -269,12 +283,22 @@ impl Viewer {
             last_rtt: None,
             last_jitter: None,
             last_report_loss: None,
+            silence_decreased: false,
+            ignored: false,
+            ignore_reported: false,
+            back_pending: false,
         }
     }
 
     fn observe(&mut self, sample: Sample, tuning: &Tuning) {
         if sample.new_report || sample.packets_asked > 0 {
             self.last_feedback = sample.at;
+            self.silence_decreased = false;
+            if self.ignored {
+                self.ignored = false;
+                self.back_pending = self.ignore_reported;
+                self.ignore_reported = false;
+            }
         }
         if sample.new_report {
             self.rtt_base.expire(sample.at, tuning.rtt_baseline_window);
@@ -343,8 +367,13 @@ impl Viewer {
 
     fn condition(&self, now: Duration, tuning: &Tuning) -> (Condition, Option<Signal>) {
         let silent = now.saturating_sub(self.last_feedback);
-        if silent >= tuning.silent_congested {
-            return (Condition::Congested, Some(Signal::Silent(silent)));
+        // Silent: no climbing; once, a decrease; the last report's signals are stale (acting on
+        // them again and again is what took a hung tab's viewers down to the floor)
+        if silent > tuning.silent_uncertain {
+            if silent >= tuning.silent_congested && !self.silence_decreased {
+                return (Condition::Congested, Some(Signal::Silent(silent)));
+            }
+            return (Condition::Uncertain, None);
         }
         let nacks = self.nack_share();
         if nacks >= tuning.nack_congested {
@@ -360,9 +389,6 @@ impl Viewer {
             && nacks >= tuning.nack_clean
         {
             return (Condition::Congested, Some(Signal::ReportLoss(loss)));
-        }
-        if silent > tuning.silent_uncertain {
-            return (Condition::Uncertain, None);
         }
 
         let rtt = self.last_rtt.zip(self.rtt_base.min());
@@ -415,6 +441,15 @@ pub enum FreezeEvent {
     Congestion,
     /// 60 s application-limited in all: the target goes to min(target, 2 Mbit/s)
     Expired,
+}
+
+/// A viewer left out of the rate calculation for its silence, or back in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SilenceEvent {
+    /// No report and no NACK for [`Tuning::silent_ignored`]: left out
+    Ignored { viewer: u32 },
+    /// Heard again: back in
+    Back { viewer: u32 },
 }
 
 /// The start and the end of a time congested at the floor: the worst viewer is congested and
@@ -530,6 +565,8 @@ pub struct Decision {
     pub freeze: Option<FreezeEvent>,
     /// Why the target did not move, on a tick it did not
     pub hold: Option<HoldReason>,
+    /// A viewer left out for its silence, or back (one per tick; more wait for the next)
+    pub silence: Option<SilenceEvent>,
 }
 
 /// The target rate of the shared encoder, from every viewer's samples.
@@ -661,9 +698,17 @@ impl RateController {
         self.last_tick = Some(now);
 
         let tuning = self.tuning;
+        // Viewers silent for too long leave the calculation (until heard again)
+        for v in self.viewers.values_mut() {
+            if !v.ignored && now.saturating_sub(v.last_feedback) >= tuning.silent_ignored {
+                v.ignored = true;
+            }
+        }
+        let silence = self.silence_event();
         let worst = self
             .viewers
             .iter()
+            .filter(|(_, v)| !v.ignored)
             .map(|(&id, v)| (id, v.condition(now, &tuning)))
             .max_by_key(|&(id, (condition, _))| (condition, std::cmp::Reverse(id)));
 
@@ -689,6 +734,12 @@ impl RateController {
                     }
                     self.target_bps = lower.max(self.floor_bps);
                     self.last_decrease = Some(now);
+                    // Every viewer silent long enough has had its one decrease
+                    for v in self.viewers.values_mut() {
+                        if now.saturating_sub(v.last_feedback) >= tuning.silent_congested {
+                            v.silence_decreased = true;
+                        }
+                    }
                     Action::Decrease { viewer, signal }
                 }
             }
@@ -758,7 +809,26 @@ impl RateController {
             floor,
             freeze,
             hold,
+            silence,
         }
+    }
+
+    /// The first viewer (by id) left out or back that was not reported yet.
+    fn silence_event(&mut self) -> Option<SilenceEvent> {
+        let mut ids: Vec<u32> = self.viewers.keys().copied().collect();
+        ids.sort_unstable();
+        for id in ids {
+            let v = self.viewers.get_mut(&id)?;
+            if v.ignored && !v.ignore_reported {
+                v.ignore_reported = true;
+                return Some(SilenceEvent::Ignored { viewer: id });
+            }
+            if v.back_pending {
+                v.back_pending = false;
+                return Some(SilenceEvent::Back { viewer: id });
+            }
+        }
+        None
     }
 
     /// Whether the target is frozen (application-limited).
@@ -1238,17 +1308,40 @@ mod tests {
         assert!(d.iter().all(|d| d.target_bps == FLOOR_1080P30_BPS));
     }
 
+    /// A second the session still sends (its ICE alive) and hears nothing back: no report, no
+    /// NACK, as from a hung tab.
+    fn unheard() -> Sample {
+        Sample {
+            new_report: false,
+            ..at_rate(3_000_000)
+        }
+    }
+
+    fn silent_decreases(d: &[Decision]) -> usize {
+        d.iter()
+            .filter(|d| {
+                matches!(
+                    d.action,
+                    Action::Decrease {
+                        signal: Signal::Silent(_),
+                        ..
+                    }
+                )
+            })
+            .count()
+    }
+
     #[test]
-    fn test_a_silent_viewer_stops_the_climb_then_lowers_the_rate() {
+    fn test_a_hung_tab_costs_one_decrease_then_leaves_the_calculation() {
         let mut c = controller();
-        run(&mut c, 0, (0..3).map(|_| at_rate(3_000_000)));
-        let before = c.target_bps();
-        // Viewer 1 sends nothing more (its session is still open): ticks only
-        let d: Vec<Decision> = (3..12).map(|t| c.tick(S * t)).collect();
-        // Silent since t=2: up to 3 s it may still climb, then it is uncertain
+        let d = run(&mut c, 0, (0..3).map(|_| at_rate(3_000_000)));
+        let before = d[2].target_bps;
+        // Heard last at t=2; from t=3 only unheard seconds, for 60 s
+        let d = run(&mut c, 3, (0..60).map(|_| unheard()));
+        // Up to 3 s it may climb, then (over 3 s) uncertain: no climbing
         assert!(d.iter().take(3).all(|d| d.target_bps >= before));
         assert_eq!(d[3].action, Action::Uncertain { viewer: 1 }, "t=6: 4 s");
-        // 5 s of silence (t=7): congested, and again 2 s later
+        // 5 s silent (t=7): one decrease, x0.85, and no other
         assert!(matches!(
             d[4].action,
             Action::Decrease {
@@ -1256,11 +1349,108 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(d[5].action, Action::Waiting);
-        assert!(matches!(d[6].action, Action::Decrease { .. }));
-        // It counts until its session closes
-        c.forget(1);
-        assert_eq!(c.tick(S * 13).action, Action::Hold);
+        assert_eq!(silent_decreases(&d), 1);
+        assert_eq!(
+            d.iter()
+                .filter(|d| matches!(d.action, Action::Decrease { .. }))
+                .count(),
+            1
+        );
+        // x0.85 of where it was (anchored as any decrease: the peak sent is lower still)
+        let after = d[4].target_bps;
+        let peak = d[3].target_bps;
+        assert!(
+            after < peak && after > FLOOR_1080P30_BPS,
+            "{peak} -> {after}"
+        );
+        assert!(
+            f64::from(after) >= f64::from(peak) * 0.84,
+            "{peak} -> {after}"
+        );
+        assert!(d.iter().all(|d| d.target_bps >= after), "never lower");
+        // 10 s silent (t=12): left out, said once; with no one else, the target holds
+        let events: Vec<_> = d.iter().filter_map(|d| d.silence).collect();
+        assert_eq!(events, [SilenceEvent::Ignored { viewer: 1 }]);
+        assert_eq!(d[9].silence, Some(SilenceEvent::Ignored { viewer: 1 }));
+        assert_eq!(d[59].hold, Some(HoldReason::NoViewers));
+        assert_eq!(d[59].target_bps, after);
+    }
+
+    #[test]
+    fn test_a_silent_viewer_heard_again_is_back_in_the_calculation() {
+        let mut c = controller();
+        run(&mut c, 0, (0..3).map(|_| at_rate(3_000_000)));
+        run(&mut c, 3, (0..15).map(|_| unheard()));
+        // A report again: back, and clean, so the climb goes on
+        let d = run(&mut c, 18, (0..4).map(|_| at_rate(3_000_000)));
+        assert_eq!(d[0].silence, Some(SilenceEvent::Back { viewer: 1 }));
+        assert!(d.iter().skip(1).all(|d| d.silence.is_none()));
+        assert!(d.iter().any(|d| d.action == Action::Increase), "{d:?}");
+        // And a new silence costs its one decrease again
+        let d = run(&mut c, 22, (0..8).map(|_| unheard()));
+        assert_eq!(silent_decreases(&d), 1);
+    }
+
+    #[test]
+    fn test_a_silence_during_a_real_collapse_still_decreases_once() {
+        let mut c = at_ceiling();
+        // NACKs for 20% for 6 s: decreases (x0.85, 2 s apart)
+        let d = run(&mut c, 0, (0..6).map(|_| sample(50)));
+        let collapse = d
+            .iter()
+            .filter(|d| matches!(d.action, Action::Decrease { .. }))
+            .count();
+        assert!(collapse >= 2, "{d:?}");
+        let before_silence = d[5].target_bps;
+        // Then nothing heard for 20 s. The last NACKs stay in their 2 s window for a tick and
+        // may cost one more step; the silence itself costs one (at 5 s), and nothing after it
+        let d = run(&mut c, 6, (0..20).map(|_| unheard()));
+        assert_eq!(silent_decreases(&d), 1, "{d:?}");
+        let silent_at = d
+            .iter()
+            .position(|d| {
+                matches!(
+                    d.action,
+                    Action::Decrease {
+                        signal: Signal::Silent(_),
+                        ..
+                    }
+                )
+            })
+            .expect("the silence's decrease");
+        assert_eq!(silent_at, 4, "t=10: 5 s after the last NACKs at t=5");
+        assert!(
+            !d[silent_at + 1..]
+                .iter()
+                .any(|d| matches!(d.action, Action::Decrease { .. }))
+        );
+        let last = d.last().expect("decisions").target_bps;
+        assert!(last < before_silence && last as f64 >= before_silence as f64 * 0.85 * 0.84);
+    }
+
+    #[test]
+    fn test_one_hung_tab_does_not_hold_the_other_viewers_down() {
+        let mut c = controller();
+        // Viewer 2 clean all along; viewer 1 heard for 3 s, then hung
+        let mut decisions = Vec::new();
+        for t in 0..40u32 {
+            let mut good = at_rate(3_000_000);
+            good.at = S * t;
+            c.observe(2, good);
+            let mut hung = if t < 3 { at_rate(3_000_000) } else { unheard() };
+            hung.at = S * t;
+            c.observe(1, hung);
+            decisions.push(c.tick(S * t));
+        }
+        let decreases = decisions
+            .iter()
+            .filter(|d| matches!(d.action, Action::Decrease { .. }))
+            .count();
+        assert_eq!(decreases, 1, "one step for the silence");
+        // Left out at 10 s of silence, the climb goes on for viewer 2: up to the cap
+        // (1.5 x 3 Mbit/s, the ceiling)
+        assert!(decisions[12..].iter().any(|d| d.action == Action::Increase));
+        assert_eq!(decisions[39].target_bps, 4_000_000);
     }
 
     #[test]
@@ -1736,6 +1926,7 @@ mod tests {
             floor: None,
             freeze: None,
             hold: None,
+            silence: None,
         }
     }
 

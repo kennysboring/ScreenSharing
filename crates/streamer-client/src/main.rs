@@ -676,6 +676,15 @@ impl Adaptation {
             // The sessions' buckets follow the encoder's rate
             source.rate_changed(change.to_bps);
         }
+        match decision.silence {
+            Some(rate_adapt::SilenceEvent::Ignored { viewer }) => {
+                println!("rate: viewer {viewer} silent, ignored")
+            }
+            Some(rate_adapt::SilenceEvent::Back { viewer }) => {
+                println!("rate: viewer {viewer} heard again, back in")
+            }
+            None => {}
+        }
         // Why the target is not moving, once per change of reason between rate changes
         if let Some(hold) = decision.hold
             && self.last_hold != Some(hold.kind())
