@@ -42,6 +42,27 @@ use webrtc::{
 /// sends them after that viewer's offer.
 pub type IceOutbox = UnboundedSender<(ViewerId, SignalMessage)>;
 
+/// Sessions whose connection failed (ICE gave up): the serve loop closes them and drops them
+/// from its map, without waiting for the server's ViewerLeft (which may never come for a
+/// viewer whose network vanished).
+pub type FailedOutbox = UnboundedSender<ViewerId>;
+
+/// Where a session's events go.
+#[derive(Clone)]
+pub struct SessionEvents {
+    pub ice: IceOutbox,
+    pub failed: FailedOutbox,
+}
+
+/// ICE's disconnected and failed timeouts and keepalive interval (webrtc-rs defaults: 5 s,
+/// 25 s after that, 2 s), shortened by tests.
+#[derive(Debug, Clone, Copy)]
+pub struct IceTimeouts {
+    pub disconnected: std::time::Duration,
+    pub failed: std::time::Duration,
+    pub keepalive: std::time::Duration,
+}
+
 /// Where a local candidate belongs in the offer: its media section and ICE username fragment,
 /// so the browser matches it to this session (and drops one from an older session).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -89,6 +110,7 @@ struct Handler {
     closing: video::Closing,
     viewer: ViewerId,
     ice_outbox: IceOutbox,
+    failed: FailedOutbox,
     /// Set from the offer before gathering starts (at set_local_description)
     ice_target: Arc<OnceLock<IceTarget>>,
 }
@@ -132,10 +154,19 @@ impl PeerConnectionEventHandler for Handler {
         if state == RTCPeerConnectionState::Connected {
             handshake::mark(&self.handshake, Phase::Connected);
             let _ = self.connected_tx.try_send(());
+            // Back from Disconnected: the session is in use again (in the rate controller and
+            // the backpressure, and a failed write is an error again). Once the serve loop
+            // closed the connection it can never come back here.
+            self.closing
+                .store(false, std::sync::atomic::Ordering::Relaxed);
         }
         if is_ending(state) {
             self.closing
                 .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if state == RTCPeerConnectionState::Failed {
+            // Fails only once the serve loop has ended
+            let _ = self.failed.send(self.viewer);
         }
         println!("connection state: {state}");
     }
@@ -270,6 +301,17 @@ fn spawn_retransmission_report(link: SharedLink, closing: video::Closing) {
     });
 }
 
+/// webrtc-rs's settings, with ICE's timeouts if given.
+fn setting_engine(ice_timeouts: Option<IceTimeouts>) -> webrtc::peer_connection::SettingEngine {
+    let builder = webrtc::peer_connection::SettingEngineBuilder::new();
+    match ice_timeouts {
+        Some(t) => builder
+            .with_ice_timeouts(Some(t.disconnected), Some(t.failed), Some(t.keepalive))
+            .build(),
+        None => builder.build(),
+    }
+}
+
 /// The public STUN server, always offered.
 const STUN_URL: &str = "stun:stun.l.google.com:19302";
 
@@ -288,27 +330,33 @@ fn rtc_ice_servers(turn: &[IceServer]) -> Vec<RTCIceServer> {
 }
 
 /// `turn`: the TURN servers from the signaling server's latest iceServers message (empty
-/// without TURN). The session's own candidates go to `ice_outbox`, tagged with `viewer`, as
-/// they are gathered: send them after the returned offer.
+/// without TURN). The session's own candidates go to `events.ice`, tagged with `viewer`, as
+/// they are gathered: send them after the returned offer; `events.failed` gets `viewer` if its
+/// connection fails.
 pub async fn make_offer(
     source: FrameSource,
     turn: &[IceServer],
     viewer: ViewerId,
-    ice_outbox: IceOutbox,
+    events: SessionEvents,
 ) -> Result<(String, Session), Box<dyn std::error::Error>> {
     let nack = !nack_disabled_for_test();
-    make_offer_with(source, rtc_ice_servers(turn), nack, viewer, ice_outbox).await
+    make_offer_with(source, rtc_ice_servers(turn), nack, viewer, events, None).await
 }
 
-/// [`make_offer`] with the ICE servers given and generic NACK on or off (see
-/// [`interceptors`]).
+/// [`make_offer`] with the ICE servers given, generic NACK on or off (see [`interceptors`]),
+/// and ICE's timeouts if not webrtc-rs's defaults.
 async fn make_offer_with(
     source: FrameSource,
     ice_servers: Vec<RTCIceServer>,
     nack: bool,
     viewer: ViewerId,
-    ice_outbox: IceOutbox,
+    events: SessionEvents,
+    ice_timeouts: Option<IceTimeouts>,
 ) -> Result<(String, Session), Box<dyn std::error::Error>> {
+    let SessionEvents {
+        ice: ice_outbox,
+        failed,
+    } = events;
     let handshake = Handshake::shared(tokio::time::Instant::now());
     let closing: video::Closing = Arc::default();
     let ice_target: Arc<OnceLock<IceTarget>> = Arc::default();
@@ -363,11 +411,13 @@ async fn make_offer_with(
             closing: Arc::clone(&closing),
             viewer,
             ice_outbox,
+            failed,
             ice_target: Arc::clone(&ice_target),
         }))
         .with_udp_addrs(vec!["0.0.0.0:0"])
         .with_media_engine(media_engine)
         .with_interceptor_registry(registry)
+        .with_setting_engine(setting_engine(ice_timeouts))
         .build()
         .await?;
 
@@ -437,10 +487,16 @@ mod tests {
     #[tokio::test]
     async fn test_offer_without_nack_keeps_pli_and_fir() {
         let (outbox, _) = tokio::sync::mpsc::unbounded_channel();
-        let (sdp, _session) =
-            make_offer_with(test_source(), Vec::new(), false, ViewerId(0), outbox)
-                .await
-                .expect("should create offer");
+        let (sdp, _session) = make_offer_with(
+            test_source(),
+            Vec::new(),
+            false,
+            ViewerId(0),
+            events(outbox),
+            None,
+        )
+        .await
+        .expect("should create offer");
         assert!(
             !sdp.lines().any(|l| l == "a=rtcp-fb:102 nack"),
             "no generic NACK"
@@ -517,9 +573,16 @@ mod tests {
     async fn test_local_candidates_then_the_end_go_to_the_outbox() {
         let (outbox, mut inbox) = tokio::sync::mpsc::unbounded_channel();
         let viewer = ViewerId(7);
-        let (sdp, _session) = make_offer_with(test_source(), Vec::new(), true, viewer, outbox)
-            .await
-            .expect("should create offer");
+        let (sdp, _session) = make_offer_with(
+            test_source(),
+            Vec::new(),
+            true,
+            viewer,
+            events(outbox),
+            None,
+        )
+        .await
+        .expect("should create offer");
         let target = IceTarget::from_sdp(&sdp);
         assert!(
             target.mid.is_some() && target.ufrag.is_some(),
@@ -563,12 +626,28 @@ mod tests {
     async fn offline_offer(
         source: FrameSource,
     ) -> Result<(String, Session), Box<dyn std::error::Error>> {
-        make_offer_with(source, Vec::new(), true, ViewerId(0), discarded_outbox()).await
+        make_offer_with(
+            source,
+            Vec::new(),
+            true,
+            ViewerId(0),
+            events(discarded_outbox()),
+            None,
+        )
+        .await
     }
 
     /// An outbox whose receiver is gone: the candidates are not looked at.
     fn discarded_outbox() -> IceOutbox {
         tokio::sync::mpsc::unbounded_channel().0
+    }
+
+    /// `ice` for the candidates; failures go nowhere.
+    fn events(ice: IceOutbox) -> SessionEvents {
+        SessionEvents {
+            ice,
+            failed: tokio::sync::mpsc::unbounded_channel().0,
+        }
     }
 
     /// A source nobody listens to and that cannot produce keyframes, at the test file's level.
@@ -644,5 +723,335 @@ mod tests {
         assert_eq!(payload_type, 102);
 
         let _ = session.pc.close().await;
+    }
+    // ---- A real connection over loopback, through a UDP relay that can cut the link ----
+
+    /// Relays UDP between the streamer's session (side A) and a local answerer (side B); with
+    /// `cut` set, drops everything, as a network that vanished.
+    struct Relay {
+        a: std::net::SocketAddr,
+        b: std::net::SocketAddr,
+        cut: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    async fn relay_to(answerer: std::net::SocketAddr) -> Relay {
+        use std::sync::atomic::Ordering;
+        let a = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind"),
+        );
+        let b = Arc::new(
+            tokio::net::UdpSocket::bind("127.0.0.1:0")
+                .await
+                .expect("bind"),
+        );
+        let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let relay = Relay {
+            a: a.local_addr().expect("addr"),
+            b: b.local_addr().expect("addr"),
+            cut: Arc::clone(&cut),
+        };
+        tokio::spawn(async move {
+            let (mut from_a, mut from_b) = ([0u8; 2048], [0u8; 2048]);
+            let mut streamer = None;
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = a.recv_from(&mut from_a) => {
+                        streamer = Some(from);
+                        if !cut.load(Ordering::Relaxed) {
+                            let _ = b.send_to(&from_a[..n], answerer).await;
+                        }
+                    }
+                    Ok((n, _)) = b.recv_from(&mut from_b) => {
+                        if let Some(to) = streamer && !cut.load(Ordering::Relaxed) {
+                            let _ = a.send_to(&from_b[..n], to).await;
+                        }
+                    }
+                }
+            }
+        });
+        relay
+    }
+
+    /// The viewer's side: counts the RTP packets it gets.
+    struct Viewer {
+        gathered: tokio::sync::mpsc::Sender<()>,
+        packets: Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    #[async_trait::async_trait]
+    impl PeerConnectionEventHandler for Viewer {
+        async fn on_ice_gathering_state_change(&self, state: RTCIceGatheringState) {
+            if state == RTCIceGatheringState::Complete {
+                let _ = self.gathered.try_send(());
+            }
+        }
+
+        async fn on_track(&self, track: Arc<dyn webrtc::media_stream::track_remote::TrackRemote>) {
+            use webrtc::media_stream::track_remote::TrackRemoteEvent;
+            let packets = Arc::clone(&self.packets);
+            tokio::spawn(async move {
+                while let Some(event) = track.poll().await {
+                    match event {
+                        TrackRemoteEvent::OnRtpPacket(_) => {
+                            packets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        TrackRemoteEvent::OnEnded => break,
+                        _ => {}
+                    }
+                }
+            });
+        }
+    }
+
+    /// A session connected to a local viewer through a [`Relay`], ICE timeouts shortened
+    /// (disconnected after 1 s without traffic, failed 2 s later), fed an SPS/PPS/IDR and P
+    /// frames every 33 ms. Returns the session, the relay, the viewer's packet count, the
+    /// frames' sender (its receiver count shows whether the session's video task still
+    /// runs), the failed sessions' inbox, and the viewer's peer connection.
+    async fn connected_session() -> (
+        Session,
+        Relay,
+        Arc<std::sync::atomic::AtomicU32>,
+        broadcast::Sender<crate::video::EncodedFrame>,
+        tokio::sync::mpsc::UnboundedReceiver<ViewerId>,
+        Arc<dyn PeerConnection>,
+    ) {
+        let (frames, _) = broadcast::channel(64);
+        let source = FrameSource::new(frames.clone(), None, crate::video::TEST_VIDEO_H264_LEVEL);
+        let (failed_tx, failed_rx) = tokio::sync::mpsc::unbounded_channel();
+        let events = SessionEvents {
+            ice: discarded_outbox(),
+            failed: failed_tx,
+        };
+        let timeouts = IceTimeouts {
+            disconnected: std::time::Duration::from_secs(1),
+            failed: std::time::Duration::from_secs(2),
+            keepalive: std::time::Duration::from_millis(200),
+        };
+        let (offer, mut session) = make_offer_with(
+            source,
+            Vec::new(),
+            true,
+            ViewerId(3),
+            events,
+            Some(timeouts),
+        )
+        .await
+        .expect("offer");
+
+        // The viewer: a webrtc-rs peer on loopback
+        let mut media = MediaEngine::default();
+        media.register_default_codecs().expect("codecs");
+        let (gathered_tx, mut gathered_rx) = channel(1);
+        let packets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let viewer: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_media_engine(media)
+                .with_handler(Arc::new(Viewer {
+                    gathered: gathered_tx,
+                    packets: Arc::clone(&packets),
+                }))
+                .with_udp_addrs(vec!["127.0.0.1:0"])
+                .build()
+                .await
+                .expect("viewer peer"),
+        );
+        viewer
+            .set_remote_description(RTCSessionDescription::offer(offer.clone()).expect("offer"))
+            .await
+            .expect("remote offer");
+        let answer = viewer.create_answer(None).await.expect("answer");
+        viewer
+            .set_local_description(answer)
+            .await
+            .expect("local answer");
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(5), gathered_rx.recv()).await;
+        let answer = viewer.local_description().await.expect("answer").sdp;
+
+        // Each side sees only the relay: the answer's candidates point to its side A, the
+        // viewer gets one candidate at its side B
+        let real = answer
+            .lines()
+            .find_map(|l| {
+                let f: Vec<&str> = l.strip_prefix("a=candidate:")?.split(' ').collect();
+                format!("{}:{}", f.get(4)?, f.get(5)?)
+                    .parse::<std::net::SocketAddr>()
+                    .ok()
+            })
+            .expect("a viewer candidate");
+        let relay = relay_to(real).await;
+        let mut rewritten = String::new();
+        let mut placed = false;
+        for line in answer.lines() {
+            if line.starts_with("a=candidate:") {
+                if !placed {
+                    rewritten += &format!(
+                        "a=candidate:1 1 udp 2130706431 127.0.0.1 {} typ host\r\n",
+                        relay.a.port()
+                    );
+                    placed = true;
+                }
+                continue;
+            }
+            rewritten += line;
+            rewritten += "\r\n";
+        }
+        let target = IceTarget::from_sdp(&offer);
+        viewer
+            .add_ice_candidate(RTCIceCandidateInit {
+                candidate: format!(
+                    "candidate:1 1 udp 2130706431 127.0.0.1 {} typ host",
+                    relay.b.port()
+                ),
+                sdp_mid: target.mid.clone(),
+                sdp_mline_index: Some(0),
+                username_fragment: target.ufrag.clone(),
+                ..Default::default()
+            })
+            .await
+            .expect("viewer candidate");
+        session.apply_answer(&rewritten).await;
+
+        // Frames: a keyframe, then P frames every 33 ms
+        let feed = frames.clone();
+        tokio::spawn(async move {
+            let frame = |nal: u8, ms: u64| crate::video::EncodedFrame {
+                data: bytes::Bytes::from(vec![nal, 0x88, 0x84, 0x21]),
+                pts: std::time::Duration::from_millis(ms),
+                last_in_frame: nal == 5 || nal == 1,
+                published: std::time::Instant::now(),
+            };
+            let mut ms = 0;
+            for nal in [0x67, 0x68, 0x65] {
+                let _ = feed.send(frame(nal, ms));
+            }
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(33)).await;
+                ms += 33;
+                // Every second a new keyframe, for a session that waits for one
+                if ms % 990 == 0 {
+                    for nal in [0x67, 0x68, 0x65] {
+                        let _ = feed.send(frame(nal, ms));
+                    }
+                } else {
+                    // Fails while nobody is subscribed (yet, or any more): the clock goes on
+                    let _ = feed.send(frame(0x41, ms));
+                }
+            }
+        });
+        let start = std::time::Instant::now();
+        while packets.load(std::sync::atomic::Ordering::Relaxed) < 10 {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(10),
+                "no video reached the viewer"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        (session, relay, packets, frames, failed_rx, viewer)
+    }
+
+    async fn wait_until(what: &str, limit: std::time::Duration, mut done: impl FnMut() -> bool) {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < limit, "{what}: not within {limit:?}");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_a_session_back_from_disconnected_is_in_use_again() {
+        use std::sync::atomic::Ordering;
+        let (session, relay, packets, frames, _failed, _viewer) = connected_session().await;
+        // 1.5 s without traffic: Disconnected (after 1 s), not yet Failed (3 s)
+        relay.cut.store(true, Ordering::Relaxed);
+        wait_until(
+            "closing on Disconnected",
+            std::time::Duration::from_secs(3),
+            || session.closing.load(Ordering::Relaxed),
+        )
+        .await;
+        relay.cut.store(false, Ordering::Relaxed);
+        // Back to Connected: closing off, the session's video task still running and reaching
+        // the viewer
+        wait_until("back in use", std::time::Duration::from_secs(5), || {
+            !session.closing.load(Ordering::Relaxed)
+        })
+        .await;
+        let before = packets.load(Ordering::Relaxed);
+        wait_until(
+            "video after the reconnection",
+            std::time::Duration::from_secs(5),
+            || packets.load(Ordering::Relaxed) > before + 10,
+        )
+        .await;
+        assert_eq!(
+            frames.receiver_count(),
+            1,
+            "the video task is still subscribed"
+        );
+        // In the rate controller and the backpressure again, and a failed write is an error
+        assert!(crate::pressure::counted_until(false, Some(std::time::Instant::now())).is_some());
+        assert!(!session.closing.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_after_failed_the_session_reports_itself_and_its_video_task_ends_on_close() {
+        use std::sync::atomic::Ordering;
+        let (session, relay, packets, frames, mut failed, _viewer) = connected_session().await;
+        relay.cut.store(true, Ordering::Relaxed);
+        // Failed 1 + 2 s after the last traffic: the session says so on its own
+        let reported = tokio::time::timeout(std::time::Duration::from_secs(6), failed.recv())
+            .await
+            .expect("Failed reported");
+        assert_eq!(reported, Some(ViewerId(3)));
+        assert!(session.closing.load(Ordering::Relaxed));
+        // What the RTP writes do once ICE has failed, before anyone closes the connection
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let probe = rtc::rtp::Packet {
+            header: rtc::rtp::Header {
+                version: 2,
+                payload_type: 102,
+                sequence_number: 1,
+                ssrc: session.track.ssrcs().await.first().copied().unwrap_or(0),
+                ..Default::default()
+            },
+            payload: bytes::Bytes::from_static(&[0x41, 0x88]),
+        };
+        let write_after_failed = session.track.write_rtp(probe.clone()).await;
+        let task_after_failed = frames.receiver_count();
+        println!(
+            "after Failed, before close: write_rtp {}; video task {}",
+            if write_after_failed.is_ok() {
+                "Ok"
+            } else {
+                "Err"
+            },
+            if task_after_failed > 0 {
+                "still running"
+            } else {
+                "ended"
+            }
+        );
+        // The serve loop's answer to the report: close it (as close_session does)
+        session.closing.store(true, Ordering::Relaxed);
+        let _ = session.pc.close().await;
+        wait_until(
+            "the video task ends after close",
+            std::time::Duration::from_secs(3),
+            || frames.receiver_count() == 0,
+        )
+        .await;
+        let write_after_close = session.track.write_rtp(probe).await;
+        println!(
+            "after close: write_rtp {}; viewer got {} packets in all",
+            if write_after_close.is_ok() {
+                "Ok"
+            } else {
+                "Err"
+            },
+            packets.load(Ordering::Relaxed)
+        );
     }
 }

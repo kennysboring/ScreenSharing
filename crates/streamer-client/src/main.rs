@@ -19,7 +19,7 @@ use common::stop::StopSignals;
 use common::{HostToServer, ServerToHost, SignalMessage, ViewerId};
 use futures_util::{SinkExt, StreamExt};
 use panel::{PANEL_URL, Panel, Phase, SharedPanel, apply_server_message, run_panel};
-use peer::{IceOutbox, Session, make_offer};
+use peer::{Session, SessionEvents, make_offer};
 use signaling::{ServerAddr, build_ws_request, connect_host, create_room, http_client};
 use std::{
     collections::{HashMap, HashSet},
@@ -478,6 +478,12 @@ async fn serve(
     // The sessions' own ICE candidates (trickle). Read only here, at the top of the loop, so a
     // viewer's offer (sent below, in the same pass that creates the session) always goes first.
     let (ice_outbox, mut ice_inbox) = tokio::sync::mpsc::unbounded_channel();
+    // Sessions whose connection failed: closed here without waiting for ViewerLeft
+    let (failed_outbox, mut failed_inbox) = tokio::sync::mpsc::unbounded_channel();
+    let events = SessionEvents {
+        ice: ice_outbox,
+        failed: failed_outbox,
+    };
     // The encoder's rate follows the viewers' links (sources that can change it)
     let mut adaptation = source.rate_setter().map(Adaptation::new);
     let mut rate_ticks = tokio::time::interval(ADAPTATION_INTERVAL);
@@ -488,6 +494,16 @@ async fn serve(
             _ = rate_ticks.tick(), if adaptation.is_some() => {
                 if let Some(adaptation) = &mut adaptation {
                     adaptation.tick(&sessions, source);
+                }
+                continue;
+            }
+            Some(viewer_id) = failed_inbox.recv() => {
+                if let Some(session) = sessions.remove(&viewer_id) {
+                    close_session(session).await;
+                    println!(
+                        "a viewer's connection failed: session closed; active sessions: {}",
+                        sessions.len()
+                    );
                 }
                 continue;
             }
@@ -541,11 +557,7 @@ async fn serve(
 
         if let ServerToHost::ViewerLeft { viewer_id } = &msg {
             if let Some(session) = sessions.remove(viewer_id) {
-                // Before closing: the video task's next write fails, and that is its end
-                session
-                    .closing
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                let _ = session.pc.close().await;
+                close_session(session).await;
             }
             println!("active sessions: {}", sessions.len());
         }
@@ -560,7 +572,7 @@ async fn serve(
             // Before the session subscribes, while the encoder may still be idle
             source.viewer_joining();
             let Some(offer_json) =
-                start_session(viewer_id, &mut sessions, source, &turn_servers, &ice_outbox).await
+                start_session(viewer_id, &mut sessions, source, &turn_servers, &events).await
             else {
                 continue;
             };
@@ -752,15 +764,24 @@ async fn handle_viewer_signal(msg: &ServerToHost, sessions: &mut HashMap<ViewerI
     }
 }
 
+/// Closes a session taken out of the map (the viewer left, or its connection failed).
+async fn close_session(session: Session) {
+    // Before closing: the video task's next write fails, and that is its end
+    session
+        .closing
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = session.pc.close().await;
+}
+
 /// Creates a session for a new viewer and returns the offer message to send to it.
 async fn start_session(
     viewer_id: ViewerId,
     sessions: &mut HashMap<ViewerId, Session>,
     source: &FrameSource,
     turn_servers: &[common::IceServer],
-    ice_outbox: &IceOutbox,
+    events: &SessionEvents,
 ) -> Option<String> {
-    let offer = make_offer(source.clone(), turn_servers, viewer_id, ice_outbox.clone());
+    let offer = make_offer(source.clone(), turn_servers, viewer_id, events.clone());
     let (sdp, session) = match offer.await {
         Ok(pair) => pair,
         // Not printed: WebRTC errors can quote the SDP
