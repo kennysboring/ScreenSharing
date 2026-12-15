@@ -490,10 +490,13 @@ pub fn start_session_video(
                         bucket.set_pacing(*pacing.borrow_and_update());
                     }
                     let packets = stamper.packetize(&frame);
+                    // A keyframe's NALs pass at the bucket's boost (see `send_pacer`)
+                    let keyframe = is_keyframe_nal(nal_type(&frame.data));
                     let times = match (&packets, bucket.as_mut()) {
                         (Ok(packets), Some(bucket)) => bucket.schedule(
                             std::time::Instant::now(),
                             packets.iter().map(|p| RTP_HEADER_SIZE + p.payload.len()),
+                            keyframe,
                         ),
                         _ => Vec::new(),
                     };
@@ -1346,8 +1349,9 @@ mod tests {
 
     #[tokio::test]
     async fn test_the_frames_after_a_big_idr_get_its_time_through_the_pacer() {
-        // 1.5 Mbit/s, factor 2: the 125 KB keyframe takes ~308 ms through the bucket, so the
-        // limit is ~608 ms. A P-frame that waited 450 ms behind it is on time
+        // 1.5 Mbit/s, factor 2 (keyframes at the 3 x boost): the 125 KB keyframe takes ~206 ms
+        // through the bucket, so the limit is ~506 ms. A P-frame that waited 450 ms behind it
+        // is on time
         let pacing = Pacing::for_stream(1_500_000, 30, 2.0);
         let (written, requests) = after_a_big_keyframe(Some(pacing), 450).await;
         assert_eq!(written, [Some(7), Some(8), Some(5), Some(1)]);

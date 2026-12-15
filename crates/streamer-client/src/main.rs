@@ -872,7 +872,7 @@ mod tests {
         assert_eq!(parsed.pacer_factor, Some(1.5));
         assert_eq!(
             options(SourceKind::Screen).pacer_factor(),
-            2.0,
+            1.3,
             "the default"
         );
         for bad in ["0.5", "4.5", "x", "NaN"] {
