@@ -8,13 +8,13 @@
 //!      [--rate-steps BPS[,BPS...] [--step-seconds N]]]
 //!
 //! Every mode but `--verify-h264` opens the portal and uses the GPU (the VPP; `--encode` and
-//! `--idle-sweep` also the VCE): it refuses unless the kernel is 6.18 LTS and
-//! `SCREENSHARING_GPU_RUN=1` is set, which only the scripts written for GPU runs do (see
+//! `--idle-sweep` also the VCE): it refuses on kernel 7.2.x or without
+//! `SCREENSHARING_GPU_RUN=1`, which only the scripts written for GPU runs set (see
 //! `vaapi_encoder::kernel::gpu_run_allowed`). `--check-args` reads the arguments, checks the
 //! output paths as the run would (each directory exists, no file exists yet, none inside a git
 //! work tree), says what the run would do, and exits before the portal or the GPU.
 //!
-//! `--encode` (3c) submits frames to the VCE: run it only on 6.18 LTS with your work saved. It
+//! `--encode` (3c) submits frames to the VCE: never on 7.2.x, and with your work saved. It
 //! simulates one viewer between FROM and TO seconds (default 3-20): idle before and after, an
 //! IDR when it joins, a 30 fps cap and 1 s keepalives while it watches. MS milliseconds before
 //! it subscribes (default 500, 0 for none), the viewer "joins": the encoder is warmed up, as
@@ -44,7 +44,7 @@
 //!   the buffers (to compare runs with and without `--check-pattern`);
 //! - `--idle-sweep`: no portal, no capture, nothing written. Encodes synthetic frames after
 //!   pauses of 0.25 to 4 s (see `screen_capture::idle_sweep`) and reports each encode's time.
-//!   Submits frames to the VCE: 6.18 LTS only, with your work saved.
+//!   Submits frames to the VCE: never on 7.2.x, and with your work saved.
 //! - `--readback-bench [--bench-seconds N]`: what reading the converted picture back costs (the
 //!   dedupe design). Phase 1, no portal: a synthetic NV12 surface, each read mode for N s at
 //!   60 a second. Phase 2, the capture (no encode): 10 s without reads, then each mode for N s
@@ -547,8 +547,8 @@ async fn run() -> Result<(), String> {
         );
         if uses_gpu(&args) {
             eprintln!(
-                "capture-probe: it needs kernel {}x and {}=1",
-                kernel::SAFE_KERNEL_PREFIX,
+                "capture-probe: it needs a kernel off the {}.x line and {}=1",
+                kernel::BAD_KERNEL_LINE,
                 kernel::GPU_RUN_ENV
             );
         }
@@ -562,7 +562,7 @@ async fn run() -> Result<(), String> {
             args.frames_csv.as_deref(),
         );
     }
-    // Every mode from here on uses the GPU: 6.18 LTS, and only from a script made for it
+    // Every mode from here on uses the GPU: not on 7.2.x, and only from a script made for it
     let release = kernel::running_release().map_err(|e| format!("kernel release: {e}"))?;
     kernel::gpu_run_allowed(&release, std::env::var_os(kernel::GPU_RUN_ENV).as_deref())?;
     #[cfg(feature = "diagnostics")]
@@ -955,7 +955,7 @@ fn idle_sweep() -> Result<(), String> {
         min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
         bt709_vui: true,
         rate_control: RateControl::Cqp,
-        // The probe never overrides: its gate already requires 6.18
+        // The probe never overrides: its gate already refuses 7.2.x
         allow_unsafe_kernel: false,
     })
     .map_err(|e| format!("opening the encoder: {e}"))?;

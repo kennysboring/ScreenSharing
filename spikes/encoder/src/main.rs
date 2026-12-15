@@ -18,8 +18,8 @@
 //!   written to `out-vpp.h264` with BT.709 limited range in the SPS VUI;
 //! - `--psnr-bars <decoded.yuv> [--frames N] [--size WxH]`: CPU only, PSNR against the pattern.
 //!
-//! Every mode that touches the GPU refuses to run unless the kernel is 6.18 LTS: on 7.2.2+
-//! H.264 encode hangs the RX 580's VCE.
+//! Every mode that touches the GPU refuses to run on kernel 7.2.x (or a release it cannot
+//! read): there H.264 encode hangs the RX 580's VCE. 6.18 LTS and 7.3.7 work.
 
 mod encode;
 mod query;
@@ -30,8 +30,14 @@ use libva::Display;
 
 type Error = Box<dyn std::error::Error>;
 
-/// Only kernel line where H.264 encode was confirmed not to hang the VCE on this machine.
-const SAFE_KERNEL_PREFIX: &str = "6.18.";
+/// The kernel line (`major.minor`) where H.264 encode hangs the VCE on this machine.
+const BAD_KERNEL_LINE: (u32, u32) = (7, 2);
+
+/// `major.minor` of a kernel release string, if it can be read.
+fn kernel_line(release: &str) -> Option<(u32, u32)> {
+    let mut parts = release.split(['.', '-']);
+    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+}
 
 fn main() -> Result<(), Error> {
     let mut encode_idr = false;
@@ -126,12 +132,15 @@ fn main() -> Result<(), Error> {
 
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")?;
     let release = release.trim();
-    if !release.starts_with(SAFE_KERNEL_PREFIX) {
-        return Err(format!(
-            "kernel {release}: encoding is only allowed on {SAFE_KERNEL_PREFIX}x (LTS); \
-             H.264 encode hangs the VCE on 7.2.2+"
-        )
-        .into());
+    match kernel_line(release) {
+        None => return Err(format!("kernel {release}: cannot read major.minor").into()),
+        Some(line) if line == BAD_KERNEL_LINE => {
+            return Err(format!(
+                "kernel {release}: H.264 encode hangs the VCE on 7.2.x; use 6.18 LTS or 7.3.7+"
+            )
+            .into());
+        }
+        Some(_) => {}
     }
     if vpp_only {
         println!(
