@@ -96,11 +96,11 @@ fn parse_bitrate(text: &str) -> Result<u32, String> {
 enum SourceKind {
     /// The pre-encoded test file, looped (no GPU needed)
     File,
-    /// Synthetic frames encoded live by VA-API (build with `--features vaapi`, not on kernel
-    /// 7.2.x)
+    /// Synthetic frames encoded live by VA-API (build with `--features vaapi`, accepted
+    /// kernels only)
     VaapiTest,
     /// The screen through the ScreenCast portal, encoded by VA-API (build with
-    /// `--features screen`, not on kernel 7.2.x)
+    /// `--features screen`, accepted kernels only)
     Screen,
 }
 
@@ -120,8 +120,8 @@ struct Options {
     /// The sessions' pacing as a multiple of the current rate, for tests (default
     /// [`send_pacer::DEFAULT_PACER_FACTOR`])
     pacer_factor: Option<f64>,
-    /// Encode on kernel 7.2.x, where the VCE is known to hang (an explicit override, for a
-    /// 7.2 build with the fix backported)
+    /// Encode on a kernel that is not accepted (`vaapi_encoder::kernel`), where the VCE may
+    /// hang (an explicit override)
     allow_unsafe_kernel: bool,
 }
 

@@ -5,8 +5,8 @@ edition = "2024"
 
 [features]
 # The VA-API encoder itself. Off by default: it needs libva headers and libclang (bindgen) to
-# build, and an AMD VCE on a kernel off the 7.2 line to run. Without it only the GPU-free parts
-# compile.
+# build, and an AMD VCE on a kernel listed in accepted-kernels.txt to run. Without it only the
+# GPU-free parts compile.
 vaapi = ["dep:libva"]
 # The ignored tests that need the GPU (tests/vpp_gpu.rs), run with
 # `cargo test -p vaapi-encoder --features gpu-tests -- --ignored`. None of them encodes.

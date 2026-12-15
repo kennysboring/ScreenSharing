@@ -18,8 +18,9 @@
 //!   written to `out-vpp.h264` with BT.709 limited range in the SPS VUI;
 //! - `--psnr-bars <decoded.yuv> [--frames N] [--size WxH]`: CPU only, PSNR against the pattern.
 //!
-//! Every mode that touches the GPU refuses to run on kernel 7.2.x (or a release it cannot
-//! read): there H.264 encode hangs the RX 580's VCE. 6.18 LTS and 7.3.7 work.
+//! Every mode that touches the GPU refuses to run unless the kernel is in
+//! crates/vaapi-encoder/accepted-kernels.txt (the project's only list): on 7.2.2+ H.264 encode
+//! hangs the RX 580's VCE.
 
 mod encode;
 mod query;
@@ -30,13 +31,25 @@ use libva::Display;
 
 type Error = Box<dyn std::error::Error>;
 
-/// The kernel line (`major.minor`) where H.264 encode hangs the VCE on this machine.
-const BAD_KERNEL_LINE: (u32, u32) = (7, 2);
+/// The project's accepted kernels (see vaapi_encoder::kernel), embedded at build time.
+const ACCEPTED_KERNELS_FILE: &str =
+    include_str!("../../../crates/vaapi-encoder/accepted-kernels.txt");
 
-/// `major.minor` of a kernel release string, if it can be read.
-fn kernel_line(release: &str) -> Option<(u32, u32)> {
-    let mut parts = release.split(['.', '-']);
-    Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
+/// The list's entries: an exact release, or a prefix ending in `*`.
+fn accepted_kernels() -> impl Iterator<Item = &'static str> {
+    ACCEPTED_KERNELS_FILE
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+}
+
+/// Whether the release is one of the accepted kernels.
+fn kernel_accepted(release: &str) -> bool {
+    !release.is_empty()
+        && accepted_kernels().any(|entry| match entry.strip_suffix('*') {
+            Some(prefix) => release.starts_with(prefix),
+            None => release == entry,
+        })
 }
 
 fn main() -> Result<(), Error> {
@@ -132,15 +145,13 @@ fn main() -> Result<(), Error> {
 
     let release = std::fs::read_to_string("/proc/sys/kernel/osrelease")?;
     let release = release.trim();
-    match kernel_line(release) {
-        None => return Err(format!("kernel {release}: cannot read major.minor").into()),
-        Some(line) if line == BAD_KERNEL_LINE => {
-            return Err(format!(
-                "kernel {release}: H.264 encode hangs the VCE on 7.2.x; use 6.18 LTS or 7.3.7+"
-            )
-            .into());
-        }
-        Some(_) => {}
+    if !kernel_accepted(release) {
+        return Err(format!(
+            "kernel {release}: encoding only runs on the kernels where it was tested \
+             (accepted: {})",
+            accepted_kernels().collect::<Vec<_>>().join(", ")
+        )
+        .into());
     }
     if vpp_only {
         println!(

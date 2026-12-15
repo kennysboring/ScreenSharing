@@ -341,7 +341,7 @@ const VAAPI_TEST_FPS: u32 = 30;
 
 /// Starts the VA-API encoder thread on synthetic 1080p frames: a periodic IDR every
 /// `gop_seconds`, at most one requested IDR per second, and `rate_control`. Fails if the
-/// encoder cannot be opened, including on kernel 7.2.x.
+/// encoder cannot be opened, including on a kernel that is not accepted.
 #[cfg(feature = "vaapi")]
 pub fn start_vaapi_test_source(
     frames: broadcast::Sender<EncodedFrame>,
@@ -397,17 +397,17 @@ pub fn start_vaapi_test_source(
     )
 }
 
-/// The kernel check of the sources that encode on the VCE, before anything is opened: any
-/// kernel but 7.2.x, or 7.2.x with `--allow-unsafe-kernel` (then a warning).
+/// The kernel check of the sources that encode on the VCE, before anything is opened: an
+/// accepted kernel, or another with `--allow-unsafe-kernel` (then a warning).
 #[cfg(feature = "vaapi")]
 pub fn check_encode_kernel(allow_unsafe_kernel: bool) -> Result<(), String> {
     use vaapi_encoder::kernel::{self, KernelCheck};
     let release = kernel::running_release().map_err(|e| format!("kernel release: {e}"))?;
     if kernel::check_encode_kernel(&release, allow_unsafe_kernel)? == KernelCheck::Overridden {
         eprintln!(
-            "WARNING: kernel {release} is on the {}.x line, where the VCE hangs; encoding \
+            "WARNING: kernel {release} is not an accepted kernel ({}); encoding on the VCE \
              anyway (--allow-unsafe-kernel): it may hang the GPU",
-            kernel::BAD_KERNEL_LINE
+            kernel::accepted_list()
         );
     }
     Ok(())

@@ -36,8 +36,9 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tower = { version = "0.5", features = ["util"] }
 
 [features]
-# `--source vaapi-test`: live H.264 encode of synthetic frames on the GPU (not on kernel 7.2.x)
+# `--source vaapi-test`: live H.264 encode of synthetic frames on the GPU (accepted kernels
+# only: crates/vaapi-encoder/accepted-kernels.txt)
 vaapi = ["dep:vaapi-encoder", "vaapi-encoder/vaapi"]
-# `--source screen`: the screen through the ScreenCast portal, encoded by VA-API (not on
-# kernel 7.2.x); needs libpipewire too
+# `--source screen`: the screen through the ScreenCast portal, encoded by VA-API (accepted
+# kernels only); needs libpipewire too
 screen = ["vaapi", "dep:screen-capture", "screen-capture/capture"]

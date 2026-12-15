@@ -2,7 +2,8 @@
 //! CQP, CBR or VBR ([`RateControl`]), packed SPS/PPS/slice headers so the driver writes SPS/PPS
 //! in front of every IDR.
 //!
-//! Refuses kernel 7.2.x (see [`crate::kernel`]): there H.264 encode hangs the RX 580's VCE.
+//! Only runs on an accepted kernel (see [`crate::kernel`]): on 7.2.2+ H.264 encode hangs the
+//! RX 580's VCE.
 
 use crate::{
     Error, Nal,
@@ -55,7 +56,8 @@ pub struct Config {
     /// it the colour space is unspecified and each browser guesses.
     pub bt709_vui: bool,
     pub rate_control: RateControl,
-    /// Encode on kernel 7.2.x anyway (the caller's explicit override; the VCE hangs there)
+    /// Encode on a kernel that is not accepted (the caller's explicit override; the VCE may
+    /// hang)
     pub allow_unsafe_kernel: bool,
 }
 
@@ -135,9 +137,9 @@ impl Encoder {
         let release = kernel::running_release()?;
         if !config.allow_unsafe_kernel && !kernel::encode_allowed(&release) {
             return Err(format!(
-                "kernel {release}: VA-API encode is refused on {}.x (H.264 encode hangs the \
-                 VCE there)",
-                kernel::BAD_KERNEL_LINE
+                "kernel {release}: VA-API encode only runs on the kernels where it was tested \
+                 (accepted: {})",
+                kernel::accepted_list()
             )
             .into());
         }

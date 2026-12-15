@@ -114,7 +114,7 @@ pub struct EncodeOptions {
     pub gop_frames: u32,
     pub min_forced_idr_interval: Duration,
     pub rate_control: RateControl,
-    /// Encode on kernel 7.2.x anyway (see `vaapi_encoder::vaapi::Config`)
+    /// Encode on a kernel that is not accepted (see `vaapi_encoder::vaapi::Config`)
     pub allow_unsafe_kernel: bool,
     /// Whether anyone receives the frames; without receivers nothing is encoded
     pub has_receivers: Box<dyn Fn() -> bool + Send>,
