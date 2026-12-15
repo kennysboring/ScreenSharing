@@ -2,12 +2,18 @@
 //! without a GPU. [`crate::vaapi`] turns them into the VA config attribute and the RateControl,
 //! HRD and FrameRate misc buffers.
 //!
-//! How Mesa (radeonsi, VCE) reads them, from its source (26.2.5):
+//! How Mesa (radeonsi, VCE) reads them, from its source (checked again on 26.3.1; the details,
+//! with files and functions, are in `RATE_CONTROL.md` at the crate's root):
 //! - CBR: `target = peak = bits_per_second`. VBR: `target = bits_per_second x
 //!   target_percentage / 100`, `peak = bits_per_second`.
 //! - The RateControl buffer sets the VBV to one second of the target; an HRD buffer after it
 //!   replaces that size and sets the initial fullness. So HRD must come after RateControl.
 //! - Filler data is on unless `disable_bit_stuffing` is set. Frame skipping is always off.
+//! - The firmware only gets a new rate control config when the target (or the frame rate, the
+//!   mode, the fixed QPs) changes: min/max QP, peak and VBV ride along with it, and a change
+//!   of those alone stays in Mesa ([`reaches_firmware`]).
+//! - Mesa tells the firmware of a "rate control GOP" of [`mesa_rc_gop_frames`] frames, counted
+//!   over every picture of the VA context, whatever IDRs we actually send.
 
 use crate::Error;
 use std::time::Duration;
@@ -130,6 +136,47 @@ impl RateControl {
             framerate: fps,
         })
     }
+}
+
+impl RcParams {
+    /// The target Mesa computes from the RateControl buffer (`picture_h264_enc.c`,
+    /// `vlVaHandleVAEncMiscParameterTypeRateControlH264`): the rate in CBR, `bits_per_second x
+    /// (target_percentage / 100.0)` truncated in VBR. CBR's `target_percentage` is 100, so one
+    /// formula covers both.
+    pub fn mesa_target_bits_per_second(&self) -> u32 {
+        (f64::from(self.bits_per_second) * (f64::from(self.target_percentage) / 100.0)) as u32
+    }
+}
+
+/// Whether going from `before` to `after` (the same mode and frame rate) sends the firmware a
+/// new rate control config: Mesa's `rvce_begin_frame` (`radeon_vce.c`) compares the method, the
+/// fixed QPs, the target and the frame rate, not min/max QP, peak or VBV. Those reach the
+/// firmware only together with a new target.
+pub fn reaches_firmware(before: &RcParams, after: &RcParams) -> bool {
+    before.mesa_target_bits_per_second() != after.mesa_target_bits_per_second()
+        || before.framerate != after.framerate
+}
+
+/// Largest multiplier of Mesa's rate control GOP (`VL_VA_ENC_GOP_COEFF`, `va_private.h`).
+const MESA_GOP_COEFF_MAX: u32 = 16;
+/// Mesa's IDR period when the sequence buffer gives 0 (`PIPE_DEFAULT_INTRA_IDR_PERIOD`).
+const MESA_DEFAULT_IDR_PERIOD: u32 = 30;
+
+/// Length in frames of the "rate control GOP" Mesa describes to the VCE firmware
+/// (`vlVaHandleVAEncSequenceParameterBufferTypeH264`, `picture_h264_enc.c`): the IDR period
+/// times an even multiplier that brings it near 1024 frames, at most 16. Mesa counts every
+/// picture of the VA context in it (`gop_cnt`, never reset by an IDR) and sends the firmware,
+/// with each picture, how many I and P pictures remain in it (`i_remain`, `p_remain`). What
+/// the firmware does at its boundary is not visible in Mesa.
+pub fn mesa_rc_gop_frames(intra_idr_period: u32) -> u32 {
+    let period = if intra_idr_period == 0 {
+        MESA_DEFAULT_IDR_PERIOD
+    } else {
+        intra_idr_period
+    };
+    // Mesa: ((1024 + period - 1) / period + 1) / 2 * 2, the even number at or above it
+    let coeff = 1024u32.div_ceil(period).div_ceil(2) * 2;
+    period * coeff.min(MESA_GOP_COEFF_MAX)
 }
 
 /// The misc buffers a frame carries.
@@ -339,5 +386,60 @@ mod tests {
         assert!(!is_filler(&[0x65, 0x88])); // IDR
         assert!(!is_filler(&[0x67])); // SPS
         assert!(!is_filler(&[]));
+    }
+
+    #[test]
+    fn test_mesa_target() {
+        let vbr = RateControl::Vbr {
+            peak_bits_per_second: 4_000_000,
+        };
+        assert_eq!(
+            vbr.params(30).unwrap().mesa_target_bits_per_second(),
+            2_800_000
+        );
+        let cbr = RateControl::Cbr {
+            bits_per_second: 1_000_000,
+        };
+        assert_eq!(
+            cbr.params(30).unwrap().mesa_target_bits_per_second(),
+            1_000_000
+        );
+    }
+
+    #[test]
+    fn test_only_a_new_target_reaches_the_firmware() {
+        let at = |bps| {
+            RateControl::Vbr {
+                peak_bits_per_second: bps,
+            }
+            .params(30)
+            .unwrap()
+        };
+        assert!(reaches_firmware(&at(4_000_000), &at(1_000_000)));
+        assert!(!reaches_firmware(&at(4_000_000), &at(4_000_000)));
+        // A new max QP alone stays in Mesa
+        let mut tighter = at(4_000_000);
+        tighter.max_qp = 36;
+        assert!(!reaches_firmware(&at(4_000_000), &tighter));
+        // With a new target it goes along
+        tighter.bits_per_second = 2_000_000;
+        assert!(reaches_firmware(&at(4_000_000), &tighter));
+        // So does a new frame rate
+        let mut faster = at(4_000_000);
+        faster.framerate = 60;
+        assert!(reaches_firmware(&at(4_000_000), &faster));
+    }
+
+    #[test]
+    fn test_mesa_rc_gop() {
+        // The probe's GOP (60 frames, 2 s at 30 fps): 18 rounds to 16
+        assert_eq!(mesa_rc_gop_frames(60), 960);
+        // The streamer's screen GOP (120 frames, 4 s): (9 + 1) / 2 * 2 = 10
+        assert_eq!(mesa_rc_gop_frames(120), 1200);
+        // The test source's (60 frames) and Mesa's default
+        assert_eq!(mesa_rc_gop_frames(30), 480);
+        assert_eq!(mesa_rc_gop_frames(0), 480);
+        assert_eq!(mesa_rc_gop_frames(128), 1024);
+        assert_eq!(mesa_rc_gop_frames(1024), 2048);
     }
 }

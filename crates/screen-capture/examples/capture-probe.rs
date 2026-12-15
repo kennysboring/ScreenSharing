@@ -23,9 +23,14 @@
 //! `--rate-steps` (CBR or VBR) sets each rate in turn while the viewer watches, N seconds apart
 //! (default 5) from its subscription, as the streamer's rate controller does: the next frame
 //! carries it, without an IDR (rates as `4000000`, `4000k` or `4M`).
-//! The diagnostics build ends with the frame sizes, the rates and a VBV check, and for each
-//! rate step the rate per second after it, the frames until it showed, the largest 0.5 s in
-//! its first second against the new VBV, and the IDRs off the GOP grid (a step must cause none).
+//! The diagnostics build ends with the frame sizes, the rates and a VBV check; then, for the
+//! start (the viewer's IDR until the first step) and for each rate step: kbit/s, frames and
+//! average QP in each whole second, what the misc buffers carry (peak, Mesa's target, QP range,
+//! VBV) and whether Mesa hands them to the firmware (only when the target changes, see
+//! `vaapi_encoder::rate::reaches_firmware`); for each step also the frames until it showed, the
+//! largest 0.5 s in its first second against the new VBV, and the IDRs off the GOP grid (a step
+//! must cause none). It also says where Mesa's rate control GOP restarts (960 pictures with
+//! this GOP; `vaapi_encoder::rate::mesa_rc_gop_frames`), to compare with the rates.
 //!
 //! Diagnostics build (`--features capture,diagnostics`):
 //! - `--count-identical N`: N seconds reading every frame back after the VPP, counting frames
@@ -67,7 +72,9 @@ use std::{
 };
 use vaapi_encoder::{Nal, bitstream::nal_type, kernel, rate::RateControl};
 
-/// The screen source's encoding settings (the same 3d will use)
+/// The screen source's frame rate cap. The GOP is the probe's own, 2 s (60 frames): the
+/// streamer's screen source has used 4 s (`SCREEN_GOP_SECONDS`) since both were written on
+/// 2026-11-06, so the probe gets an IDR every 2 s where the streamer gets one every 4 s.
 const MAX_FPS: u32 = 30;
 const GOP_FRAMES: u32 = 2 * MAX_FPS;
 const MIN_FORCED_IDR_INTERVAL: Duration = Duration::from_secs(1);
@@ -762,6 +769,8 @@ async fn run() -> Result<(), String> {
             &o.pictures,
             args.rate_control,
             &steps.lock().map(|s| s.clone()).unwrap_or_default(),
+            // The viewer's warm-up encode, unless there is no lead
+            u32::from(!args.join_lead.min(args.viewer.0).is_zero()),
         );
     }
     match joined {
@@ -777,6 +786,7 @@ fn report_frame_sizes(
     pictures: &[(Duration, bool, usize, Option<u8>)],
     rate_control: RateControl,
     steps: &[(Duration, u32)],
+    warm_ups: u32,
 ) {
     use screen_capture::frame_stats::{self, Frame, Sizes};
     let frames: Vec<Frame> = pictures
@@ -840,23 +850,85 @@ fn report_frame_sizes(
     let Some(initial) = rate_control.peak_bits_per_second() else {
         return;
     };
+    report_rc_gop(&frames, warm_ups);
+    // Average QP of the pictures in [from, to), one decimal, or "-"
+    let qp_avg = |from: Duration, to: Duration| {
+        let qps: Vec<f64> = pictures
+            .iter()
+            .filter(|p| p.0 >= from && p.0 < to)
+            .filter_map(|p| p.3.map(f64::from))
+            .collect();
+        if qps.is_empty() {
+            "-".to_owned()
+        } else {
+            format!("{:.1}", qps.iter().sum::<f64>() / qps.len() as f64)
+        }
+    };
+    // Per whole second from `start`: kbit/s, frames, average QP
+    let seconds_line = |start: Duration, end: Option<Duration>| {
+        let seconds = frame_stats::whole_seconds(&frames, start, end);
+        let kbits: Vec<String> = seconds
+            .iter()
+            .map(|s| format!("{:.0}", s.bits as f64 / 1000.0))
+            .collect();
+        let fps: Vec<String> = seconds.iter().map(|s| s.frames.to_string()).collect();
+        let qps: Vec<String> = (0..seconds.len() as u64)
+            .map(|k| {
+                let lo = start + Duration::from_secs(k);
+                qp_avg(lo, lo + Duration::from_secs(1))
+            })
+            .collect();
+        format!(
+            "kbit/s [{}]; frames [{}]; QP [{}]",
+            kbits.join(", "),
+            fps.join(", "),
+            qps.join(", ")
+        )
+    };
+    // What a rate's misc buffers carry, and whether Mesa hands them to the firmware
+    let sent = |bps: u32, before: Option<u32>| {
+        let Some(p) = rate_control
+            .with_peak(bps)
+            .and_then(|rc| rc.params(MAX_FPS))
+        else {
+            return String::new();
+        };
+        let firmware = match before
+            .and_then(|b| rate_control.with_peak(b))
+            .and_then(|rc| rc.params(MAX_FPS))
+        {
+            None => "the session's first config".to_owned(),
+            Some(old) if vaapi_encoder::rate::reaches_firmware(&old, &p) => {
+                "new config to the firmware (the target changed)".to_owned()
+            }
+            Some(_) => "stays in Mesa (same target)".to_owned(),
+        };
+        format!(
+            "sent: peak {}k, target {}k, QP {}-{}, VBV {:.0} kbit starting full; {firmware}",
+            p.bits_per_second / 1000,
+            p.mesa_target_bits_per_second() / 1000,
+            p.min_qp,
+            p.max_qp,
+            f64::from(p.vbv_bits) / 1000.0
+        )
+    };
     let origin = frames.first().map_or(Duration::ZERO, |f| f.pts);
+    // From the first frame (the viewer's IDR) until the first step: the starting rate
+    eprintln!(
+        "probe: start at {} kbit/s, {}; {}",
+        initial / 1000,
+        sent(initial, None),
+        seconds_line(origin, steps.first().map(|&(at, _)| at))
+    );
     let reports = frame_stats::step_report(&frames, steps, initial, GOP_FRAMES);
     for (n, r) in reports.iter().enumerate() {
-        let per_second: Vec<String> = r
-            .per_second_bps
-            .iter()
-            .map(|bps| format!("{:.0}", bps / 1000.0))
-            .collect();
         let next = steps.get(n + 1).map(|&(at, _)| at);
         eprintln!(
-            "probe: step at {:.1} s, {} -> {} kbit/s: kbit/s per second after it [{}]; frames \
-             until it showed: {}; largest 0.5 s in its first second {:.0} kbit (new VBV {:.0} \
-             kbit); IDRs {} ({} off the GOP); {}",
+            "probe: step at {:.1} s, {} -> {} kbit/s: frames until it showed: {}; largest 0.5 s \
+             in its first second {:.0} kbit (new VBV {:.0} kbit); IDRs {} ({} off the GOP); {}",
             r.at.saturating_sub(origin).as_secs_f64(),
             r.from_bps / 1000,
             r.to_bps / 1000,
-            per_second.join(", "),
             r.frames_to_effect
                 .map_or("not within the step".to_owned(), |n| n.to_string()),
             r.max_half_second_bits as f64 / 1000.0,
@@ -865,7 +937,48 @@ fn report_frame_sizes(
             r.idrs_off_gop,
             qp_of(r.at, next)
         );
+        eprintln!("probe:   {}", sent(r.to_bps, Some(r.from_bps)));
+        eprintln!("probe:   {}", seconds_line(r.at, next));
     }
+}
+
+/// Where Mesa's rate control GOP (see `vaapi_encoder::rate::mesa_rc_gop_frames`) restarts in
+/// this recording. Mesa counts every picture of the VA context, the warm-up encodes before the
+/// viewer's IDR included, and the recording starts at that IDR; a boundary is a hypothesis to
+/// check against the rates, not a known reset.
+#[cfg(feature = "diagnostics")]
+fn report_rc_gop(frames: &[screen_capture::frame_stats::Frame], warm_ups: u32) {
+    let length = vaapi_encoder::rate::mesa_rc_gop_frames(GOP_FRAMES);
+    let origin = frames.first().map_or(Duration::ZERO, |f| f.pts);
+    let boundaries: Vec<String> = rc_gop_restarts(frames.len(), warm_ups, length)
+        .into_iter()
+        .map(|i| {
+            format!(
+                "frame {i} at {:.1} s",
+                frames[i].pts.saturating_sub(origin).as_secs_f64()
+            )
+        })
+        .collect();
+    eprintln!(
+        "probe: Mesa's rate control GOP: {length} pictures (IDR period {GOP_FRAMES} x {}), \
+         counted from the first encode ({warm_ups} warm-up before the viewer's IDR; one off if \
+         the warm-up was skipped); restarts at: {}",
+        length / GOP_FRAMES,
+        if boundaries.is_empty() {
+            "none within the recording".to_owned()
+        } else {
+            boundaries.join(", ")
+        }
+    );
+}
+
+/// Indexes (in a recording of `frames` pictures that starts after `warm_ups` other encodes)
+/// of the pictures that start a new rate control GOP of `length` pictures.
+#[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+fn rc_gop_restarts(frames: usize, warm_ups: u32, length: u32) -> Vec<usize> {
+    (1..frames)
+        .filter(|&i| (i as u64 + u64::from(warm_ups)).is_multiple_of(u64::from(length.max(1))))
+        .collect()
 }
 
 /// `--readback-bench`, phase 1: each read mode on a synthetic 1920x1080 NV12 surface (a byte
@@ -1031,6 +1144,7 @@ mod tests {
     //! Argument checks only: these tests never call `run`, so nothing opens the portal or
     //! touches the GPU.
     use super::*;
+    use vaapi_encoder::rate::Mode;
 
     fn parse(line: &str) -> Result<Args, String> {
         parse_args(line.split_whitespace().map(str::to_owned))
@@ -1111,19 +1225,33 @@ mod tests {
 
     #[test]
     fn test_the_rate_steps_script_line_is_valid() {
-        // The exact arguments of ~/screensharing-netem/probe-rate-steps.sh
-        let args = parse(
-            "--encode /tmp/x.h264 --viewer 3-45 --seconds 48 --rate-control vbr --bitrate \
-             4000000 --rate-steps 1M,4M,1M,4M,2M,4M --step-seconds 5",
-        )
-        .expect("valid");
-        assert_eq!(
-            args.rate_steps,
-            [
-                1_000_000, 4_000_000, 1_000_000, 4_000_000, 2_000_000, 4_000_000
-            ]
-        );
-        assert!(describe_run(&args).contains("rate steps 1000k, 4000k"));
+        // The exact arguments of ~/screensharing-netem/probe-rate-steps.sh, both sequences in
+        // both modes
+        for mode in ["vbr", "cbr"] {
+            let short = parse(&format!(
+                "--encode /tmp/x.h264 --rate-control {mode} --viewer 3-45 --seconds 48 \
+                 --bitrate 4000000 --rate-steps 1M,4M,1M,4M,2M,4M --step-seconds 5"
+            ))
+            .expect("valid");
+            assert_eq!(
+                short.rate_steps,
+                [
+                    1_000_000, 4_000_000, 1_000_000, 4_000_000, 2_000_000, 4_000_000
+                ]
+            );
+            assert!(describe_run(&short).contains("rate steps 1000k, 4000k"));
+
+            let long = parse(&format!(
+                "--encode /tmp/x.h264 --rate-control {mode} --viewer 3-51 --seconds 54 \
+                 --bitrate 2000000 --rate-steps 4M,1M,4M --step-seconds 12"
+            ))
+            .expect("valid");
+            assert_eq!(long.rate_steps, [4_000_000, 1_000_000, 4_000_000]);
+            assert_eq!(long.rate_control.peak_bits_per_second(), Some(2_000_000));
+            assert_eq!(long.rate_control.mode() == Mode::Cbr, mode == "cbr");
+            // The last step (at 3 + 36 s) lasts 12 s before the viewer leaves at 51 s
+            assert_eq!(long.viewer.1 - long.step_every * 4, long.viewer.0);
+        }
     }
 
     #[test]
@@ -1162,6 +1290,18 @@ mod tests {
     fn test_readback_bench_needs_the_diagnostics_build() {
         let e = refused("--readback-bench");
         assert!(e.contains("diagnostics"), "{e}");
+    }
+
+    #[test]
+    fn test_rc_gop_restarts() {
+        // 960 pictures a GOP, one warm-up before the recording: the 960th picture overall is
+        // the recording's frame 959
+        assert_eq!(rc_gop_restarts(1300, 1, 960), vec![959]);
+        assert_eq!(rc_gop_restarts(1300, 0, 960), vec![960]);
+        assert_eq!(rc_gop_restarts(2000, 1, 960), vec![959, 1919]);
+        // The recording's first frame never counts as a restart, and a short one has none
+        assert!(rc_gop_restarts(900, 0, 960).is_empty());
+        assert!(rc_gop_restarts(0, 1, 960).is_empty());
     }
 
     #[test]

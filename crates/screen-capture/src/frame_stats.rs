@@ -121,6 +121,34 @@ pub fn vbv_check(frames: &[Frame], rate_bps: u64, size_bits: u64) -> VbvCheck {
     }
 }
 
+/// One whole second of a stretch: its bits and its frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Second {
+    pub bits: usize,
+    pub frames: usize,
+}
+
+/// The whole seconds from `start` that end by `covered` (`frames` in pts order): `None` means
+/// "as far as the frames reach", within one frame interval (34 ms), for a stretch that runs to
+/// the end of the recording.
+pub fn whole_seconds(frames: &[Frame], start: Duration, covered: Option<Duration>) -> Vec<Second> {
+    let covered = covered.or_else(|| frames.last().map(|f| f.pts + Duration::from_millis(34)));
+    let mut seconds = Vec::new();
+    for second in 0u64.. {
+        let lo = start + Duration::from_secs(second);
+        let hi = lo + Duration::from_secs(1);
+        if covered.is_none_or(|covered| hi > covered) {
+            break;
+        }
+        let inside = frames.iter().filter(|f| f.pts >= lo && f.pts < hi);
+        seconds.push(Second {
+            bits: inside.clone().map(|f| f.bytes * 8).sum(),
+            frames: inside.count(),
+        });
+    }
+    seconds
+}
+
 /// What one rate step (a new rate set while the encoder runs) did to the stream, from the step
 /// until the next one (or the end).
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +159,9 @@ pub struct StepReport {
     pub to_bps: u32,
     /// Rate of the frames in each whole second after the step (bit/s)
     pub per_second_bps: Vec<f64>,
+    /// Frames in each of those seconds: the encoder budgets per frame at the declared frame
+    /// rate, so more frames than that would raise the rate as much
+    pub per_second_frames: Vec<usize>,
     /// Frames after the step until the change shows: going down, until the bits of the last
     /// 0.5 s fit 0.5 s of the new rate; going up, until they exceed 0.5 s of the old one (only
     /// if the screen needs more). Both with [`STEP_TOLERANCE`]: at 30 fps a 0.5 s window holds
@@ -187,25 +218,10 @@ pub fn step_report(
 
         // A second is complete if it ends by the next step, or (the last step) if the frames
         // reach its end, within one frame interval
-        let covered = end.or_else(|| after.last().map(|(_, f)| f.pts + Duration::from_millis(34)));
-        let mut per_second_bps = Vec::new();
-        let mut second = 0u32;
-        loop {
-            let (lo, hi) = (
-                at + Duration::from_secs(u64::from(second)),
-                at + Duration::from_secs(u64::from(second) + 1),
-            );
-            if covered.is_none_or(|covered| hi > covered) {
-                break;
-            }
-            let bits: usize = after
-                .iter()
-                .filter(|(_, f)| f.pts >= lo && f.pts < hi)
-                .map(|(_, f)| f.bytes * 8)
-                .sum();
-            per_second_bps.push(bits as f64);
-            second += 1;
-        }
+        let in_this_step: Vec<Frame> = after.iter().map(|&(_, f)| *f).collect();
+        let seconds = whole_seconds(&in_this_step, at, end);
+        let per_second_bps = seconds.iter().map(|s| s.bits as f64).collect();
+        let per_second_frames = seconds.iter().map(|s| s.frames).collect();
 
         // Bits in the 0.5 s that ends at each frame after the step (earlier frames included)
         let trailing = |i: usize| -> usize {
@@ -246,6 +262,7 @@ pub fn step_report(
             from_bps,
             to_bps,
             per_second_bps,
+            per_second_frames,
             frames_to_effect,
             max_half_second_bits,
             vbv_bits: half_of(to_bps) as u64,
@@ -370,6 +387,10 @@ mod tests {
         assert!((20..=22).contains(&effect), "{effect}");
         assert_eq!(r.per_second_bps.len(), 5);
         assert!((r.per_second_bps[3] - 999_840.0).abs() < 1_000.0);
+        // 33.333 ms apart: 30 frames a second, give or take the one on a second's edge
+        assert_eq!(r.per_second_frames.len(), 5);
+        assert!(r.per_second_frames.iter().all(|n| (29..=31).contains(n)));
+        assert_eq!(r.per_second_frames.iter().sum::<usize>(), 150);
         assert_eq!(r.vbv_bits, 500_000);
         assert!(
             r.max_half_second_bits > 500_000,
@@ -377,6 +398,39 @@ mod tests {
         );
         // IDRs at frames 180 and 240, both on the 60-frame grid
         assert_eq!((r.idrs, r.idrs_off_gop), (2, 0));
+    }
+
+    #[test]
+    fn test_whole_seconds() {
+        // 100 frames of 1 000 B, 40 ms apart (25 fps, exact): 0 to 3.96 s
+        let frames: Vec<Frame> = (0..100u64)
+            .map(|i| Frame {
+                pts: Duration::from_millis(i * 40),
+                idr: i == 0,
+                bytes: 1_000,
+            })
+            .collect();
+        let all = whole_seconds(&frames, Duration::ZERO, None);
+        assert_eq!(
+            all.len(),
+            3,
+            "the 4th second ends after the last frame + 34 ms"
+        );
+        assert_eq!(
+            all[0],
+            Second {
+                bits: 200_000,
+                frames: 25
+            }
+        );
+        // Cut at 2.5 s: two whole seconds
+        let cut = whole_seconds(&frames, Duration::ZERO, Some(Duration::from_millis(2_500)));
+        assert_eq!(cut.len(), 2);
+        // From 0.5 s: frames 13 to 37 in the first second
+        let later = whole_seconds(&frames, Duration::from_millis(500), None);
+        assert_eq!(later.len(), 3);
+        assert_eq!(later[0].frames, 25);
+        assert!(whole_seconds(&[], Duration::ZERO, None).is_empty());
     }
 
     #[test]
