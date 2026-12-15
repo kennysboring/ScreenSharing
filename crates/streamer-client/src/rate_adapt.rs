@@ -4,14 +4,20 @@
 //! sample (about one a second) gives the share of sent packets the browser asked for again
 //! (NACK, each sequence number once per second), the RTT and the jitter of a new receiver
 //! report, and the report's loss, which only backs the NACK signal up because retransmissions
-//! and reordering distort the receiver's count. A viewer is:
+//! and reordering distort the receiver's count. The RTT is the main delay signal: 100 ms in
+//! every clean netem run of 2026-12-15, ~505 ms in A and E2 when they collapsed. A viewer is:
 //! - congested: NACKs ask for 5% or more of the packets (over 2 s), or for 2 new reports in a
-//!   row the RTT is 150 ms over its baseline or the jitter 4 times its baseline and 15 ms over
-//!   it, or the report loses 10% while NACKs ask for 2% or more, or nothing (no report, no
-//!   NACK) has come for 5 s (once per silence: see below);
+//!   row the RTT is 150 ms over its baseline, or the jitter is 4 times its baseline and 15 ms
+//!   over it *and* the RTT is 50 ms over its baseline or NACKs ask for 2% or more, or the
+//!   report loses 10% while NACKs ask for 2% or more, or nothing (no report, no NACK) has come
+//!   for 5 s (once per silence: see below);
 //! - uncertain: nothing has come for 3 s; the rate cannot climb;
-//! - clean: NACKs under 2%, RTT under baseline + 50 ms, jitter under twice its baseline + 5 ms;
+//! - clean: NACKs under 2% and RTT under baseline + 50 ms;
 //! - otherwise neither, and the rate holds.
+//!
+//! The jitter alone never lowers the rate and never stops it climbing: our own pacer's queue
+//! raises it (C-heavy, 2026-12-15: 7.8 ms at the start, then 83-172 ms with the RTT at its
+//! baseline), and so does an IDR's burst.
 //!
 //! A delay must last: one IDR's burst through a tight link raises the jitter for one report,
 //! and that is our own doing, not congestion. A viewer that went silent cannot be trusted:
@@ -22,10 +28,12 @@
 //! ([`SilenceEvent::Back`]). One stopped tab can cost the others one step, never the floor.
 //!
 //! Random loss of about 1% (Wi-Fi, a noisy path) shows as NACKs for about 1% of the packets,
-//! with no delay: clean, so it never lowers the rate. Baselines are the minimum over the last
-//! 30 s of the samples that looked clean (a congested sample would raise the baseline to the
+//! with no delay: clean, so it never lowers the rate. The RTT baseline is the minimum over the
+//! last 30 s of the RTTs that looked clean (a congested sample would raise the baseline to the
 //! congestion and hide it). A path that really changed has no clean sample for 30 s: the
-//! window empties and the next sample becomes the new baseline.
+//! window empties and the next sample becomes the new baseline. The jitter baseline is the
+//! median over the last 30 s of the jitters of clean reports (RTT clean, NACKs under 2%) from
+//! 10 s after the viewer joined: a minimum would keep the start's near-idle value.
 //!
 //! Congested: the target drops to 0.85 of the lower of itself and the peak rate actually sent
 //! (1 s windows over the last 5 s), so a target far above what the screen needs comes down to
@@ -85,6 +93,8 @@ pub struct Tuning {
     pub jitter_factor: f64,
     pub jitter_rise: Duration,
     pub jitter_baseline_window: Duration,
+    /// Jitter samples enter the baseline only from this long after the viewer joined
+    pub jitter_baseline_after: Duration,
     /// Receiver report loss that counts (with NACKs at `nack_clean` or more)
     pub report_loss_congested: f64,
     /// New reports in a row a delay signal (RTT, jitter) must show before it counts
@@ -127,6 +137,7 @@ impl Default for Tuning {
             jitter_factor: 4.0,
             jitter_rise: Duration::from_millis(15),
             jitter_baseline_window: Duration::from_secs(30),
+            jitter_baseline_after: Duration::from_secs(10),
             report_loss_congested: 0.10,
             delay_persistence: 2,
             silent_uncertain: Duration::from_secs(3),
@@ -209,13 +220,13 @@ impl std::fmt::Display for Signal {
     }
 }
 
-/// A sliding-window minimum of `(at, value)` samples.
+/// A sliding window of `(at, value)` samples: its minimum or its median.
 #[derive(Debug, Default, Clone)]
-struct WindowMin {
+struct Window {
     samples: VecDeque<(Duration, Duration)>,
 }
 
-impl WindowMin {
+impl Window {
     fn push(&mut self, at: Duration, value: Duration, window: Duration) {
         self.samples.push_back((at, value));
         self.expire(at, window);
@@ -223,6 +234,13 @@ impl WindowMin {
 
     fn min(&self) -> Option<Duration> {
         self.samples.iter().map(|&(_, v)| v).min()
+    }
+
+    /// The middle value (the lower of the two middle ones for an even count).
+    fn median(&self) -> Option<Duration> {
+        let mut values: Vec<Duration> = self.samples.iter().map(|&(_, v)| v).collect();
+        values.sort_unstable();
+        values.get(values.len().checked_sub(1)? / 2).copied()
     }
 
     /// Drops what is older than `window` at `now`.
@@ -237,22 +255,20 @@ impl WindowMin {
     }
 }
 
-/// Whether `value` looks clean against the baseline `base` (and so may enter it: a congestion
-/// never becomes the baseline).
+/// Whether the RTT `value` looks clean against the baseline `base` (and so may enter it: a
+/// congestion never becomes the baseline).
 fn clean_rtt(value: Duration, base: Option<Duration>, tuning: &Tuning) -> bool {
     base.is_none_or(|base| value < base + tuning.rtt_rise_clean)
-}
-
-fn clean_jitter(value: Duration, base: Option<Duration>) -> bool {
-    base.is_none_or(|base| value.as_secs_f64() < base.as_secs_f64() * 2.0 + 0.005)
 }
 
 /// One viewer's recent samples and baselines.
 #[derive(Debug, Clone)]
 struct Viewer {
     recent: VecDeque<Sample>,
-    rtt_base: WindowMin,
-    jitter_base: WindowMin,
+    /// When it joined (its first sample): the jitter baseline waits 10 s from then
+    joined: Duration,
+    rtt_base: Window,
+    jitter_base: Window,
     /// New reports in a row with a delay signal, and the latest one
     delay_streak: u32,
     last_delay: Option<Signal>,
@@ -275,8 +291,9 @@ impl Viewer {
     fn new(joined: Duration) -> Self {
         Self {
             recent: VecDeque::new(),
-            rtt_base: WindowMin::default(),
-            jitter_base: WindowMin::default(),
+            joined,
+            rtt_base: Window::default(),
+            jitter_base: Window::default(),
             delay_streak: 0,
             last_delay: None,
             last_feedback: joined,
@@ -300,18 +317,34 @@ impl Viewer {
                 self.ignore_reported = false;
             }
         }
+        self.recent.push_back(sample);
+        while self
+            .recent
+            .front()
+            .is_some_and(|s| sample.at.saturating_sub(s.at) >= tuning.nack_window)
+        {
+            self.recent.pop_front();
+        }
         if sample.new_report {
             self.rtt_base.expire(sample.at, tuning.rtt_baseline_window);
             self.jitter_base
                 .expire(sample.at, tuning.jitter_baseline_window);
+            let rtt_clean = sample
+                .rtt
+                .is_none_or(|rtt| clean_rtt(rtt, self.rtt_base.min(), tuning));
+            // A clean report (RTT clean, NACKs under the clean share) after the first 10 s
+            // gives the jitter baseline a sample, whatever its jitter: the jitter alone says
+            // nothing about congestion, and the baseline is a median
+            let clean_report = rtt_clean && self.nack_share() < tuning.nack_clean;
             if let Some(rtt) = sample.rtt
-                && clean_rtt(rtt, self.rtt_base.min(), tuning)
+                && rtt_clean
             {
                 self.rtt_base
                     .push(sample.at, rtt, tuning.rtt_baseline_window);
             }
             if let Some(jitter) = sample.jitter
-                && clean_jitter(jitter, self.jitter_base.min())
+                && clean_report
+                && sample.at >= self.joined + tuning.jitter_baseline_after
             {
                 self.jitter_base
                     .push(sample.at, jitter, tuning.jitter_baseline_window);
@@ -327,14 +360,6 @@ impl Viewer {
             self.last_jitter = sample.jitter;
             self.last_report_loss = sample.report_loss;
         }
-        self.recent.push_back(sample);
-        while self
-            .recent
-            .front()
-            .is_some_and(|s| sample.at.saturating_sub(s.at) >= tuning.nack_window)
-        {
-            self.recent.pop_front();
-        }
     }
 
     /// The NACKed share of the packets sent over the window.
@@ -349,14 +374,20 @@ impl Viewer {
         }
     }
 
-    /// Whether `sample` shows a delay rise against the baselines (RTT first).
+    /// Whether `sample` shows a delay rise against the baselines: the RTT 150 ms over its
+    /// baseline; or the jitter 4 x its baseline and 15 ms over it, if the RTT is also 50 ms
+    /// over its baseline or NACKs ask for the clean share or more (never the jitter alone).
     fn delay_signal(&self, sample: &Sample, tuning: &Tuning) -> Option<Signal> {
-        if let Some((now, baseline)) = sample.rtt.zip(self.rtt_base.min())
+        let rtt = sample.rtt.zip(self.rtt_base.min());
+        if let Some((now, baseline)) = rtt
             && now >= baseline + tuning.rtt_rise_congested
         {
             return Some(Signal::Rtt { now, baseline });
         }
-        if let Some((now, baseline)) = sample.jitter.zip(self.jitter_base.min())
+        let backed = rtt.is_some_and(|(now, baseline)| now >= baseline + tuning.rtt_rise_clean)
+            || self.nack_share() >= tuning.nack_clean;
+        if let Some((now, baseline)) = sample.jitter.zip(self.jitter_base.median())
+            && backed
             && now.as_secs_f64() >= baseline.as_secs_f64() * tuning.jitter_factor
             && now >= baseline + tuning.jitter_rise
         {
@@ -391,20 +422,12 @@ impl Viewer {
             return (Condition::Congested, Some(Signal::ReportLoss(loss)));
         }
 
+        // Clean on the NACKs and the RTT; the jitter alone never stops a climb
         let rtt = self.last_rtt.zip(self.rtt_base.min());
-        let jitter = self.last_jitter.zip(self.jitter_base.min());
-        let rtt_clean = rtt.is_none_or(|(now, base)| clean_rtt(now, Some(base), tuning));
-        let jitter_clean = jitter.is_none_or(|(now, base)| clean_jitter(now, Some(base)));
-        if nacks < tuning.nack_clean && rtt_clean && jitter_clean {
-            (Condition::Clean, None)
-        } else if nacks >= tuning.nack_clean {
-            // Neither: the signal that is not clean, for the hold reason
-            (Condition::Neither, Some(Signal::Nacks(nacks)))
-        } else if let Some((now, baseline)) = rtt.filter(|_| !rtt_clean) {
-            (Condition::Neither, Some(Signal::Rtt { now, baseline }))
-        } else {
-            let (now, baseline) = jitter.unwrap_or_default();
-            (Condition::Neither, Some(Signal::Jitter { now, baseline }))
+        match rtt.filter(|&(now, base)| !clean_rtt(now, Some(base), tuning)) {
+            _ if nacks >= tuning.nack_clean => (Condition::Neither, Some(Signal::Nacks(nacks))),
+            Some((now, baseline)) => (Condition::Neither, Some(Signal::Rtt { now, baseline })),
+            None => (Condition::Clean, None),
         }
     }
 }
@@ -470,8 +493,7 @@ pub enum HoldReason {
     /// never under 1 Mbit/s nor the floor
     ClimbCap { cap_bps: f64, peak_bps: Option<f64> },
     /// The worst viewer is neither congested nor clean, because of this signal: NACKs between
-    /// the clean and congested shares, the RTT 50 ms or more over its baseline, or the jitter
-    /// at or over twice its baseline + 5 ms
+    /// the clean and congested shares, or the RTT 50 ms or more over its baseline
     NotClean { viewer: u32, signal: Signal },
     /// A decrease was due, but the last one was under 2 s ago
     WaitingAfterDecrease,
@@ -531,17 +553,7 @@ impl std::fmt::Display for HoldReason {
                 ),
             },
             HoldReason::NotClean { viewer, signal } => {
-                write!(f, "viewer {viewer} not clean: ")?;
-                match signal {
-                    Signal::Jitter { now, baseline } => write!(
-                        f,
-                        "jitter {:.1} ms vs baseline {:.1} ms (clean under {:.1} ms)",
-                        now.as_secs_f64() * 1000.0,
-                        baseline.as_secs_f64() * 1000.0,
-                        baseline.as_secs_f64() * 2000.0 + 5.0
-                    ),
-                    other => write!(f, "{other}"),
-                }
+                write!(f, "viewer {viewer} not clean: {signal}")
             }
             HoldReason::WaitingAfterDecrease => {
                 write!(f, "congested, but the last decrease was under 2 s ago")
@@ -829,6 +841,44 @@ impl RateController {
             }
         }
         None
+    }
+
+    /// The per-second signals line: the longest wait in the sessions' send queues (the
+    /// pacer's, as the encoder's backpressure reads it) and, per viewer, the sample it just
+    /// took (packets and bytes sent, the keyframes' share, unique packets NACKed, the new
+    /// report's RTT, jitter and loss) with what the controller makes of it (the NACKed share
+    /// over its window, the RTT and jitter baselines). `key=value` fields, viewers apart by
+    /// ` | `, `-` for no value: the replay reads it back into samples.
+    pub fn signals_line(&self, queue_wait: Duration, samples: &[(u32, Sample)]) -> String {
+        let ms = |d: Option<Duration>| {
+            d.map_or("-".to_owned(), |d| {
+                format!("{:.1}", d.as_secs_f64() * 1000.0)
+            })
+        };
+        let mut line = format!("rate: signals: wait_ms={}", ms(Some(queue_wait)));
+        for &(id, s) in samples {
+            let viewer = self.viewers.get(&id);
+            let report = |v: Option<Duration>| ms(v.filter(|_| s.new_report));
+            line += &format!(
+                " | v={id} sent={} bytes={} kf={} kf_bytes={} asked={} nack_pct={} report={} \
+                 rtt_ms={} rtt_base_ms={} jitter_ms={} jitter_base_ms={} loss_pct={}",
+                s.packets_sent,
+                s.bytes_sent,
+                u8::from(s.keyframe),
+                s.keyframe_bytes,
+                s.packets_asked,
+                viewer.map_or("-".to_owned(), |v| format!("{:.2}", v.nack_share() * 100.0)),
+                u8::from(s.new_report),
+                report(s.rtt),
+                ms(viewer.and_then(|v| v.rtt_base.min())),
+                report(s.jitter),
+                ms(viewer.and_then(|v| v.jitter_base.median())),
+                s.report_loss
+                    .filter(|_| s.new_report)
+                    .map_or("-".to_owned(), |l| format!("{:.2}", l * 100.0)),
+            );
+        }
+        line
     }
 
     /// Whether the target is frozen (application-limited).
@@ -1141,11 +1191,23 @@ mod tests {
             }
         ));
 
+        // The jitter needs the RTT 50 ms over its baseline (or NACKs at 2%) beside it, for two
+        // new reports too. 15 clean seconds first: the jitter baseline (5 ms) starts at 10 s
         let mut c = at_ceiling();
-        run(&mut c, 0, (0..10).map(|_| sample(0)));
+        run(&mut c, 0, (0..15).map(|_| sample(0)));
         let mut jittery = sample(0);
         jittery.jitter = Some(25 * MS);
-        let d = run(&mut c, 10, [jittery, jittery]);
+        let d = run(&mut c, 15, [jittery, jittery, jittery]);
+        assert!(
+            d.iter().all(|d| d.action == Action::Hold),
+            "the jitter alone: {d:?}"
+        );
+        let backed = Sample {
+            rtt: Some(160 * MS),
+            ..jittery
+        };
+        let d = run(&mut c, 18, [backed, backed]);
+        assert_eq!(d[0].action, Action::Hold, "one report is not enough");
         assert!(matches!(
             d[1].action,
             Action::Decrease {
@@ -1153,6 +1215,53 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn test_jitter_backed_by_nacks_at_the_clean_share_is_congestion() {
+        let mut c = at_ceiling();
+        run(&mut c, 0, (0..15).map(|_| sample(0)));
+        // 12 of 250 packets NACKed: 2.4% over the 2 s window, under the congested 5%
+        let jittery = Sample {
+            jitter: Some(25 * MS),
+            ..sample(12)
+        };
+        let d = run(&mut c, 15, [jittery, jittery]);
+        assert!(matches!(
+            d[1].action,
+            Action::Decrease {
+                signal: Signal::Jitter { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn test_the_jitter_baseline_is_the_median_of_clean_reports_after_10_s() {
+        let mut c = controller();
+        // 2 ms for the first 10 s (left out), then 40, 50, ... 130 ms, clean on the RTT and NACKs
+        let samples = (0..20u64).map(|i| Sample {
+            jitter: Some(if i < 10 {
+                2 * MS
+            } else {
+                MS * (40 + 10 * (i as u32 - 10))
+            }),
+            ..at_rate(3_000_000)
+        });
+        run(&mut c, 0, samples);
+        let base = c.viewers[&1].jitter_base.median();
+        // 40..=130: ten values, the lower middle one is 80
+        assert_eq!(base, Some(80 * MS));
+        // A report with the RTT up does not enter it
+        let mut late = at_rate(3_000_000);
+        late.rtt = Some(200 * MS);
+        late.jitter = Some(500 * MS);
+        run(&mut c, 20, [late]);
+        assert_eq!(c.viewers[&1].jitter_base.samples.len(), 10);
+        // Nor before 10 s: a viewer that just joined has no jitter baseline
+        let mut fresh = controller();
+        run(&mut fresh, 0, (0..10).map(|_| at_rate(3_000_000)));
+        assert_eq!(fresh.viewers[&1].jitter_base.median(), None);
     }
 
     #[test]
@@ -1212,11 +1321,13 @@ mod tests {
     #[test]
     fn test_a_long_congestion_does_not_become_the_baseline() {
         let mut c = at_ceiling();
-        run(&mut c, 0, (0..10).map(|_| sample(0)));
-        // 25 s of 25 ms jitter: still congestion at the end (a decrease, or the wait after one)
+        run(&mut c, 0, (0..15).map(|_| sample(0)));
+        // 25 s of 25 ms jitter with the RTT 70 ms up: still congestion at the end (a decrease,
+        // or the wait after one): those reports are not clean, so neither baseline takes them
         let mut jittery = sample(0);
         jittery.jitter = Some(25 * MS);
-        let d = run(&mut c, 10, (0..25).map(|_| jittery));
+        jittery.rtt = Some(170 * MS);
+        let d = run(&mut c, 15, (0..25).map(|_| jittery));
         assert!(matches!(
             d[24].action,
             Action::Decrease { .. } | Action::Waiting
@@ -1838,36 +1949,32 @@ mod tests {
     }
 
     #[test]
-    fn test_jitter_between_clean_and_congested_holds_until_its_baseline_expires() {
-        // What held C (2026-11-15) at 2.4 Mbit/s from 3 to 32 s: jitter 30 ms for 2 s (the
-        // baseline), then 100 ms: under 4x the baseline (not congested), over 2x + 5 ms (not
-        // clean). The target holds until the clean samples leave the 30 s window; then 100 ms
-        // is the baseline, clean, and the climb resumes
+    fn test_jitter_from_our_own_queue_neither_lowers_nor_holds_the_rate() {
+        // C-heavy (2026-12-15): jitter 7.8 ms at the start with little load, then 83-172 ms
+        // from our pacer's queue, the RTT at its 100 ms baseline and no NACKs. Before, the
+        // minimum baseline (7.8 ms) made that congestion, or held the climb as not clean
         let mut c = controller();
-        let samples = (0..40).map(|i| Sample {
-            jitter: Some(if i < 2 { 30 * MS } else { 100 * MS }),
+        let samples = (0..60u64).map(|i| Sample {
+            jitter: Some(if i < 3 {
+                Duration::from_micros(7_800)
+            } else {
+                MS * (83 + (i as u32 * 37) % 90)
+            }),
             ..at_rate(3_000_000)
         });
         let d = run(&mut c, 0, samples);
-        assert_eq!(d[1].action, Action::Increase);
-        let reason = HoldReason::NotClean {
-            viewer: 1,
-            signal: Signal::Jitter {
-                now: 100 * MS,
-                baseline: 30 * MS,
-            },
-        };
-        let jitter_hold = Some(reason);
-        for (i, decision) in d.iter().enumerate().take(32).skip(2) {
-            assert_eq!(decision.hold, jitter_hold, "t = {i} s");
-            assert_eq!(decision.target_bps, d[1].target_bps);
-        }
-        assert_eq!(d[32].action, Action::Increase, "baseline expired at 32 s");
-        assert_eq!(d[32].hold, None);
-        assert_eq!(
-            reason.to_string(),
-            "viewer 1 not clean: jitter 100.0 ms vs baseline 30.0 ms (clean under 65.0 ms)"
+        assert!(
+            !d.iter()
+                .any(|d| matches!(d.action, Action::Decrease { .. })),
+            "no decrease"
         );
+        assert!(
+            !d.iter()
+                .any(|d| matches!(d.hold, Some(HoldReason::NotClean { .. }))),
+            "never held as not clean"
+        );
+        // It climbs to the cap (1.5 x the 3 Mbit/s sent, over the 4 Mbit/s ceiling)
+        assert_eq!(d[59].target_bps, 4_000_000);
     }
 
     #[test]
@@ -2045,14 +2152,134 @@ mod tests {
         assert_eq!(parse_encoder_second("capture:   encode: 292 frames"), None);
     }
 
-    /// Offline, open-loop replay of a recorded netem run: feeds the controller what the
-    /// browser's stats recorded, one sample per second from the subscription, and prints each
-    /// decision. Open loop: the recorded network never saw the lower rates, so only the first
-    /// reaction is comparable. From the receiver CSV: sent = packets and bytes received in the
-    /// second, asked = the browser's NACK messages (a lower bound of the unique packets: one
-    /// NACK can ask for several), jitter as recorded (a new report every second), report loss =
-    /// lost / (received + lost); no RTT was recorded.
+    /// Reads a "rate: signals:" line back: the queue wait and each viewer's sample (with
+    /// `at` zero: the caller sets it).
+    fn parse_signals_line(text: &str) -> Option<(Duration, Vec<(u32, Sample)>)> {
+        let rest = text.strip_prefix("rate: signals: ")?;
+        let mut parts = rest.split(" | ");
+        let ms = |v: &str| {
+            v.parse::<f64>()
+                .ok()
+                .map(|m| Duration::from_secs_f64(m / 1000.0))
+        };
+        let wait = ms(parts.next()?.strip_prefix("wait_ms=")?)?;
+        let mut viewers = Vec::new();
+        for part in parts {
+            let fields: HashMap<&str, &str> = part
+                .split(' ')
+                .filter_map(|kv| kv.split_once('='))
+                .collect();
+            let int = |k: &str| fields.get(k)?.parse::<u64>().ok();
+            let report = int("report")? == 1;
+            let sample = Sample {
+                at: Duration::ZERO,
+                packets_sent: int("sent")?,
+                bytes_sent: int("bytes")?,
+                packets_asked: int("asked")?,
+                new_report: report,
+                keyframe: int("kf")? == 1,
+                keyframe_bytes: int("kf_bytes")?,
+                rtt: fields.get("rtt_ms").and_then(|v| ms(v)),
+                jitter: fields.get("jitter_ms").and_then(|v| ms(v)),
+                report_loss: fields
+                    .get("loss_pct")
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .map(|p| p / 100.0),
+            };
+            viewers.push((u32::try_from(int("v")?).ok()?, sample));
+        }
+        Some((wait, viewers))
+    }
+
+    #[test]
+    fn test_the_signals_line_reads_back_into_the_samples() {
+        let mut c = controller();
+        let first = Sample {
+            at: S,
+            rtt: Some(Duration::from_micros(100_400)),
+            jitter: Some(Duration::from_micros(5_300)),
+            report_loss: Some(0.0125),
+            keyframe: true,
+            keyframe_bytes: 87_000,
+            ..sample(7)
+        };
+        let unheard = Sample {
+            at: S,
+            new_report: false,
+            ..at_rate(1_500_000)
+        };
+        c.observe(1, first);
+        c.observe(2, unheard);
+        let line = c.signals_line(382 * MS, &[(1, first), (2, unheard)]);
+        assert_eq!(
+            line,
+            "rate: signals: wait_ms=382.0 | v=1 sent=250 bytes=300000 kf=1 kf_bytes=87000 \
+             asked=7 nack_pct=2.80 report=1 rtt_ms=100.4 rtt_base_ms=100.4 jitter_ms=5.3 \
+             jitter_base_ms=- loss_pct=1.25 | v=2 sent=156 bytes=187500 kf=0 kf_bytes=0 \
+             asked=0 nack_pct=0.00 report=0 rtt_ms=- rtt_base_ms=- jitter_ms=- \
+             jitter_base_ms=- loss_pct=-"
+        );
+        let (wait, viewers) = parse_signals_line(&line).expect("reads");
+        assert_eq!(wait, 382 * MS);
+        let back = |s: Sample| Sample {
+            at: Duration::ZERO,
+            ..s
+        };
+        assert_eq!(viewers[0], (1, back(first)));
+        // The second had no report: its report fields read as none
+        assert_eq!(
+            viewers[1],
+            (
+                2,
+                Sample {
+                    rtt: None,
+                    jitter: None,
+                    report_loss: None,
+                    ..back(unheard)
+                }
+            )
+        );
+        assert_eq!(parse_signals_line("rate: hold: no viewer"), None);
+    }
+
+    /// The action of a decision, with its hold reason and events, for the replay's table.
+    fn describe(d: &Decision) -> String {
+        let mut action = match d.action {
+            Action::Decrease { signal, .. } => format!("DECREASE ({signal})"),
+            other => format!("{other:?}"),
+        };
+        if let Some(hold) = d.hold {
+            action += &format!(" ({hold})");
+        }
+        match d.freeze {
+            Some(FreezeEvent::Started { .. }) => action += "  [frozen]",
+            Some(other) => action += &format!("  [unfrozen: {other:?}]"),
+            None => {}
+        }
+        match d.floor {
+            Some(FloorEvent::Entered { .. }) => action += "  [congested at the floor]",
+            Some(FloorEvent::Left { after }) => {
+                action += &format!("  [left the floor after {:.0} s]", after.as_secs_f64())
+            }
+            None => {}
+        }
+        action
+    }
+
+    /// Offline, open-loop replay of a recorded netem run, one tick per second from the
+    /// subscription, printing each decision. Open loop: the recorded network never saw the
+    /// lower rates, so only the first reaction is comparable.
+    ///
+    /// When the streamer logged its per-second "rate: signals:" lines, the controller gets
+    /// exactly the samples it got then (every viewer). Older recordings: the browser's stats
+    /// for viewer 1 (receiver.csv): sent = packets and bytes received in the second, asked =
+    /// the browser's NACK messages (a lower bound of the unique packets: one NACK can ask for
+    /// several), jitter as recorded (a new report every second), report loss = lost /
+    /// (received + lost); the RTT from the streamer's 10 s "video: retransmission:" lines, held
+    /// from each line on (coarse: none for the first ~10 s).
     ///   SS_REPLAY_DIR=<results dir> cargo test -p streamer-client replay -- --ignored --nocapture
+    /// It ends with the decreases: how many, the first one's time and how many came from the
+    /// jitter.
     #[test]
     #[ignore = "reads a recorded run named by SS_REPLAY_DIR"]
     fn replay_recorded_run() {
@@ -2068,13 +2295,18 @@ mod tests {
                     .then(|| t.parse().ok())?
             })
             .expect("a subscription line");
-        // The encoder's seconds, when the recording has them: (time from the subscription, line)
-        let encoder_seconds: Vec<(f64, EncoderSecond)> = log
+        // Every line with its time from the subscription
+        let lines: Vec<(f64, &str)> = log
             .lines()
             .filter_map(|l| {
                 let (t, text) = l.split_once(' ')?;
-                Some((t.parse::<f64>().ok()? - t0, parse_encoder_second(text)?))
+                Some((t.parse::<f64>().ok()? - t0, text))
             })
+            .collect();
+        // The encoder's seconds, when the recording has them
+        let encoder_seconds: Vec<(f64, EncoderSecond)> = lines
+            .iter()
+            .filter_map(|&(t, text)| Some((t, parse_encoder_second(text)?)))
             .collect();
         let encoder_at = |t: f64| {
             encoder_seconds
@@ -2082,61 +2314,12 @@ mod tests {
                 .find(|(at, _)| *at > t - 1.0 && *at <= t)
                 .map(|&(_, e)| e)
         };
-        // The 10 s encode lines' IDR average (KB), by the time each window ends
-        let idr_windows: Vec<(f64, f64)> = log
-            .lines()
-            .filter_map(|l| {
-                let (t, text) = l.split_once(' ')?;
-                let rest = text.strip_prefix("capture:   encode: ")?;
-                let (_, rest) = rest.split_once(" IDR, avg ")?;
-                let (kb, _) = rest.split_once(" KB")?;
-                Some((t.parse::<f64>().ok()? - t0, kb.parse::<f64>().ok()?))
-            })
-            .collect();
-        // An IDR's size near `t` (bytes): the encoder's second when the recording has it, else
-        // the IDR average of the 10 s window around `t` (the nearest one with IDRs: the first
-        // window starts some seconds into the run)
-        let idr_bytes_at = |t: f64| {
-            encoder_at(t)
-                .filter(|e| e.idrs > 0)
-                .map(|e| e.idr_avg_kb)
-                .or_else(|| {
-                    idr_windows
-                        .iter()
-                        .filter(|&&(_, kb)| kb > 0.0)
-                        .min_by(|a, b| {
-                            let off = |end: f64| (end - 5.0 - t).abs();
-                            off(a.0).total_cmp(&off(b.0))
-                        })
-                        .map(|&(_, kb)| kb)
-                })
-                .map(|kb| kb * 1000.0)
-        };
-        if encoder_seconds.is_empty() && idr_windows.is_empty() {
-            println!("no IDR sizes in the log: the keyframes' bytes count as 0");
-        }
-        let csv = std::fs::read_to_string(dir.join("receiver.csv")).expect("receiver.csv");
-        let mut lines = csv.lines();
-        let header: Vec<&str> = lines.next().expect("header").split(',').collect();
-        let col = |name: &str| header.iter().position(|h| *h == name).expect(name);
-        let (wall, recv, bytes, lost, nack, jitter, keyframes) = (
-            col("wall"),
-            col("packetsReceived"),
-            col("bytesReceived"),
-            col("packetsLost"),
-            col("nackCount"),
-            col("jitter"),
-            col("keyFramesDecoded"),
-        );
-        let num = |v: &str| v.parse::<f64>().unwrap_or(0.0);
-        let rows: Vec<Vec<f64>> = lines.map(|l| l.split(',').map(num).collect()).collect();
-
-        // The ceiling: SS_REPLAY_CEILING (bit/s), else the recording's own --bitrate (its
-        // "peak N kbit/s" startup line), else 4 Mbit/s
         let recorded = log.lines().find_map(|l| {
             let (_, rest) = l.split_once("peak ")?;
             rest.split_once(" kbit/s")?.0.parse::<u32>().ok()
         });
+        // The ceiling: SS_REPLAY_CEILING (bit/s), else the recording's own --bitrate (its
+        // "peak N kbit/s" startup line), else 4 Mbit/s
         let ceiling = std::env::var("SS_REPLAY_CEILING")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
@@ -2144,102 +2327,201 @@ mod tests {
             .unwrap_or(4_000_000);
         println!("ceiling {} kbit/s", ceiling / 1000);
         let mut c = RateController::new(FLOOR_1080P30_BPS, ceiling, Tuning::default());
-        let mut prev: Option<&Vec<f64>> = None;
-        let mut second = 1.0;
-        println!(
-            "  t(s)  sent kbit/s  nack%  jitter  RRloss  target  jbase  cap   IDR  produced  QP     \
-             action (why held)"
-        );
-        for row in &rows {
-            let t = row[wall] - t0;
-            if t < second {
-                continue;
+        // (time, decision) of every tick
+        let mut decisions: Vec<(f64, Decision)> = Vec::new();
+        let header = "  t(s)  sent kbit/s  nack%  jitter   RTT   RRloss  target  jbase  cap   IDR  \
+                      produced  QP     action (why held)";
+        let row = |t: f64, kbps: f64, nack: f64, s: &Sample, c: &RateController, d: &Decision| {
+            let ms = |v: Option<Duration>| {
+                v.map_or("-".to_owned(), |d| {
+                    format!("{:.0}", d.as_secs_f64() * 1000.0)
+                })
+            };
+            let (produced, qp) = encoder_at(t).map_or(("-".to_owned(), "-".to_owned()), |e| {
+                (
+                    format!("{:.0}", e.kbit_per_second),
+                    e.qp.map_or("-".to_owned(), |(avg, max)| format!("{avg:.0}/{max}")),
+                )
+            });
+            let jitter_base = c
+                .viewers
+                .values()
+                .next()
+                .and_then(|v| v.jitter_base.median());
+            println!(
+                "{t:6.1} {kbps:9.0} {nack:6.1} {:>6}ms {:>5} {:6.1}% {:7} {:>5} {:5.0} {:>4}  \
+                 {produced:>8}  {qp:>5}  {}",
+                ms(s.jitter),
+                ms(s.rtt),
+                s.report_loss.unwrap_or(0.0) * 100.0,
+                d.target_bps / 1000,
+                ms(jitter_base),
+                c.last_cap / 1000.0,
+                if s.keyframe { "yes" } else { "" },
+                describe(d)
+            );
+        };
+
+        let signals: Vec<(f64, Vec<(u32, Sample)>)> = lines
+            .iter()
+            .filter_map(|&(t, text)| Some((t, parse_signals_line(text)?.1)))
+            .collect();
+        if !signals.is_empty() {
+            println!(
+                "source: the streamer's per-second signals ({} ticks)",
+                signals.len()
+            );
+            println!("{header}");
+            let mut previous: Option<f64> = None;
+            for (t, samples) in &signals {
+                let at = Duration::from_secs_f64(t.max(0.0));
+                for &(viewer, sample) in samples {
+                    c.observe(viewer, Sample { at, ..sample });
+                }
+                let d = c.tick(at);
+                if let Some(&(_, first)) = samples.first() {
+                    let interval = previous.map_or(1.0, |p| (t - p).max(0.001));
+                    let kbps = first.bytes_sent as f64 * 8.0 / interval / 1000.0;
+                    let nack =
+                        100.0 * first.packets_asked as f64 / first.packets_sent.max(1) as f64;
+                    row(*t, kbps, nack, &first, &c, &d);
+                }
+                previous = Some(*t);
+                decisions.push((*t, d));
             }
-            if let Some(p) = prev {
-                let sent = (row[recv] - p[recv]).max(0.0) as u64;
-                let sent_bytes = (row[bytes] - p[bytes]).max(0.0) as u64;
-                let asked = (row[nack] - p[nack]).max(0.0) as u64;
-                // The receiver decoded a keyframe in the second: the IDR's second, and its bytes
-                // (as many IDRs as it decoded, of the size the encoder reported near then)
-                let keyframes_decoded = (row[keyframes] - p[keyframes]).max(0.0);
-                let keyframe = keyframes_decoded > 0.0;
-                let keyframe_bytes = idr_bytes_at(t)
-                    .map_or(0, |b| (b * keyframes_decoded) as u64)
-                    .min(sent_bytes);
-                let lost = (row[lost] - p[lost]).max(0.0);
-                let report_loss = (lost / (sent as f64 + lost).max(1.0)).min(1.0);
-                let at = Duration::from_secs_f64(t);
-                let jitter = Duration::from_secs_f64(row[jitter]);
-                c.observe(
-                    1,
-                    Sample {
+        } else {
+            // The 10 s encode lines' IDR average (KB), by the time each window ends
+            let idr_windows: Vec<(f64, f64)> = lines
+                .iter()
+                .filter_map(|&(t, text)| {
+                    let rest = text.strip_prefix("capture:   encode: ")?;
+                    let (_, rest) = rest.split_once(" IDR, avg ")?;
+                    let (kb, _) = rest.split_once(" KB")?;
+                    Some((t, kb.parse::<f64>().ok()?))
+                })
+                .collect();
+            // An IDR's size near `t` (bytes): the encoder's second when the recording has it,
+            // else the IDR average of the 10 s window around `t`
+            let idr_bytes_at = |t: f64| {
+                encoder_at(t)
+                    .filter(|e| e.idrs > 0)
+                    .map(|e| e.idr_avg_kb)
+                    .or_else(|| {
+                        idr_windows
+                            .iter()
+                            .filter(|&&(_, kb)| kb > 0.0)
+                            .min_by(|a, b| {
+                                let off = |end: f64| (end - 5.0 - t).abs();
+                                off(a.0).total_cmp(&off(b.0))
+                            })
+                            .map(|&(_, kb)| kb)
+                    })
+                    .map(|kb| kb * 1000.0)
+            };
+            // The RTT of the 10 s link lines, held from each line on
+            let rtts: Vec<(f64, Duration)> = lines
+                .iter()
+                .filter_map(|&(t, text)| {
+                    let rest = text.strip_prefix("video: retransmission: ")?;
+                    let (_, rest) = rest.split_once(", RTT ")?;
+                    let (ms, _) = rest.split_once(" ms")?;
+                    Some((t, Duration::from_millis(ms.parse().ok()?)))
+                })
+                .collect();
+            let rtt_at = |t: f64| rtts.iter().rev().find(|(at, _)| *at <= t).map(|&(_, r)| r);
+            println!(
+                "source: receiver.csv (viewer 1); RTT from {} 10 s link lines, coarse",
+                rtts.len()
+            );
+            if encoder_seconds.is_empty() && idr_windows.is_empty() {
+                println!("no IDR sizes in the log: the keyframes' bytes count as 0");
+            }
+            println!("{header}");
+            let csv = std::fs::read_to_string(dir.join("receiver.csv")).expect("receiver.csv");
+            let mut csv_lines = csv.lines();
+            let names: Vec<&str> = csv_lines.next().expect("header").split(',').collect();
+            let col = |name: &str| names.iter().position(|h| *h == name).expect(name);
+            let (wall, recv, bytes, lost, nack, jitter, keyframes) = (
+                col("wall"),
+                col("packetsReceived"),
+                col("bytesReceived"),
+                col("packetsLost"),
+                col("nackCount"),
+                col("jitter"),
+                col("keyFramesDecoded"),
+            );
+            let num = |v: &str| v.parse::<f64>().unwrap_or(0.0);
+            let rows: Vec<Vec<f64>> = csv_lines.map(|l| l.split(',').map(num).collect()).collect();
+            let mut prev: Option<&Vec<f64>> = None;
+            let mut second = 1.0;
+            for r in &rows {
+                let t = r[wall] - t0;
+                if t < second {
+                    continue;
+                }
+                if let Some(p) = prev {
+                    let sent = (r[recv] - p[recv]).max(0.0) as u64;
+                    let sent_bytes = (r[bytes] - p[bytes]).max(0.0) as u64;
+                    let asked = (r[nack] - p[nack]).max(0.0) as u64;
+                    let keyframes_decoded = (r[keyframes] - p[keyframes]).max(0.0);
+                    let keyframe_bytes = idr_bytes_at(t)
+                        .map_or(0, |b| (b * keyframes_decoded) as u64)
+                        .min(sent_bytes);
+                    let lost = (r[lost] - p[lost]).max(0.0);
+                    let at = Duration::from_secs_f64(t);
+                    let sample = Sample {
                         at,
                         packets_sent: sent,
                         bytes_sent: sent_bytes,
                         packets_asked: asked,
                         new_report: true,
-                        keyframe,
+                        keyframe: keyframes_decoded > 0.0,
                         keyframe_bytes,
-                        rtt: None,
-                        jitter: Some(jitter),
-                        report_loss: Some(report_loss),
-                    },
-                );
-                let d = c.tick(at);
-                let interval = t - (p[wall] - t0);
-                let mut action = match d.action {
-                    Action::Decrease { signal, .. } => format!("DECREASE ({signal})"),
-                    other => format!("{other:?}"),
-                };
-                if let Some(hold) = d.hold {
-                    action += &format!(" ({hold})");
+                        rtt: rtt_at(t),
+                        jitter: Some(Duration::from_secs_f64(r[jitter])),
+                        report_loss: Some((lost / (sent as f64 + lost).max(1.0)).min(1.0)),
+                    };
+                    c.observe(1, sample);
+                    let d = c.tick(at);
+                    let interval = t - (p[wall] - t0);
+                    let kbps = sent_bytes as f64 * 8.0 / interval.max(0.001) / 1000.0;
+                    row(
+                        t,
+                        kbps,
+                        100.0 * asked as f64 / sent.max(1) as f64,
+                        &sample,
+                        &c,
+                        &d,
+                    );
+                    decisions.push((t, d));
                 }
-                let jitter_base = c
-                    .viewers
-                    .get(&1)
-                    .and_then(|v| v.jitter_base.min())
-                    .map_or("-".to_owned(), |b| {
-                        format!("{:.0}ms", b.as_secs_f64() * 1000.0)
-                    });
-                match d.freeze {
-                    Some(FreezeEvent::Started { .. }) => action += "  [frozen]",
-                    Some(other) => action += &format!("  [unfrozen: {other:?}]"),
-                    None => {}
-                }
-                match d.floor {
-                    Some(FloorEvent::Entered { .. }) => action += "  [congested at the floor]",
-                    Some(FloorEvent::Left { after }) => {
-                        action += &format!("  [left the floor after {:.0} s]", after.as_secs_f64())
-                    }
-                    None => {}
-                }
-                // The encoder's own second, if the recording has it
-                let (produced, qp) = encoder_at(t).map_or(("-".to_owned(), "-".to_owned()), |e| {
-                    (
-                        format!("{:.0}", e.kbit_per_second),
-                        e.qp.map_or("-".to_owned(), |(avg, max)| format!("{avg:.0}/{max}")),
-                    )
-                });
-                println!(
-                    "{t:6.1} {:9.0} {:6.1} {:6.1}ms {:6.1}% {:7} {jitter_base:>6} {:5.0} {:>4}  \
-                     {produced:>8}  {qp:>5}  {action}",
-                    sent_bytes as f64 * 8.0 / interval.max(0.001) / 1000.0,
-                    100.0 * asked as f64 / sent.max(1) as f64,
-                    jitter.as_secs_f64() * 1000.0,
-                    report_loss * 100.0,
-                    d.target_bps / 1000,
-                    c.last_cap / 1000.0,
-                    if keyframe { "yes" } else { "" }
-                );
+                prev = Some(r);
+                second = t.floor() + 1.0;
             }
-            prev = Some(row);
-            second = t.floor() + 1.0;
         }
-        if let Some(last) = rows.last() {
-            let end = Duration::from_secs_f64((last[wall] - t0).max(0.0));
+        let decreases: Vec<(f64, Signal)> = decisions
+            .iter()
+            .filter_map(|(t, d)| match d.action {
+                Action::Decrease { signal, .. } => Some((*t, signal)),
+                _ => None,
+            })
+            .collect();
+        let jitter = decreases
+            .iter()
+            .filter(|(_, s)| matches!(s, Signal::Jitter { .. }))
+            .count();
+        println!(
+            "decreases: {}{}; {jitter} from the jitter",
+            decreases.len(),
+            decreases.first().map_or(String::new(), |(t, s)| format!(
+                ", the first at {t:.1} s ({s})"
+            ))
+        );
+        if let Some(&(t, _)) = decisions.last() {
             println!(
                 "congested at the floor: {:.0} s in total",
-                c.congested_at_floor(end).as_secs_f64()
+                c.congested_at_floor(Duration::from_secs_f64(t.max(0.0)))
+                    .as_secs_f64()
             );
         }
     }

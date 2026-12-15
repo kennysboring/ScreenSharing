@@ -66,7 +66,6 @@ impl QueuePressure {
 
     /// The longest any healthy session's oldest frame has been waiting at `now` (zero if none
     /// waits).
-    #[cfg_attr(not(feature = "screen"), allow(dead_code))]
     pub fn max_wait(&self, now: Instant) -> Duration {
         let now_us = self.micros(now);
         self.slots

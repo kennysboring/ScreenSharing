@@ -635,6 +635,8 @@ impl Adaptation {
     /// One sample per connected session, the decision, and the change it brings, if any.
     fn tick(&mut self, sessions: &HashMap<ViewerId, Session>, source: &FrameSource) {
         let now = self.started.elapsed();
+        // This tick's samples, for the signals line
+        let mut observed = Vec::new();
         for (id, session) in sessions {
             if session.closing.load(std::sync::atomic::Ordering::Relaxed) {
                 continue;
@@ -645,9 +647,11 @@ impl Adaptation {
                 continue;
             }
             let previous = self.previous.insert(*id, current).unwrap_or(current);
-            self.controller
-                .observe(id.0, feedback::sample_between(&previous, &current, now));
+            let sample = feedback::sample_between(&previous, &current, now);
+            observed.push((id.0, sample));
+            self.controller.observe(id.0, sample);
         }
+        observed.sort_unstable_by_key(|&(id, _)| id);
         // A session that closed (or is closing) leaves the calculation
         let gone: Vec<ViewerId> = self
             .previous
@@ -670,6 +674,11 @@ impl Adaptation {
         }
         self.last_skipped = skipped;
         let decision = self.controller.tick(now);
+        // What the controller decided from, every second, for the replay
+        if !observed.is_empty() {
+            let wait = source.pressure().max_wait(std::time::Instant::now());
+            println!("{}", self.controller.signals_line(wait, &observed));
+        }
         if let Some(change) = self.applier.update(now, &decision) {
             self.last_hold = None;
             println!("{change}");
