@@ -76,6 +76,15 @@ impl Pacing {
         }
     }
 
+    /// The same pacing with keyframes at the sustained rate: no boost (the rate controller
+    /// allows it only while the viewers' RTT is clean, see `rate_adapt`).
+    pub fn without_keyframe_boost(self) -> Self {
+        Self {
+            keyframe_bytes_per_second: self.bytes_per_second,
+            ..self
+        }
+    }
+
     /// The same rate everywhere, keyframes included (tests).
     #[cfg(test)]
     fn flat(bytes_per_second: f64, depth_bytes: f64) -> Self {
@@ -247,6 +256,27 @@ mod tests {
         let fast = Pacing::for_stream(4_000_000, 30, 3.5);
         assert_eq!(fast.bytes_per_second, 1_750_000.0);
         assert_eq!(fast.keyframe_bytes_per_second, 1_750_000.0);
+    }
+
+    #[test]
+    fn test_without_the_boost_keyframes_pass_at_the_sustained_rate() {
+        let p = Pacing::for_stream(4_000_000, 30, DEFAULT_PACER_FACTOR).without_keyframe_boost();
+        assert!((p.keyframe_bytes_per_second - 650_000.0).abs() < 1e-6);
+        assert_eq!(p.keyframe_bytes_per_second, p.bytes_per_second);
+        // A keyframe's packets then leave as any others
+        let t0 = Instant::now();
+        let mut b = TokenBucket::new(
+            Pacing {
+                bytes_per_second: 1000.0,
+                keyframe_bytes_per_second: 4000.0,
+                depth_bytes: 100.0,
+            }
+            .without_keyframe_boost(),
+        );
+        assert_eq!(
+            offsets(t0, &b.schedule(t0, [100, 100, 100], true)),
+            [0, 100, 200]
+        );
     }
 
     #[test]

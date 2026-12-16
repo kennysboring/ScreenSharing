@@ -12,8 +12,8 @@
 //! - it was not resent within max(RTT of the latest receiver report, [`MIN_RESEND_INTERVAL`]):
 //!   the browser repeats a NACK until the packet arrives, about every RTT, so a repeat sooner
 //!   than that asks for a resend still on its way;
-//! - the budget allows it: [`BUDGET_SHARE`] of max(target, rate sent over the last second),
-//!   with [`BUDGET_DEPTH`] of it as the burst.
+//! - the budget allows it: [`BUDGET_SHARE`] of the target (the rate sent over the last second
+//!   without one), with [`BUDGET_DEPTH`] of it as the burst.
 //!
 //! [`BUDGET_SHARE`]: streamer_client::resend_rules::BUDGET_SHARE
 //! [`BUDGET_DEPTH`]: streamer_client::resend_rules::BUDGET_DEPTH
@@ -179,7 +179,13 @@ impl NackResponder {
             return (resend, denied);
         };
         stream.expire(now);
-        let reference = f64::from(self.target.get().unwrap_or(0)).max(stream.sent_bps());
+        // The target, not the rate sent: right after a decrease the second before still sent
+        // the old rate, and resends at 15% of it overflowed the link the decrease was for
+        // (scenario H in the rate simulator, 2026-12-16). Without a target, the rate sent
+        let reference = self
+            .target
+            .get()
+            .map_or_else(|| stream.sent_bps(), f64::from);
         let interval = rtt.unwrap_or_default().max(MIN_RESEND_INTERVAL);
         for seq in nack.nacks.iter().flat_map(|pair| pair.packet_list()) {
             let Some(held) = stream.held.get_mut(&seq) else {
@@ -406,6 +412,9 @@ mod tests {
                 fraction_lost: 0.0,
                 jitter: Duration::ZERO,
                 rtt: Some(rtt),
+                highest_seq: 0,
+                total_lost: 0,
+                sender_report: 0,
             });
         });
     }
@@ -449,6 +458,21 @@ mod tests {
     }
 
     #[test]
+    fn test_with_a_target_the_budget_is_the_targets_even_after_a_higher_rate() {
+        // Target 1 Mbit/s, but the second before sent 3.98 (a decrease just came): the budget
+        // is 15% of the target, 18_750 B/s and 1_875 B deep, one packet at once; 15% of the
+        // rate sent would have let 6 through into the link the decrease was for
+        let (mut r, link) = responder(Some(1_000_000));
+        let t0 = Instant::now();
+        for seq in 0..410 {
+            send(&mut r, p_slice(seq, 0), t0);
+        }
+        let asked: Vec<u16> = (100..110).collect();
+        assert_eq!(ask(&mut r, nack_for(&asked), t0).len(), 1);
+        assert_eq!(denials(&link), (0, 0, 0, 9));
+    }
+
+    #[test]
     fn test_the_budget_runs_out_and_refills() {
         // Target 1 Mbit/s, nothing much sent: 15% = 18_750 B/s, 1_875 B deep: one 1212-byte
         // packet at once, then 1212 B every ~65 ms
@@ -470,7 +494,7 @@ mod tests {
     }
 
     #[test]
-    fn test_the_budget_follows_the_rate_sent_when_it_is_higher() {
+    fn test_without_a_target_the_budget_follows_the_rate_sent() {
         // No target (the test file); 0.5 s of 40 packets: 1212 * 40 * 8 = 388 kbit/s held, so
         // 15% = 7_272 B/s and 727 B deep: under one packet, nothing is resent
         let (mut r, link) = responder(None);

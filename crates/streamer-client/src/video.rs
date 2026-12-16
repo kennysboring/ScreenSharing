@@ -236,13 +236,24 @@ impl FrameSource {
         self.target.clone()
     }
 
-    /// The encoder's rate changed to `peak_bps`: every session's bucket follows.
-    pub fn rate_changed(&self, peak_bps: u32) {
+    /// The encoder's rate changed to `peak_bps`, or whether keyframes pass at the pacer's boost
+    /// (`keyframe_boost`, see `rate_adapt::RateController::keyframe_boost`): every session's
+    /// bucket follows.
+    pub fn rate_changed(&self, peak_bps: u32, keyframe_boost: bool) {
         self.target.set(peak_bps);
         if let Some(p) = &self.pacing {
-            p.current
-                .send_replace(Pacing::for_stream(peak_bps, p.fps, p.factor));
+            let pacing = Pacing::for_stream(peak_bps, p.fps, p.factor);
+            p.current.send_replace(if keyframe_boost {
+                pacing
+            } else {
+                pacing.without_keyframe_boost()
+            });
         }
+    }
+
+    /// The pacer's factor (`--pacer-factor`), if the sessions pace.
+    pub fn pacer_factor(&self) -> Option<f64> {
+        self.pacing.as_ref().map(|p| p.factor)
     }
 
     /// A source whose encoder's rate can follow the viewers' links (see `rate_adapt`).
@@ -1332,7 +1343,7 @@ mod tests {
         let mut first = source.pacing().expect("paced");
         let mut second = source.clone().pacing().expect("paced");
         assert_eq!(*first.borrow(), Pacing::for_stream(4_000_000, 30, 2.0));
-        source.rate_changed(1_500_000);
+        source.rate_changed(1_500_000, true);
         for rx in [&mut first, &mut second] {
             assert!(rx.has_changed().expect("open"));
             assert_eq!(
@@ -1344,7 +1355,7 @@ mod tests {
         let (frames, _) = broadcast::channel(1);
         let unpaced = FrameSource::new(frames, None, 0x28).with_pacing(None, 30, 2.0);
         assert!(unpaced.pacing().is_none());
-        unpaced.rate_changed(1_500_000);
+        unpaced.rate_changed(1_500_000, true);
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 pub const MAX_AGE: Duration = Duration::from_secs(1);
 /// The same packet is not resent again sooner than this, or the RTT if longer.
 pub const MIN_RESEND_INTERVAL: Duration = Duration::from_millis(100);
-/// Resends may use this share of max(target, rate sent over the last second)...
+/// Resends may use this share of the target (the rate sent over the last second without one)...
 pub const BUDGET_SHARE: f64 = 0.15;
 /// ...with this much of it at once.
 pub const BUDGET_DEPTH: Duration = Duration::from_millis(100);

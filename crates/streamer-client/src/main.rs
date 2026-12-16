@@ -487,7 +487,9 @@ async fn serve(
         failed: failed_outbox,
     };
     // The encoder's rate follows the viewers' links (sources that can change it)
-    let mut adaptation = source.rate_setter().map(Adaptation::new);
+    let mut adaptation = source
+        .rate_setter()
+        .map(|setter| Adaptation::new(setter, source.pacer_factor()));
     let mut rate_ticks = tokio::time::interval(ADAPTATION_INTERVAL);
     rate_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -613,15 +615,24 @@ struct Adaptation {
     last_hold: Option<(u8, u8)>,
     /// The encoder's skipped frames at the last tick (see `pressure`)
     last_skipped: u64,
+    /// Whether keyframes pass at the pacer's boost (see `RateController::keyframe_boost`)
+    keyframe_boost: bool,
 }
 
 impl Adaptation {
-    fn new(setter: RateSetter) -> Self {
+    /// `pacer_factor`: how many times the target the sessions' pacers send (the capacity
+    /// memory turns what the link delivered into a target through it).
+    fn new(setter: RateSetter, pacer_factor: Option<f64>) -> Self {
+        let default = rate_adapt::Tuning::default();
+        let tuning = rate_adapt::Tuning {
+            sending_factor: pacer_factor.unwrap_or(default.sending_factor),
+            ..default
+        };
         Self {
             controller: rate_adapt::RateController::new(
                 rate_adapt::FLOOR_1080P30_BPS,
                 setter.ceiling_bps,
-                rate_adapt::Tuning::default(),
+                tuning,
             ),
             applier: rate_adapt::RateApplier::new(setter.ceiling_bps),
             setter,
@@ -630,6 +641,7 @@ impl Adaptation {
             ticks: 0,
             last_hold: None,
             last_skipped: 0,
+            keyframe_boost: true,
         }
     }
 
@@ -680,12 +692,35 @@ impl Adaptation {
             let wait = source.pressure().max_wait(std::time::Instant::now());
             println!("{}", self.controller.signals_line(wait, &observed));
         }
+        let boost = self.controller.keyframe_boost();
+        if boost != self.keyframe_boost {
+            self.keyframe_boost = boost;
+            println!(
+                "rate: keyframes {}",
+                if boost {
+                    "at the pacer's boost again (RTT clean)"
+                } else {
+                    "at the pacer's sustained rate (RTT 50 ms or more over its baseline)"
+                }
+            );
+            source.rate_changed(self.applier.applied_bps(), boost);
+        }
         if let Some(change) = self.applier.update(now, &decision) {
             self.last_hold = None;
             println!("{change}");
             (self.setter.set)(change.to_bps);
             // The sessions' buckets follow the encoder's rate
-            source.rate_changed(change.to_bps);
+            source.rate_changed(change.to_bps, self.keyframe_boost);
+        }
+        if let Some(c) = decision.capacity {
+            println!(
+                "rate: capacity: viewer got {:.0} kbit/s (sent {:.0}, {:.1}% lost over 2 s); the \
+                 climb stops at {:.0} kbit/s for 60 s",
+                c.delivered_bps / 1000.0,
+                c.sent_bps / 1000.0,
+                c.lost * 100.0,
+                c.cap_bps / 1000.0
+            );
         }
         match decision.silence {
             Some(rate_adapt::SilenceEvent::Ignored { viewer }) => {
@@ -729,7 +764,7 @@ impl Adaptation {
             }
             Some(rate_adapt::FreezeEvent::Expired) => println!(
                 "rate: application-limited for 60 s: target back to at most {} kbit/s",
-                rate_adapt::START_BPS / 1000
+                rate_adapt::FREEZE_EXPIRY_BPS / 1000
             ),
             None => {}
         }

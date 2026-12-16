@@ -1,7 +1,8 @@
 //! Closed-loop simulator of the rate adaptation: no GPU, no network, no clock.
 //!
-//! The streamer's own decisions run as they are: the rate controller and its applier
-//! ([`rate_adapt`](crate::rate_adapt)), the session's pacer and queue limit
+//! The streamer's own decisions run as they are: the rate controller and its applier (this
+//! build's [`rate_adapt`](crate::rate_adapt) through [`Current`], or the frozen copy of
+//! 7490a6f's through [`Baseline7490a6f`], the "before"), the session's pacer and queue limit
 //! ([`send_pacer`](crate::send_pacer)), the encoder's backpressure and IDR scheduling
 //! (`vaapi_encoder::pacer::FramePacer`, `vaapi_encoder::schedule::IdrScheduler`) and the NACK
 //! responder's rules and budget ([`resend_rules`](crate::resend_rules)). Around them, a model:
@@ -20,7 +21,9 @@
 //!   (SRTP tag, UDP, IPv4, Ethernet); 50 ms each way besides;
 //! - RTCP: a sender report every second through the same bottleneck, a receiver report every
 //!   0.5-1.5 s (libwebrtc's video interval) back with no queue; the RTT is the sender report's
-//!   way out (queue included) plus the receiver report's way back, as the real one;
+//!   way out (queue included) plus the receiver report's way back, as the real one, and a
+//!   report that echoes the same sender report as the one before carries none (`feedback`);
+//!   the report's highest sequence number and cumulative loss give the packets received;
 //! - the browser (libwebrtc's receiver, simplified): the RFC 3550 jitter between frames, the
 //!   report's loss fraction from its cumulative loss, NACKs for each gap at once and again
 //!   every 100 ms (its RTT without one), 10 times at most, none for packets before a frame
@@ -39,8 +42,8 @@
 //! NACK rules, more than one viewer.
 //!
 //! Calibration (2026-12-16) against the netem runs of 2026-12-15 with commit 7490a6f, A at
-//! 01:54 and E2 at 01:56 (the example's `--compare`), the controller of 7490a6f, seeds 1-5
-//! (recorded in brackets):
+//! 01:54 and E2 at 01:56 (the example's `--compare --before`), the controller of 7490a6f,
+//! seeds 1-5 (recorded in brackets):
 //! - A: 11-15 decreases (12), in groups every ~9-13 s; the target from 12 s on between
 //!   1.50-1.55 and 2.48-2.74 Mbit/s (1.59 and 2.79); 19-23 RTT reports within 50 ms of the
 //!   lowest and 11-23 at 300 ms or more over it (18 and 20);
@@ -54,6 +57,7 @@
 //! against 2.6% here with seed 1) and asked ~25 times for each, where this one asks 5-6.
 
 use crate::rate_adapt::{Action, FLOOR_1080P30_BPS, RateApplier, RateController, Sample, Tuning};
+use crate::rate_adapt_7490a6f as old;
 use crate::resend_rules::{Budget, MAX_AGE, MIN_RESEND_INTERVAL};
 use crate::send_pacer::{Pacing, TokenBucket, queue_limit};
 use std::{
@@ -204,13 +208,15 @@ impl Scenario {
 }
 
 /// One tick of the controller under test, as the simulator sees it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TickOutcome {
     /// The rate applied to the encoder after the tick
     pub applied_bps: u32,
     /// The rate the applier changed to at this tick
     pub change: Option<u32>,
     pub decreased: bool,
+    /// What the controller did, as its log would say (the decrease's signal, the hold reason)
+    pub note: String,
 }
 
 /// The controller and its applier, as the serve loop drives them.
@@ -223,6 +229,13 @@ pub trait Control {
     /// Whether keyframes pass at the pacer's boost now.
     fn keyframe_boost(&self) -> bool {
         true
+    }
+
+    /// Whether the streamer around it is 7490a6f's: every receiver report's RTT counts (even
+    /// one echoing the same sender report again), and the NACK budget is 15% of max(target,
+    /// rate sent over the last second). Item 40 changed both.
+    fn streamer_7490a6f(&self) -> bool {
+        false
     }
 }
 
@@ -268,7 +281,118 @@ impl Control for Current {
             applied_bps: self.applied,
             change,
             decreased: matches!(decision.action, Action::Decrease { .. }),
+            note: note(&decision.action, decision.hold.map(|h| h.to_string())),
         }
+    }
+
+    fn keyframe_boost(&self) -> bool {
+        self.controller.keyframe_boost()
+    }
+}
+
+/// The controller of commit 7490a6f ([`rate_adapt_7490a6f`](crate::rate_adapt_7490a6f)), the
+/// one the netem runs of 2026-12-15 recorded, with its applier: the "before".
+pub struct Baseline7490a6f {
+    controller: old::RateController,
+    applier: old::RateApplier,
+    applied: u32,
+    /// Item 40 d on top, to see it alone: keyframes at the boost only while the latest RTT is
+    /// within 50 ms of the lowest of the last 30 s (the RTTs seen, when)
+    boost_gate: Option<VecDeque<(Duration, Duration)>>,
+}
+
+impl Baseline7490a6f {
+    pub fn new(ceiling_bps: u32) -> Self {
+        let controller =
+            old::RateController::new(old::FLOOR_1080P30_BPS, ceiling_bps, old::Tuning::default());
+        let applied = controller.target_bps();
+        Self {
+            controller,
+            applier: old::RateApplier::new(applied),
+            applied,
+            boost_gate: None,
+        }
+    }
+
+    /// With item 40 d's keyframe gate (see the field).
+    pub fn with_boost_gate(mut self) -> Self {
+        self.boost_gate = Some(VecDeque::new());
+        self
+    }
+}
+
+impl Control for Baseline7490a6f {
+    fn start_bps(&self) -> u32 {
+        self.controller.target_bps()
+    }
+
+    fn observe(&mut self, viewer: u32, s: Sample) {
+        let sample = old::Sample {
+            at: s.at,
+            packets_sent: s.packets_sent,
+            bytes_sent: s.bytes_sent,
+            packets_asked: s.packets_asked,
+            new_report: s.new_report,
+            keyframe: s.keyframe,
+            keyframe_bytes: s.keyframe_bytes,
+            rtt: s.rtt,
+            jitter: s.jitter,
+            report_loss: s.report_loss,
+        };
+        if let (Some(rtts), Some(rtt)) = (self.boost_gate.as_mut(), s.rtt) {
+            rtts.push_back((s.at, rtt));
+            while rtts
+                .front()
+                .is_some_and(|&(at, _)| s.at.saturating_sub(at) > Duration::from_secs(30))
+            {
+                rtts.pop_front();
+            }
+        }
+        self.controller.observe(viewer, sample);
+    }
+
+    fn encoder_skipped(&mut self) {
+        self.controller.encoder_skipped();
+    }
+
+    fn tick(&mut self, now: Duration) -> TickOutcome {
+        let decision = self.controller.tick(now);
+        let change = self.applier.update(now, &decision).map(|c| c.to_bps);
+        if let Some(bps) = change {
+            self.applied = bps;
+        }
+        TickOutcome {
+            applied_bps: self.applied,
+            change,
+            decreased: matches!(decision.action, old::Action::Decrease { .. }),
+            note: match decision.action {
+                old::Action::Decrease { signal, .. } => format!("decrease: {signal}"),
+                old::Action::Increase => "increase".to_owned(),
+                _ => decision.hold.map_or_else(String::new, |h| h.to_string()),
+            },
+        }
+    }
+
+    fn streamer_7490a6f(&self) -> bool {
+        true
+    }
+
+    fn keyframe_boost(&self) -> bool {
+        self.boost_gate.as_ref().is_none_or(|rtts| {
+            let lowest = rtts.iter().map(|&(_, r)| r).min();
+            rtts.back()
+                .zip(lowest)
+                .is_none_or(|(&(_, last), lowest)| last <= lowest + Duration::from_millis(50))
+        })
+    }
+}
+
+/// A decision as the log says it.
+fn note(action: &Action, hold: Option<String>) -> String {
+    match action {
+        Action::Decrease { signal, .. } => format!("decrease: {signal}"),
+        Action::Increase => "increase".to_owned(),
+        _ => hold.unwrap_or_default(),
     }
 }
 
@@ -385,6 +509,9 @@ impl Packet {
 struct Report {
     fraction_lost: f64,
     jitter: Duration,
+    /// The highest sequence number received and the packets lost in all
+    highest: u64,
+    total_lost: i64,
     /// The last sender report received (its number) and the time since
     sr: Option<(usize, Duration)>,
 }
@@ -458,6 +585,10 @@ struct Counters {
     rtt: Option<Duration>,
     jitter: Duration,
     fraction_lost: f64,
+    /// The latest report: when it came, its highest sequence number and loss in all
+    report_at: Option<Duration>,
+    highest: u64,
+    total_lost: i64,
 }
 
 /// `feedback::sample_between`.
@@ -474,6 +605,16 @@ fn sample_between(previous: &Counters, now: &Counters, at: Duration) -> Sample {
         rtt: now.rtt.filter(|_| new_report),
         jitter: new_report.then_some(now.jitter),
         report_loss: new_report.then_some(now.fraction_lost),
+        // `feedback::received_between`
+        received: previous
+            .report_at
+            .zip(now.report_at)
+            .filter(|&(a, b)| new_report && b > a)
+            .map(|(a, b)| {
+                let advance = now.highest as i64 - previous.highest as i64;
+                let lost = now.total_lost - previous.total_lost;
+                (u64::try_from(advance - lost).unwrap_or(0), b - a)
+            }),
     }
 }
 
@@ -503,7 +644,7 @@ struct Unit {
 }
 
 /// What a second looked like (at each controller tick).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Second {
     pub at: Duration,
     /// The rate applied to the encoder after the tick
@@ -521,6 +662,7 @@ pub struct Second {
     pub encoded: u32,
     pub skipped: u64,
     pub decreased: bool,
+    pub note: String,
 }
 
 /// What a run measured.
@@ -545,6 +687,9 @@ pub struct Outcome {
     pub drops: Vec<Duration>,
     pub plis: u32,
     pub idrs: u32,
+    /// IDRs the full buffer dropped packets of, and IDRs the browser showed
+    pub idrs_hit: u32,
+    pub idrs_shown: u32,
     pub frames_decoded: u32,
     /// (sample time, frames decoded so far) every 0.5 s, as the harness samples the browser
     pub decoded_windows: Vec<(Duration, u32)>,
@@ -565,6 +710,8 @@ pub struct Outcome {
 struct Sim<'a> {
     model: Model,
     control: &'a mut dyn Control,
+    /// The streamer of 7490a6f around the controller (see [`Control::streamer_7490a6f`])
+    old_streamer: bool,
     pacer_factor: f64,
     base: Instant,
     now: Duration,
@@ -585,6 +732,7 @@ struct Sim<'a> {
     // The session
     pacing: Pacing,
     pacing_version: u64,
+    keyframe_boost: bool,
     bucket: TokenBucket,
     bucket_version: u64,
     channel: VecDeque<Nal>,
@@ -613,6 +761,8 @@ struct Sim<'a> {
 
     // RTCP
     sr_sent: Vec<Duration>,
+    /// The sender report the last receiver report echoed
+    last_echoed: Option<usize>,
 
     // The link
     link_bps: u32,
@@ -620,6 +770,9 @@ struct Sim<'a> {
     queue: VecDeque<Packet>,
     backlog: usize,
     generation: u64,
+
+    /// IDR units that lost a packet in the buffer
+    idr_units_hit: std::collections::HashSet<u64>,
 
     // The browser
     newest: Option<u64>,
@@ -679,6 +832,7 @@ impl<'a> Sim<'a> {
         pacer.request_keyframe_for(IdrReason::Join, Duration::ZERO);
         Sim {
             model: *model,
+            old_streamer: control.streamer_7490a6f(),
             control,
             pacer_factor,
             base: Instant::now(),
@@ -696,6 +850,7 @@ impl<'a> Sim<'a> {
             encoded_second: 0,
             pacing,
             pacing_version: 0,
+            keyframe_boost: true,
             bucket: TokenBucket::new(pacing),
             bucket_version: 0,
             channel: VecDeque::new(),
@@ -720,11 +875,13 @@ impl<'a> Sim<'a> {
             keyframe_start: None,
             budget: Budget::default(),
             sr_sent: Vec::new(),
+            last_echoed: None,
             link_bps: scenario.link[0].1,
             loss: scenario.loss,
             queue: VecDeque::new(),
             backlog: 0,
             generation: 0,
+            idr_units_hit: std::collections::HashSet::new(),
             newest: None,
             received: std::collections::HashSet::new(),
             nacks: BTreeMap::new(),
@@ -755,6 +912,8 @@ impl<'a> Sim<'a> {
                 drops: Vec::new(),
                 plis: 0,
                 idrs: 0,
+                idrs_hit: 0,
+                idrs_shown: 0,
                 frames_decoded: 0,
                 decoded_windows: Vec::new(),
                 rtts: Vec::new(),
@@ -1096,7 +1255,11 @@ impl<'a> Sim<'a> {
     fn answer(&mut self, seqs: &[u64]) {
         let t = self.now;
         self.expire_held();
-        let reference = f64::from(self.target_bps).max(self.held_bytes as f64 * 8.0);
+        let reference = if self.old_streamer {
+            f64::from(self.target_bps).max(self.held_bytes as f64 * 8.0)
+        } else {
+            f64::from(self.target_bps)
+        };
         let interval = self
             .counters
             .rtt
@@ -1155,7 +1318,13 @@ impl<'a> Sim<'a> {
             }
             Feedback::Pli => self.request_keyframe(IdrReason::Viewer),
             Feedback::Report(report) => {
-                let rtt = report.sr.and_then(|(id, since)| {
+                // `feedback::record_rtcp`: a report echoing the same sender report as the one
+                // before carries no new RTT
+                let repeat = !self.old_streamer
+                    && report.sr.is_some()
+                    && report.sr.map(|(id, _)| id) == self.last_echoed;
+                self.last_echoed = report.sr.map(|(id, _)| id);
+                let rtt = report.sr.filter(|_| !repeat).and_then(|(id, since)| {
                     self.sr_sent
                         .get(id)
                         .map(|&sent| t.saturating_sub(sent).saturating_sub(since))
@@ -1165,6 +1334,9 @@ impl<'a> Sim<'a> {
                 c.rtt = rtt;
                 c.jitter = report.jitter;
                 c.fraction_lost = report.fraction_lost;
+                c.report_at = Some(t);
+                c.highest = report.highest;
+                c.total_lost = report.total_lost;
                 self.last_report_at = Some(t);
                 if let Some(rtt) = rtt {
                     self.out.rtts.push((t, rtt));
@@ -1197,6 +1369,12 @@ impl<'a> Sim<'a> {
             return;
         }
         if self.backlog + wire > self.limit() {
+            if let Packet::Rtp(rtp) = packet
+                && rtp.keyframe
+                && self.idr_units_hit.insert(rtp.unit)
+            {
+                self.out.idrs_hit += 1;
+            }
             self.out.dropped_bytes += wire as u64;
             if after_20 {
                 self.out.dropped_bytes_after_20 += wire as u64;
@@ -1316,6 +1494,9 @@ impl<'a> Sim<'a> {
                 return;
             };
             let max_seq = self.units[&n].max_seq;
+            if self.units[&n].keyframe {
+                self.out.idrs_shown += 1;
+            }
             self.units = self.units.split_off(&(n + 1));
             self.next_decode = Some(n + 1);
             self.last_decoded = Some(self.now);
@@ -1364,6 +1545,8 @@ impl<'a> Sim<'a> {
             let report = Report {
                 fraction_lost,
                 jitter: Duration::from_secs_f64(self.jitter),
+                highest: newest,
+                total_lost: self.cumulative_loss,
                 sr: self.last_sr.map(|(id, at)| (id, t.saturating_sub(at))),
             };
             self.send_back(Feedback::Report(report));
@@ -1427,10 +1610,19 @@ impl<'a> Sim<'a> {
         let skipped_second = skipped - self.last_skipped;
         self.last_skipped = skipped;
         let outcome = self.control.tick(t);
+        let boost = self.control.keyframe_boost();
         if let Some(bps) = outcome.change {
             self.out.changes.push((t, self.target_bps, bps));
             self.target_bps = bps;
-            self.pacing = Pacing::for_stream(bps, self.model.fps, self.pacer_factor);
+        }
+        if outcome.change.is_some() || boost != self.keyframe_boost {
+            self.keyframe_boost = boost;
+            let pacing = Pacing::for_stream(self.target_bps, self.model.fps, self.pacer_factor);
+            self.pacing = if boost {
+                pacing
+            } else {
+                pacing.without_keyframe_boost()
+            };
             self.pacing_version += 1;
         }
         let seconds = self.model.tick.as_secs_f64();
@@ -1445,6 +1637,7 @@ impl<'a> Sim<'a> {
             encoded: self.encoded_second,
             skipped: skipped_second,
             decreased: outcome.decreased,
+            note: outcome.note,
         });
         self.sec_sent = 0;
         self.sec_delivered = 0;
@@ -1635,6 +1828,7 @@ mod tests {
                 applied_bps: self.0,
                 change: None,
                 decreased: false,
+                note: String::new(),
             }
         }
     }
@@ -1785,6 +1979,54 @@ mod tests {
         assert_eq!(a.frames_decoded, b.frames_decoded);
     }
 
+    fn baseline(scenario: &Scenario, seed: u64) -> Outcome {
+        let model = Model::default();
+        let mut control = Baseline7490a6f::new(model.ceiling_bps);
+        run(scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
+    }
+
+    /// Item 40's criteria for this build's controller, seeds 1-5: on every link of fixed
+    /// capacity (but E, below), nothing over 80% of the buffer from 20 s on and under 1% of the
+    /// bytes dropped over the whole run; E2 between 1.5 and 1.9 Mbit/s from 20 s on with at
+    /// most 2 reversals; A between 1.5 and 2.2; H done overflowing within 3 s of the drop to
+    /// 2.5 Mbit/s; C at the 4 Mbit/s ceiling within 14 s and never lower.
+    #[test]
+    fn test_item_40_criteria_hold_with_this_controller() {
+        for seed in 1..=5 {
+            for name in ["A", "E2", "C", "F"] {
+                let s = current(&scenario(name, 60), seed).summary(4_000_000, None);
+                assert_eq!(s.queue_over_80_after_20, Duration::ZERO, "{s:?}");
+                assert!(s.dropped_share < 0.01, "{s:?}");
+                let (low, high) = s.target_after_20;
+                match name {
+                    "E2" => {
+                        assert!(low >= 1_500_000 && high <= 1_900_000, "{s:?}");
+                        assert!(s.reversals <= 2, "{s:?}");
+                    }
+                    "A" => assert!(low >= 1_500_000 && high <= 2_200_000, "{s:?}"),
+                    "C" => {
+                        assert!(s.ceiling_at.is_some_and(|t| t <= 14 * S), "{s:?}");
+                        assert_eq!(s.decreases, 0, "{s:?}");
+                    }
+                    _ => {}
+                }
+            }
+            let h = scenario("H", 90);
+            let s = current(&h, seed).summary(4_000_000, link_drop(&h));
+            assert!(s.overflow_after_drop.is_some_and(|d| d < 3 * S), "{s:?}");
+        }
+    }
+
+    /// E (1.5 Mbit/s) stays over: the floor's 1.5 Mbit/s through the pacer's 1.3 x is more than
+    /// the link. Expected until a lower floor (the backpressure already sends what the pacer
+    /// allows) or a resolution ladder.
+    #[test]
+    fn test_e_is_under_what_the_floor_sends() {
+        let s = current(&scenario("E", 60), 1).summary(4_000_000, None);
+        assert!(s.queue_over_80_after_20 > 30 * S, "{s:?}");
+        assert_eq!(s.target_after_20, (1_500_000, 1_500_000));
+    }
+
     /// The calibration against the netem runs of 2026-12-15 01:54 (A) and 01:56 (E2), commit
     /// 7490a6f: 12 and 10 decreases in ~58 s, in groups of 2-3 every ~10-15 s, the target
     /// sawing between ~1.6 and ~2.7 Mbit/s (A) and ~1.5 and ~2.5 (E2), the RTT either ~100 ms
@@ -1794,7 +2036,7 @@ mod tests {
     fn test_calibration_the_controller_of_7490a6f_saws_on_a_and_e2() {
         for name in ["A", "E2"] {
             for seed in 1..=5 {
-                let o = current(&scenario(name, 60), seed);
+                let o = baseline(&scenario(name, 60), seed);
                 let s = o.summary(4_000_000, None);
                 assert!((9..=16).contains(&s.decreases), "{name} {seed}: {s:?}");
                 assert!(s.rtt_low >= 5 && s.rtt_high >= 5, "{name} {seed}: {s:?}");

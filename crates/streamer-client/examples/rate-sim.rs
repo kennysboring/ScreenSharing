@@ -1,17 +1,23 @@
-//! The rate simulator (`streamer_client::rate_sim`) as a table: every scenario, the controller of
-//! this build, no GPU and no network.
+//! The rate simulator (`streamer_client::rate_sim`) as a table: every scenario, before (the
+//! controller of 7490a6f, the one the netem runs of 2026-12-15 recorded) and after (this
+//! build's), no GPU and no network.
 //!
 //!   cargo run --release -p streamer-client --example rate-sim                 # the table
 //!   cargo run --release -p streamer-client --example rate-sim -- --seeds 5    # 5 seeds each
 //!   cargo run --release -p streamer-client --example rate-sim -- --trace A    # second by second
 //!   cargo run --release -p streamer-client --example rate-sim -- --compare A <results dir>
 //!
+//! `--trace` and `--compare` run this build's controller, or 7490a6f's with `--before`.
+//! `--boost-always` lets keyframes pass at the pacer's boost whatever the RTT (this build's
+//! controller without its item 40 d); `--boost-gate` puts item 40 d alone on 7490a6f's.
 //! `--compare` puts a recorded netem run (its streamer.log, with the per-second "rate: signals:"
 //! lines) beside the simulated one: target and RTT second by second, then the counts.
 
 use std::time::Duration;
 use streamer_client::rate_adapt::Tuning;
-use streamer_client::rate_sim::{self, Current, Model, Outcome, Scenario, Summary};
+use streamer_client::rate_sim::{
+    self, Baseline7490a6f, Control, Current, Model, Outcome, Scenario, Summary,
+};
 use streamer_client::send_pacer::DEFAULT_PACER_FACTOR;
 
 fn main() {
@@ -25,12 +31,18 @@ fn main() {
     let seeds: u64 = value("--seeds").and_then(|v| v.parse().ok()).unwrap_or(1);
     let seed: u64 = value("--seed").and_then(|v| v.parse().ok()).unwrap_or(1);
     let model = Model::default();
+    let before = args.iter().any(|a| a == "--before");
+    let tuning = Tuning {
+        boost_needs_clean_rtt: !args.iter().any(|a| a == "--boost-always"),
+        ..Tuning::default()
+    };
     if let Some(name) = value("--trace") {
         let scenario = scenario(&name);
-        let outcome = simulate(&scenario, &model, seed);
+        let outcome = simulate(&scenario, &model, seed, before, tuning);
         print_trace(&outcome);
         print_nacks(&outcome);
-        print_table(&[(summary(&scenario, &outcome, &model), seed)]);
+        let label = if before { "before" } else { "after" };
+        print_table(&[(summary(&scenario, &outcome, &model), seed, label)]);
         return;
     }
     if let Some(name) = value("--compare") {
@@ -40,19 +52,80 @@ fn main() {
             .and_then(|i| args.get(i + 2))
             .expect("--compare SCENARIO <results dir>");
         let scenario = scenario(&name);
-        let outcome = simulate(&scenario, &model, seed);
+        let outcome = simulate(&scenario, &model, seed, before, tuning);
         compare(&scenario, &outcome, &model, std::path::Path::new(dir));
         print_nacks(&outcome);
         return;
     }
     let mut rows = Vec::new();
     for scenario in Scenario::all() {
-        for seed in 1..=seeds {
-            let outcome = simulate(&scenario, &model, seed);
-            rows.push((summary(&scenario, &outcome, &model), seed));
+        for (label, before) in [("before", true), ("after", false)] {
+            for seed in 1..=seeds {
+                let outcome = simulate(&scenario, &model, seed, before, tuning);
+                rows.push((summary(&scenario, &outcome, &model), seed, label));
+            }
         }
     }
     print_table(&rows);
+    if seeds > 1 {
+        println!();
+        print_aggregate(&rows, seeds);
+    }
+}
+
+/// Per scenario and controller, over the seeds: the worst for the criteria, the mean for the
+/// rest.
+fn print_aggregate(rows: &[(Summary, u64, &str)], seeds: u64) {
+    println!(
+        "over {seeds} seeds: worst (mean)\n\
+         scen ctl    | decr  rev(max) | target>20 kbit/s | ceiling s | q>80%>20 s | drop% all \
+         >20 | deliv>20 | stall s  after | PLI/min |  fps | H overflow s"
+    );
+    let mut keys: Vec<(&str, &str)> = rows.iter().map(|(s, _, l)| (s.scenario, *l)).collect();
+    keys.dedup();
+    for (scenario, label) in keys {
+        let group: Vec<&Summary> = rows
+            .iter()
+            .filter(|(s, _, l)| s.scenario == scenario && *l == label)
+            .map(|(s, _, _)| s)
+            .collect();
+        let n = group.len() as f64;
+        let mean = |f: &dyn Fn(&Summary) -> f64| group.iter().map(|s| f(s)).sum::<f64>() / n;
+        let max = |f: &dyn Fn(&Summary) -> f64| group.iter().map(|s| f(s)).fold(0.0, f64::max);
+        let ceiling: Vec<f64> = group
+            .iter()
+            .map(|s| s.ceiling_at.map_or(f64::NAN, |d| d.as_secs_f64()))
+            .collect();
+        println!(
+            "{:<4} {:<6} | {:>4.1} {:>4.0}     | {:>7}-{:<7}  | {:>9} | {:>9.1} | {:>4.2} {:>4.2} \
+             | {:>8.0} | {:>5.1} {:>6.1} | {:>7.1} | {:>4.1} | {}",
+            scenario,
+            label,
+            mean(&|s| s.decreases as f64),
+            max(&|s| s.reversals as f64),
+            group.iter().map(|s| s.target_after_20.0).min().unwrap_or(0) / 1000,
+            group.iter().map(|s| s.target_after_20.1).max().unwrap_or(0) / 1000,
+            if ceiling.iter().any(|c| c.is_nan()) {
+                "-".to_owned()
+            } else {
+                format!("{:.0}", ceiling.iter().copied().fold(0.0, f64::max))
+            },
+            max(&|s| s.queue_over_80_after_20.as_secs_f64()),
+            max(&|s| s.dropped_share * 100.0),
+            max(&|s| s.dropped_share_after_20 * 100.0),
+            mean(&|s| s.delivered_after_20 / 1000.0),
+            mean(&|s| s.stall_time.as_secs_f64()),
+            mean(&|s| s.stall_time_after_adaptation.as_secs_f64()),
+            mean(&|s| s.plis_per_minute),
+            mean(&|s| s.fps),
+            group
+                .iter()
+                .filter_map(|s| s.overflow_after_drop)
+                .map(|d| d.as_secs_f64())
+                .reduce(f64::max)
+                .map_or("-".to_owned(), |d| format!("{d:.1}")),
+        );
+    }
 }
 
 fn scenario(name: &str) -> Scenario {
@@ -62,9 +135,29 @@ fn scenario(name: &str) -> Scenario {
     })
 }
 
-fn simulate(scenario: &Scenario, model: &Model, seed: u64) -> Outcome {
-    let mut control = Current::new(model.ceiling_bps, Tuning::default());
-    rate_sim::run(scenario, &mut control, model, DEFAULT_PACER_FACTOR, seed)
+/// `before`: the controller of 7490a6f; else this build's, with `tuning`.
+fn simulate(
+    scenario: &Scenario,
+    model: &Model,
+    seed: u64,
+    before: bool,
+    tuning: Tuning,
+) -> Outcome {
+    let gate = std::env::args().any(|a| a == "--boost-gate");
+    let mut control: Box<dyn Control> = if before && gate {
+        Box::new(Baseline7490a6f::new(model.ceiling_bps).with_boost_gate())
+    } else if before {
+        Box::new(Baseline7490a6f::new(model.ceiling_bps))
+    } else {
+        Box::new(Current::new(model.ceiling_bps, tuning))
+    };
+    rate_sim::run(
+        scenario,
+        control.as_mut(),
+        model,
+        DEFAULT_PACER_FACTOR,
+        seed,
+    )
 }
 
 fn summary(scenario: &Scenario, outcome: &Outcome, model: &Model) -> Summary {
@@ -79,17 +172,18 @@ fn secs(d: Option<Duration>) -> String {
     d.map_or("-".to_owned(), |d| format!("{:.0}", d.as_secs_f64()))
 }
 
-fn print_table(rows: &[(Summary, u64)]) {
+fn print_table(rows: &[(Summary, u64, &str)]) {
     println!(
-        "scen seed | decr rev decr>20 | target>20 kbit/s | settled ceiling | q>80%>20 \
+        "scen ctl    seed | decr rev decr>20 | target>20 kbit/s | settled ceiling | q>80%>20 \
          drop% drop%>20 | deliv>20 | stalls stall_s after_adapt | PLI/min  fps | RTT low/high \
          | H overflow"
     );
-    for (s, seed) in rows {
+    for (s, seed, label) in rows {
         println!(
-            "{:<4} {:>4} | {:>4} {:>3} {:>7} | {:>7}-{:<7} | {:>7} {:>7} | {:>7.1}s {:>5.2} \
+            "{:<4} {:<6} {:>4} | {:>4} {:>3} {:>7} | {:>7}-{:<7} | {:>7} {:>7} | {:>7.1}s {:>5.2} \
              {:>7.2} | {:>8} | {:>6} {:>7.1} {:>11.1} | {:>7.1} {:>4.1} | {:>4}/{:<4} | {}",
             s.scenario,
+            label,
             seed,
             s.decreases,
             s.reversals,
@@ -116,7 +210,7 @@ fn print_table(rows: &[(Summary, u64)]) {
 }
 
 fn print_trace(outcome: &Outcome) {
-    println!("     t | target | RTT ms | sent  deliv kbit/s | queue max | enc skip dec | decr");
+    println!("     t | target | RTT ms | sent  deliv kbit/s | queue max | enc skip dec | decision");
     for s in &outcome.seconds {
         println!(
             "{:>6.1} | {:>6} | {:>6} | {:>5} {:>6} | {:>8.0}% | {:>3} {:>4} {:>3} | {}",
@@ -130,7 +224,7 @@ fn print_trace(outcome: &Outcome) {
             s.encoded,
             s.skipped,
             s.decoded,
-            if s.decreased { "decrease" } else { "" },
+            s.note,
         );
     }
 }
@@ -319,7 +413,7 @@ fn print_nacks(o: &Outcome) {
     println!(
         "simulated: NACKs asking {} packets, {} unique ({:.1}% of {} sent), {} resent; not \
          resent: {} too old, {} before the keyframe, {} too soon, {} over budget; never \
-         received {}; {} IDRs, {} PLIs",
+         received {}; {} IDRs ({} lost packets in the full buffer, {} shown), {} PLIs",
         o.asked,
         o.asked_unique,
         o.asked_unique as f64 * 100.0 / o.packets_sent.max(1) as f64,
@@ -331,6 +425,8 @@ fn print_nacks(o: &Outcome) {
         o.denied[3],
         o.packets_never_received,
         o.idrs,
+        o.idrs_hit,
+        o.idrs_shown,
         o.plis
     );
 }
