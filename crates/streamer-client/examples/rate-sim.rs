@@ -9,7 +9,11 @@
 //!
 //! `--trace` and `--compare` run this build's controller, or 7490a6f's with `--before`.
 //! `--ideal-ticks` puts the controller's ticks exactly 1 s apart (items 39-40); by default
-//! they are 20 ms early or late at most, as the serve loop's are on average.
+//! they are 20 ms early or late at most, as the serve loop's are on average. `--j-bad X`
+//! runs J with X (0..1) lost in the Gilbert-Elliott bad state instead of 0.7. With more than
+//! one seed, a second table for the links without a rate limit (I1, I2, J): the decreases by
+//! signal, those without NACKs for 2% at the last two reports, the RTT's spread, the NACKs,
+//! and the goodput (each packet once).
 //! `--boost-always` lets keyframes pass at the pacer's boost whatever the RTT (this build's
 //! controller without its item 40 d); `--boost-gate` puts item 40 d alone on 7490a6f's.
 //! `--compare` puts a recorded netem run (its streamer.log, with the per-second "rate: signals:"
@@ -68,8 +72,14 @@ fn main() {
         print_nacks(&outcome);
         return;
     }
+    // `--j-bad X`: J's loss in the bad state (the harness's line reads 70%)
+    let j_bad: Option<f64> = value("--j-bad").and_then(|v| v.parse().ok());
     let mut rows = Vec::new();
     for scenario in Scenario::all() {
+        let scenario = match j_bad {
+            Some(bad) if scenario.name == "J" => Scenario::j(bad),
+            _ => scenario,
+        };
         for (label, before) in [("before", true), ("after", false)] {
             for seed in 1..=seeds {
                 let outcome = simulate(&scenario, &model, seed, before, tuning);
@@ -81,6 +91,74 @@ fn main() {
     if seeds > 1 {
         println!();
         print_aggregate(&rows, seeds);
+        println!();
+        print_links(&rows, seeds);
+    }
+}
+
+/// The links without a rate limit (I1, I2, J), over the seeds: what the decreases came from,
+/// the RTT's and the NACKs' range, and what the viewer got.
+fn print_links(rows: &[(Summary, u64, &str)], seeds: u64) {
+    println!(
+        "links without a rate limit, over {seeds} seeds: worst (mean)\n\
+         scen ctl    | decr  rev(max) | decreases by signal (all seeds) | w/o NACK>=2% x2 | RTT \
+         spread ms | NACK% run, 2 s max | drop% | stall s | goodput>20 kbit/s | target>20 | fps"
+    );
+    let mut keys: Vec<(&str, &str)> = rows
+        .iter()
+        .filter(|(s, _, _)| ["I1", "I2", "J"].contains(&s.scenario))
+        .map(|(s, _, l)| (s.scenario, *l))
+        .collect();
+    keys.dedup();
+    for (scenario, label) in keys {
+        let group: Vec<&Summary> = rows
+            .iter()
+            .filter(|(s, _, l)| s.scenario == scenario && *l == label)
+            .map(|(s, _, _)| s)
+            .collect();
+        let n = group.len() as f64;
+        let mean = |f: &dyn Fn(&Summary) -> f64| group.iter().map(|s| f(s)).sum::<f64>() / n;
+        let max = |f: &dyn Fn(&Summary) -> f64| group.iter().map(|s| f(s)).fold(0.0, f64::max);
+        let min =
+            |f: &dyn Fn(&Summary) -> f64| group.iter().map(|s| f(s)).fold(f64::INFINITY, f64::min);
+        let mut signals = std::collections::BTreeMap::new();
+        for s in &group {
+            for (kind, count) in &s.decrease_signals {
+                *signals.entry(*kind).or_insert(0) += count;
+            }
+        }
+        let signals = if signals.is_empty() {
+            "-".to_owned()
+        } else {
+            signals
+                .iter()
+                .map(|(k, c)| format!("{k} {c}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        println!(
+            "{:<4} {:<6} | {:>4.1} {:>4.0}     | {:<31} | {:>15.0} | {:>6.0} ({:>3.0}) | {:>5.2} \
+             {:>5.2} ({:>4.1}) | {:>5.2} | {:>3.1} ({:>3.1}) | {:>8.0} ({:>5.0}) | {:>4}-{:<4} | {:>4.1}",
+            scenario,
+            label,
+            mean(&|s| s.decreases as f64),
+            max(&|s| s.reversals as f64),
+            signals,
+            max(&|s| s.decreases_without_nacks as f64),
+            max(&|s| s.rtt_spread.as_secs_f64() * 1e3),
+            mean(&|s| s.rtt_spread.as_secs_f64() * 1e3),
+            max(&|s| s.nack_share * 100.0),
+            max(&|s| s.nack_window_max * 100.0),
+            mean(&|s| s.nack_share * 100.0),
+            max(&|s| s.dropped_share * 100.0),
+            max(&|s| s.stall_time.as_secs_f64()),
+            mean(&|s| s.stall_time.as_secs_f64()),
+            mean(&|s| s.goodput_after_20 / 1000.0),
+            min(&|s| s.goodput_after_20 / 1000.0),
+            group.iter().map(|s| s.target_after_20.0).min().unwrap_or(0) / 1000,
+            group.iter().map(|s| s.target_after_20.1).max().unwrap_or(0) / 1000,
+            mean(&|s| s.fps),
+        );
     }
 }
 

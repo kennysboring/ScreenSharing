@@ -15,19 +15,23 @@
 //! - the session: the broadcast channel (30 NALs), the keyframe gate, the queue limit (drop
 //!   until the next SPS, a Lag request at most once a second), the token bucket; its packets
 //!   (RTP payload at most 1188 bytes) leave at the bucket's times, resends at once;
-//! - the bottleneck as netem + tbf on the host side: 1% random loss when asked, then a FIFO at
-//!   the link rate whose buffer holds 400 ms of it plus the 4000-byte burst (tbf's `latency
-//!   400ms burst 32kbit`), dropping what does not fit; each packet counts its RTP bytes plus 52
-//!   (SRTP tag, UDP, IPv4, Ethernet); 50 ms each way besides;
+//! - the bottleneck as netem + tbf on the host side: netem's loss when asked (random, or
+//!   Gilbert-Elliott bursts as `loss gemodel`), then a FIFO at the link rate whose buffer holds
+//!   400 ms of it plus the 4000-byte burst (tbf's `latency 400ms burst 32kbit`), dropping what
+//!   does not fit; each packet counts its RTP bytes plus 52 (SRTP tag, UDP, IPv4, Ethernet);
+//!   50 ms each way besides, on the way out with netem's jitter (uniform, reordering) or slots
+//!   (in order) when asked ([`Delay`]);
 //! - RTCP: a sender report every second through the same bottleneck, a receiver report every
 //!   0.5-1.5 s (libwebrtc's video interval) back with no queue; the RTT is the sender report's
 //!   way out (queue included) plus the receiver report's way back, as the real one, and a
 //!   report that echoes the same sender report as the one before carries none (`feedback`);
 //!   the report's highest sequence number and cumulative loss give the packets received;
 //! - the browser (libwebrtc's receiver, simplified): the RFC 3550 jitter between frames, the
-//!   report's loss fraction from its cumulative loss, NACKs for each gap at once and again
-//!   every 100 ms (its RTT without one), 10 times at most, none for packets before a frame
-//!   that was decoded; a decoder that shows a frame when it and the chain before it are whole,
+//!   report's loss fraction from its cumulative loss, NACKs as libwebrtc's `NackRequester`: a
+//!   gap's packets at once, unless packets have come out of order (then only once the median
+//!   reordering distance has passed, or at the next 20 ms pass, whichever first), again every
+//!   100 ms (its RTT without one), 10 times at most, none for packets before a frame that was
+//!   decoded; a decoder that shows a frame when it and the chain before it are whole,
 //!   freezes on a frame it lacks until that frame completes or a later IDR is whole, and asks
 //!   for a keyframe (PLI) after 3 s without a frame to show (not while keyframe packets are
 //!   arriving).
@@ -42,8 +46,22 @@
 //! reproducible, and the loss pattern and frame sizes do not depend on the controller.
 //!
 //! What it leaves out: the CPU, the encoder's own rate control (the production rule above
-//! stands for it), reordering, the browser's jitter buffer and render timing, its exact PLI and
-//! NACK rules, more than one viewer.
+//! stands for it), the browser's jitter buffer and render timing, its exact PLI rules, more
+//! than one viewer.
+//!
+//! The links without a rate limit (item 43; no netem run recorded yet to calibrate against),
+//! 10 seeds, this build's controller and 7490a6f's:
+//! - I1 (50 ms ± 20 ms, reordering): the RTT spreads 39 ms at most, no decrease for the RTT
+//!   or the jitter; but a packet late by more than the next 20 ms NACK pass is NACKed, ~39%
+//!   of the packets, and the NACKs (5% or more) keep both controllers at the floor the whole
+//!   run (the goodput the same: ~2.0 Mbit/s);
+//! - I2 (slots 20 ± 10 ms, in order): RTT spread 43 ms at most, no NACK, no decrease;
+//! - J (gemodel 1% 30% 70% 0.1%, ~2.4% NACKed): every decrease came from NACKs at 2% or more
+//!   at the last two reports. The capacity memory takes such a decrease (bursts on a link
+//!   with room) for the link's capacity and holds the target under it for 60 s: 3.75 Mbit/s
+//!   of goodput from 20 s on against 4.05 with 7490a6f's, 2.0 at worst (a seed held at the
+//!   floor). Read with 30% lost in the bad state (if netem takes the third number as `h`),
+//!   J loses ~1.1% and nothing decreases.
 //!
 //! Calibration (2026-12-16) against the netem runs of 2026-12-15 with commit 7490a6f, A at
 //! 01:54 and E2 at 01:56 (the example's `--compare --before`), the controller of 7490a6f,
@@ -173,14 +191,49 @@ impl Default for Model {
     }
 }
 
+/// netem's loss on the way to the browser, before the queue.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Loss {
+    None,
+    /// `loss P`: each packet with this probability (0..1)
+    Random(f64),
+    /// `loss gemodel P R 1-H 1-K` (Gilbert-Elliott, sch_netem's `loss_gilb_ell`): in the good
+    /// state a packet moves to the bad one with `p` and is lost with `good`; in the bad state
+    /// it moves back with `r` and is lost with `bad`; the move is drawn first, the loss after,
+    /// with the state the packet found
+    Gilbert {
+        p: f64,
+        r: f64,
+        bad: f64,
+        good: f64,
+    },
+}
+
+/// netem's delay on the way to the browser (50 ms each way in every scenario, see
+/// [`Model::one_way`]), after the queue here: the link is 100 Mbit/s where these apply, so the
+/// order of the two does not matter.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Delay {
+    /// `delay 50ms`
+    Fixed,
+    /// `delay 50ms J`: each packet 50 ms ± J, uniform (no distribution table); netem's queue
+    /// sends by time, so packets reorder
+    Jitter(Duration),
+    /// `delay 50ms slot distribution normal MEAN SD`: each packet 50 ms, then out only when a
+    /// slot opens, in order; a slot opens MEAN ± SD (normal) after the queue was last looked at
+    /// with its head due past the slot before (sch_netem's `get_slot_next`), and lets every
+    /// packet due out (no packet or byte limit)
+    Slot { mean: Duration, sd: Duration },
+}
+
 /// A link and how long it runs.
 #[derive(Debug, Clone)]
 pub struct Scenario {
     pub name: &'static str,
     /// The link rate (bit/s) from each time on; the first at zero
     pub link: Vec<(Duration, u32)>,
-    /// Random loss before the queue (0..1)
-    pub loss: f64,
+    pub loss: Loss,
+    pub delay: Delay,
     pub duration: Duration,
 }
 
@@ -189,13 +242,43 @@ impl Scenario {
         Self {
             name,
             link: vec![(Duration::ZERO, bps)],
-            loss,
+            loss: if loss > 0.0 {
+                Loss::Random(loss)
+            } else {
+                Loss::None
+            },
+            delay: Delay::Fixed,
             duration: Duration::from_secs(60),
         }
     }
 
+    /// No rate limit (100 Mbit/s here), `delay`, `loss`.
+    fn unlimited(name: &'static str, delay: Delay, loss: Loss) -> Self {
+        Self {
+            delay,
+            loss,
+            ..Self::fixed(name, 100_000_000, 0.0)
+        }
+    }
+
+    /// J with `bad` the loss in the bad state (the harness's line says 70%: ~2.3% of the
+    /// packets in bursts of ~3).
+    pub fn j(bad: f64) -> Self {
+        Self::unlimited(
+            "J",
+            Delay::Fixed,
+            Loss::Gilbert {
+                p: 0.01,
+                r: 0.3,
+                bad,
+                good: 0.001,
+            },
+        )
+    }
+
     /// The netem scenarios: A (3 Mbit/s, 1% loss), E2 (2.5), C (100), F (6), H (6, 2.5 from
-    /// 30 s, 6 from 60 s), E (1.5).
+    /// 30 s, 6 from 60 s), E (1.5); with no rate limit, I1 (delay 50 ms ± 20 ms, reordering),
+    /// I2 (slots 20 ms ± 10 ms apart, in order), J (gemodel 1% 30% 70% 0.1%).
     pub fn all() -> Vec<Scenario> {
         vec![
             Self::fixed("A", 3_000_000, 0.01),
@@ -209,10 +292,21 @@ impl Scenario {
                     (Duration::from_secs(30), 2_500_000),
                     (Duration::from_secs(60), 6_000_000),
                 ],
-                loss: 0.0,
+                loss: Loss::None,
+                delay: Delay::Fixed,
                 duration: Duration::from_secs(90),
             },
             Self::fixed("E", 1_500_000, 0.0),
+            Self::unlimited("I1", Delay::Jitter(20 * MS), Loss::None),
+            Self::unlimited(
+                "I2",
+                Delay::Slot {
+                    mean: 20 * MS,
+                    sd: 10 * MS,
+                },
+                Loss::None,
+            ),
+            Self::j(0.7),
         ]
     }
 
@@ -234,6 +328,8 @@ pub struct TickOutcome {
     /// The rate the applier changed to at this tick
     pub change: Option<u32>,
     pub decreased: bool,
+    /// The decrease's signal, by kind (nacks, rtt, rtt-step, jitter, report-loss, silent)
+    pub signal: Option<&'static str>,
     /// What the controller did, as its log would say (the decrease's signal, the hold reason)
     pub note: String,
 }
@@ -309,6 +405,17 @@ impl Control for Current {
             applied_bps: self.applied,
             change,
             decreased: matches!(decision.action, Action::Decrease { .. }),
+            signal: match decision.action {
+                Action::Decrease { signal, .. } => Some(match signal {
+                    crate::rate_adapt::Signal::Nacks(_) => "nacks",
+                    crate::rate_adapt::Signal::Rtt { .. } => "rtt",
+                    crate::rate_adapt::Signal::RttStep { .. } => "rtt-step",
+                    crate::rate_adapt::Signal::Jitter { .. } => "jitter",
+                    crate::rate_adapt::Signal::ReportLoss(_) => "report-loss",
+                    crate::rate_adapt::Signal::Silent(_) => "silent",
+                }),
+                _ => None,
+            },
             note: note(&decision.action, decision.hold.map(|h| h.to_string())),
         }
     }
@@ -405,6 +512,16 @@ impl Control for Baseline7490a6f {
             applied_bps: self.applied,
             change,
             decreased: matches!(decision.action, old::Action::Decrease { .. }),
+            signal: match decision.action {
+                old::Action::Decrease { signal, .. } => Some(match signal {
+                    old::Signal::Nacks(_) => "nacks",
+                    old::Signal::Rtt { .. } => "rtt",
+                    old::Signal::Jitter { .. } => "jitter",
+                    old::Signal::ReportLoss(_) => "report-loss",
+                    old::Signal::Silent(_) => "silent",
+                }),
+                _ => None,
+            },
             note: match decision.action {
                 old::Action::Decrease { signal, .. } => format!("decrease: {signal}"),
                 old::Action::Increase => "increase".to_owned(),
@@ -461,6 +578,27 @@ impl Rng {
     fn around_one(&mut self, spread: f64) -> f64 {
         1.0 + spread * (2.0 * self.unit() - 1.0)
     }
+
+    /// Standard normal (Box-Muller).
+    fn normal(&mut self) -> f64 {
+        let u = 1.0 - self.unit();
+        let v = self.unit();
+        (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+    }
+}
+
+/// One packet through sch_netem's `loss_gilb_ell`: the move between the states first, then
+/// the loss, with the state the packet found. `(p, r, bad, good)` as in [`Loss::Gilbert`].
+fn gilbert_elliott(
+    bad_state: &mut bool,
+    rng: &mut Rng,
+    (p, r, bad, good): (f64, f64, f64, f64),
+) -> bool {
+    let was_bad = *bad_state;
+    if rng.unit() < if was_bad { r } else { p } {
+        *bad_state = !was_bad;
+    }
+    rng.unit() < if was_bad { bad } else { good }
 }
 
 /// The largest RTP payload (`rtp::RTP_MTU` 1200 less the 12-byte header).
@@ -581,6 +719,8 @@ enum Ev {
     Arrive(Packet),
     /// RTCP reaches the streamer
     Feedback(Feedback),
+    /// netem's watchdog for its slot queue (if the generation still holds)
+    SlotWatchdog(u64),
     ReceiverReport,
     SenderReport,
     NackProcess,
@@ -669,12 +809,19 @@ struct Held {
     last_resent: Option<Duration>,
 }
 
-/// One NACK entry of the browser's list.
+/// One NACK entry of the browser's list (libwebrtc's `NackRequester::NackInfo`).
 #[derive(Debug, Clone, Copy)]
 struct NackEntry {
     sent_at: Option<Duration>,
     retries: u32,
+    /// Sent at once only when a packet this new has come (the reordering wait)
+    send_at_seq: u64,
 }
+
+/// libwebrtc's reordering histogram (`NackRequester`: 10 buckets, the last 128 packets that
+/// came out of order, not resends): how far behind the newest each one came.
+const REORDER_BUCKETS: u64 = 10;
+const REORDER_VALUES: usize = 128;
 
 /// An access unit the browser is assembling.
 #[derive(Debug, Clone, Copy)]
@@ -696,6 +843,8 @@ pub struct Second {
     /// RTP bytes the session sent (resends included) and the browser got, over the second
     pub sent_bps: f64,
     pub delivered_bps: f64,
+    /// The same, each packet once (no duplicate resends)
+    pub goodput_bps: f64,
     /// The fullest the bottleneck's buffer was (share of its limit)
     pub queue_max: f64,
     /// Frames the browser showed
@@ -704,6 +853,12 @@ pub struct Second {
     pub encoded: u32,
     pub skipped: u64,
     pub decreased: bool,
+    /// The decrease's signal, by kind ([`TickOutcome::signal`])
+    pub signal: Option<&'static str>,
+    /// The sample the controller got: packets sent, NACKed (each once a second), a new report
+    pub packets_sent: u64,
+    pub packets_asked: u64,
+    pub new_report: bool,
     pub note: String,
 }
 
@@ -813,7 +968,15 @@ struct Sim<'a> {
 
     // The link
     link_bps: u32,
-    loss: f64,
+    loss: Loss,
+    /// Gilbert-Elliott's state: bad
+    loss_bad: bool,
+    delay: Delay,
+    rng_net: Rng,
+    /// netem's slot queue (when due, the packet), when its slot opens, its watchdog
+    slot_queue: VecDeque<(Duration, Packet)>,
+    slot_next: Duration,
+    slot_watchdog: u64,
     queue: VecDeque<Packet>,
     backlog: usize,
     generation: u64,
@@ -825,6 +988,8 @@ struct Sim<'a> {
     newest: Option<u64>,
     received: std::collections::HashSet<u64>,
     nacks: BTreeMap<u64, NackEntry>,
+    /// How far behind the newest the latest packets out of order came
+    reordered: VecDeque<u64>,
     cumulative_loss: i64,
     report_loss_mark: i64,
     report_newest_mark: Option<u64>,
@@ -842,6 +1007,7 @@ struct Sim<'a> {
     // This second's
     sec_sent: u64,
     sec_delivered: u64,
+    sec_goodput: u64,
     sec_queue_max: f64,
     sec_decoded: u32,
 }
@@ -929,6 +1095,12 @@ impl<'a> Sim<'a> {
             last_echoed: None,
             link_bps: scenario.link[0].1,
             loss: scenario.loss,
+            loss_bad: false,
+            delay: scenario.delay,
+            rng_net: Rng::new(seed ^ 0xDE1A),
+            slot_queue: VecDeque::new(),
+            slot_next: Duration::ZERO,
+            slot_watchdog: 0,
             queue: VecDeque::new(),
             backlog: 0,
             generation: 0,
@@ -936,6 +1108,7 @@ impl<'a> Sim<'a> {
             newest: None,
             received: std::collections::HashSet::new(),
             nacks: BTreeMap::new(),
+            reordered: VecDeque::new(),
             cumulative_loss: 0,
             report_loss_mark: 0,
             report_newest_mark: None,
@@ -977,6 +1150,7 @@ impl<'a> Sim<'a> {
             },
             sec_sent: 0,
             sec_delivered: 0,
+            sec_goodput: 0,
             sec_queue_max: 0.0,
             sec_decoded: 0,
         }
@@ -1060,6 +1234,11 @@ impl<'a> Sim<'a> {
             Ev::LinkOut(generation) => self.link_out(generation),
             Ev::Arrive(packet) => self.arrive(packet),
             Ev::Feedback(feedback) => self.feedback(feedback),
+            Ev::SlotWatchdog(generation) => {
+                if generation == self.slot_watchdog {
+                    self.slot_dequeue();
+                }
+            }
             Ev::ReceiverReport => self.receiver_report(),
             Ev::SenderReport => {
                 if self.counters.packets_sent > 0 {
@@ -1425,7 +1604,7 @@ impl<'a> Sim<'a> {
         if after_20 {
             self.out.sent_bytes_after_20 += wire as u64;
         }
-        if self.loss > 0.0 && self.rng_loss.unit() < self.loss {
+        if self.lost() {
             self.out.lost_bytes += wire as u64;
             return;
         }
@@ -1450,6 +1629,66 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// netem's loss for the next packet.
+    fn lost(&mut self) -> bool {
+        match self.loss {
+            Loss::None => false,
+            Loss::Random(p) => self.rng_loss.unit() < p,
+            Loss::Gilbert { p, r, bad, good } => {
+                gilbert_elliott(&mut self.loss_bad, &mut self.rng_loss, (p, r, bad, good))
+            }
+        }
+    }
+
+    /// netem's delay: the packet reaches the browser 50 ms later, give or take the jitter, or
+    /// when a slot lets it out.
+    fn delay(&mut self, packet: Packet) {
+        let t = self.now;
+        let one_way = self.model.one_way;
+        match self.delay {
+            Delay::Fixed => self.push(t + one_way, Ev::Arrive(packet)),
+            Delay::Jitter(jitter) => {
+                let at = (t + one_way + jitter.mul_f64(2.0 * self.rng_net.unit()))
+                    .saturating_sub(jitter);
+                self.push(at, Ev::Arrive(packet));
+            }
+            Delay::Slot { .. } => {
+                self.slot_queue.push_back((t + one_way, packet));
+                // An enqueue runs the queue at once (__qdisc_run)
+                self.slot_dequeue();
+            }
+        }
+    }
+
+    /// sch_netem's dequeue with slots: a slot drawn anew whenever the head is due past the
+    /// current one; out while the head is due and the slot open; else the watchdog for the
+    /// later of the two.
+    fn slot_dequeue(&mut self) {
+        let Delay::Slot { mean, sd } = self.delay else {
+            return;
+        };
+        let t = self.now;
+        while let Some(&(due, packet)) = self.slot_queue.front() {
+            if self.slot_next < due {
+                let next = mean.as_secs_f64() + sd.as_secs_f64() * self.rng_net.normal();
+                self.slot_next = if next >= 0.0 {
+                    t + Duration::from_secs_f64(next)
+                } else {
+                    t.saturating_sub(Duration::from_secs_f64(-next))
+                };
+            }
+            if due <= t && self.slot_next <= t {
+                self.slot_queue.pop_front();
+                self.push(t, Ev::Arrive(packet));
+                continue;
+            }
+            self.slot_watchdog += 1;
+            let at = due.max(self.slot_next);
+            self.push(at, Ev::SlotWatchdog(self.slot_watchdog));
+            return;
+        }
+    }
+
     fn link_out(&mut self, generation: u64) {
         if generation != self.generation {
             return;
@@ -1459,7 +1698,7 @@ impl<'a> Sim<'a> {
             return;
         };
         self.backlog -= packet.wire_bytes(&self.model);
-        self.push(t + self.model.one_way, Ev::Arrive(packet));
+        self.delay(packet);
         if let Some(head) = self.queue.front() {
             let done = t + self.serialization(head.wire_bytes(&self.model));
             self.push(done, Ev::LinkOut(self.generation));
@@ -1488,18 +1727,23 @@ impl<'a> Sim<'a> {
             self.last_keyframe_packet = Some(t);
         }
         let fresh = self.received.insert(rtp.seq);
+        if fresh {
+            self.sec_goodput += (rtp.payload + RTP_HEADER) as u64;
+        }
         match self.newest {
             None => {
                 self.newest = Some(rtp.seq);
                 self.report_newest_mark = Some(rtp.seq.saturating_sub(1));
             }
             Some(newest) if rtp.seq > newest => {
+                let wait = self.reorder_wait();
                 for seq in newest + 1..rtp.seq {
                     self.nacks.insert(
                         seq,
                         NackEntry {
                             sent_at: None,
                             retries: 0,
+                            send_at_seq: seq + wait,
                         },
                     );
                 }
@@ -1516,10 +1760,17 @@ impl<'a> Sim<'a> {
                 }
                 self.send_nacks(true);
             }
-            Some(_) => {
+            Some(newest) => {
                 self.nacks.remove(&rtp.seq);
                 if fresh {
                     self.cumulative_loss -= 1;
+                }
+                // libwebrtc's UpdateReorderingStatistics: a packet out of order, not a resend
+                if !rtp.resend && rtp.seq < newest {
+                    if self.reordered.len() == REORDER_VALUES {
+                        self.reordered.pop_front();
+                    }
+                    self.reordered.push_back(newest - rtp.seq);
                 }
             }
         }
@@ -1568,14 +1819,37 @@ impl<'a> Sim<'a> {
         }
     }
 
-    /// The NACK list: the new entries at once (`fresh`), else those due again.
+    /// libwebrtc's `WaitNumberOfPackets(0.5)`: the median reordering distance plus one (its
+    /// histogram's InverseCdf), none before any packet came out of order.
+    fn reorder_wait(&self) -> u64 {
+        let n = self.reordered.len();
+        if n == 0 {
+            return 0;
+        }
+        let mut buckets = [0usize; REORDER_BUCKETS as usize];
+        for &d in &self.reordered {
+            buckets[d.min(REORDER_BUCKETS - 1) as usize] += 1;
+        }
+        let mut accumulated = 0.0;
+        let mut bucket = 0;
+        while accumulated < 0.5 && bucket < buckets.len() {
+            accumulated += buckets[bucket] as f64 / n as f64;
+            bucket += 1;
+        }
+        bucket as u64
+    }
+
+    /// The NACK list (libwebrtc's `GetNackBatch`): on a new packet (`fresh`), the entries not
+    /// sent yet whose reordering wait is over; on the periodic pass, those not sent yet (sent
+    /// "at minus infinity": the wait no longer holds them) and those due again.
     fn send_nacks(&mut self, fresh: bool) {
         let t = self.now;
+        let newest = self.newest.unwrap_or(0);
         let (retry, retries) = (self.model.nack_retry, self.model.nack_retries);
         let mut batch = Vec::new();
         self.nacks.retain(|&seq, e| {
             let due = match e.sent_at {
-                None => fresh,
+                None => !fresh || newest >= e.send_at_seq,
                 Some(at) => !fresh && t.saturating_sub(at) >= retry,
             };
             if due {
@@ -1658,10 +1932,12 @@ impl<'a> Sim<'a> {
         let t = self.now;
         let current = self.counters;
         let mut rtt = None;
+        let mut counts = (0, 0, false);
         if current.packets_sent > 0 {
             let previous = self.previous.replace(current).unwrap_or(current);
             let sample = sample_between(&previous, &current, t);
             rtt = sample.rtt;
+            counts = (sample.packets_sent, sample.packets_asked, sample.new_report);
             self.control.observe(0, sample);
         }
         let skipped = self.pacer.skipped();
@@ -1682,15 +1958,21 @@ impl<'a> Sim<'a> {
             rtt,
             sent_bps: self.sec_sent as f64 * 8.0 / seconds,
             delivered_bps: self.sec_delivered as f64 * 8.0 / seconds,
+            goodput_bps: self.sec_goodput as f64 * 8.0 / seconds,
             queue_max: self.sec_queue_max,
             decoded: self.sec_decoded,
             encoded: self.encoded_second,
             skipped: skipped_second,
             decreased: outcome.decreased,
+            signal: outcome.signal,
+            packets_sent: counts.0,
+            packets_asked: counts.1,
+            new_report: counts.2,
             note: outcome.note,
         });
         self.sec_sent = 0;
         self.sec_delivered = 0;
+        self.sec_goodput = 0;
         self.sec_queue_max = 0.0;
         self.sec_decoded = 0;
         self.encoded_second = 0;
@@ -1765,8 +2047,9 @@ pub struct Summary {
     /// Bytes the full buffer dropped, per byte put on the link: in all, and from 20 s on
     pub dropped_share: f64,
     pub dropped_share_after_20: f64,
-    /// What the browser got from 20 s on, bit/s
+    /// What the browser got from 20 s on, bit/s: in all, and each packet once
     pub delivered_after_20: f64,
+    pub goodput_after_20: f64,
     /// Stalls of 1 s or more (0.5 s samples), in all and after adaptation (analyze.py: from
     /// the first decrease + 5 s, a stall counting whole if it overlaps)
     pub stalls: usize,
@@ -1779,6 +2062,17 @@ pub struct Summary {
     pub rtt_high: usize,
     /// After a link drop (scenario H, at 30 s): how long the buffer kept dropping
     pub overflow_after_drop: Option<Duration>,
+    /// The controller's decreases by signal (kind, count)
+    pub decrease_signals: BTreeMap<&'static str, usize>,
+    /// Decreases that did not have NACKs for 2% or more of the packets (over the 2 s up to it)
+    /// at each of the last two reports
+    pub decreases_without_nacks: usize,
+    /// NACKed packets (each once a second) per packet sent: over the run, and the highest of
+    /// the 2 s windows ending at a report
+    pub nack_share: f64,
+    pub nack_window_max: f64,
+    /// The highest report RTT over the lowest
+    pub rtt_spread: Duration,
 }
 
 impl Outcome {
@@ -1822,6 +2116,8 @@ impl Outcome {
         let share = |dropped: u64, sent: u64| dropped as f64 / (sent.max(1)) as f64;
         let delivered_after_20 =
             late.iter().map(|s| s.delivered_bps).sum::<f64>() / late.len().max(1) as f64;
+        let goodput_after_20 =
+            late.iter().map(|s| s.goodput_bps).sum::<f64>() / late.len().max(1) as f64;
 
         // analyze.py's stalls: a 0.5 s sample with no new frame starts one at the sample
         // before; it ends at the next sample that has one
@@ -1845,6 +2141,35 @@ impl Outcome {
         let adapted = decreases.first().copied().unwrap_or_default() + Duration::from_secs(5);
         let minutes = self.duration.as_secs_f64() / 60.0;
         let lowest = self.rtts.iter().map(|&(_, r)| r).min().unwrap_or_default();
+        let mut decrease_signals = BTreeMap::new();
+        for s in &self.seconds {
+            if let Some(kind) = s.signal {
+                *decrease_signals.entry(kind).or_insert(0) += 1;
+            }
+        }
+        // The NACKed share over the 2 s up to each second, at the seconds with a new report
+        let window = |i: usize| {
+            let from = i.saturating_sub(1);
+            let w = &self.seconds[from..=i];
+            let sent: u64 = w.iter().map(|s| s.packets_sent).sum();
+            let asked: u64 = w.iter().map(|s| s.packets_asked).sum();
+            asked as f64 / sent.max(1) as f64
+        };
+        let mut at_reports: Vec<f64> = Vec::new();
+        let mut decreases_without_nacks = 0;
+        for (i, s) in self.seconds.iter().enumerate() {
+            if s.new_report {
+                at_reports.push(window(i));
+            }
+            let backed = at_reports.len() >= 2
+                && at_reports.iter().rev().take(2).all(|&share| share >= 0.02);
+            if s.decreased && !backed {
+                decreases_without_nacks += 1;
+            }
+        }
+        let sent: u64 = self.seconds.iter().map(|s| s.packets_sent).sum();
+        let asked: u64 = self.seconds.iter().map(|s| s.packets_asked).sum();
+        let highest = self.rtts.iter().map(|&(_, r)| r).max().unwrap_or_default();
         let overflow_after_drop = link_drop.map(|at| {
             self.drops
                 .iter()
@@ -1866,6 +2191,7 @@ impl Outcome {
             dropped_share: share(self.dropped_bytes, self.sent_bytes),
             dropped_share_after_20: share(self.dropped_bytes_after_20, self.sent_bytes_after_20),
             delivered_after_20,
+            goodput_after_20,
             stalls: long.len(),
             stall_time: long.iter().map(|&(_, l)| l).sum(),
             stall_time_after_adaptation: long
@@ -1886,6 +2212,11 @@ impl Outcome {
                 .filter(|&&(_, r)| r >= lowest + Duration::from_millis(300))
                 .count(),
             overflow_after_drop,
+            decrease_signals,
+            decreases_without_nacks,
+            nack_share: asked as f64 / sent.max(1) as f64,
+            nack_window_max: at_reports.iter().copied().fold(0.0, f64::max),
+            rtt_spread: highest.saturating_sub(lowest),
         }
     }
 }
@@ -1931,6 +2262,7 @@ mod tests {
                 applied_bps: self.0,
                 change: None,
                 decreased: false,
+                signal: None,
                 note: String::new(),
             }
         }
@@ -2139,6 +2471,89 @@ mod tests {
             }
         }
         assert!(late_steps >= 4, "{late_steps}");
+    }
+
+    #[test]
+    fn test_gilbert_elliott_loses_about_2_4_percent_in_bursts() {
+        let mut rng = Rng::new(7);
+        let mut bad = false;
+        let n = 1_000_000;
+        let (mut lost, mut runs, mut previous) = (0, 0, false);
+        for _ in 0..n {
+            let l = gilbert_elliott(&mut bad, &mut rng, (0.01, 0.3, 0.7, 0.001));
+            if l {
+                lost += 1;
+                if !previous {
+                    runs += 1;
+                }
+            }
+            previous = l;
+        }
+        // In the bad state 1/31 of the time (p / (p + r)), 70% lost there, 0.1% elsewhere
+        let share = f64::from(lost) / f64::from(n);
+        assert!((0.021..0.026).contains(&share), "{share}");
+        // Lost packets come together (1.0 for random loss)
+        let run = f64::from(lost) / f64::from(runs);
+        assert!(run > 1.5, "{run}");
+    }
+
+    #[test]
+    fn test_netem_jitter_reorders_and_the_browser_nacks_the_late_ones() {
+        let o = fixed(2_000_000, &scenario("I1", 20), 1);
+        // Nothing lost, but packets late past the next NACK pass were asked for
+        assert_eq!(o.packets_never_received, 0);
+        assert!(
+            o.asked_unique * 5 > o.packets_sent,
+            "{} of {}",
+            o.asked_unique,
+            o.packets_sent
+        );
+        let rtts: Vec<Duration> = o.rtts.iter().map(|&(_, r)| r).collect();
+        let (low, high) = (rtts.iter().min().unwrap(), rtts.iter().max().unwrap());
+        assert!(*low >= 80 * MS && *high <= 121 * MS, "{low:?} {high:?}");
+    }
+
+    #[test]
+    fn test_netem_slots_delay_in_order() {
+        let o = fixed(2_000_000, &scenario("I2", 20), 1);
+        assert_eq!(o.asked, 0);
+        assert_eq!(o.packets_never_received, 0);
+        let rtts: Vec<Duration> = o.rtts.iter().map(|&(_, r)| r).collect();
+        let (low, high) = (rtts.iter().min().unwrap(), rtts.iter().max().unwrap());
+        assert!(
+            *low >= 100 * MS && *high > *low + 5 * MS,
+            "{low:?} {high:?}"
+        );
+    }
+
+    /// Item 43: neither controller lowers the rate for the RTT or the jitter on I1 or I2 (the
+    /// RTT stays within 100 ms of its lowest), and on J only for NACKs at 2% or more at the
+    /// last two reports. I1's NACKs (packets reordered past the browser's 20 ms pass) do hold
+    /// both at the floor: see the module doc.
+    #[test]
+    fn test_item_43_jitter_alone_never_lowers_the_rate_and_j_only_with_nacks() {
+        for seed in 1..=10 {
+            for before in [false, true] {
+                let run = |name: &str| {
+                    let s = scenario(name, 60);
+                    if before {
+                        baseline(&s, seed)
+                    } else {
+                        current(&s, seed)
+                    }
+                    .summary(4_000_000, None)
+                };
+                let i1 = run("I1");
+                assert!(i1.rtt_spread < 100 * MS, "{i1:?}");
+                assert!(i1.decrease_signals.keys().all(|&k| k == "nacks"), "{i1:?}");
+                let i2 = run("I2");
+                assert!(i2.rtt_spread < 100 * MS, "{i2:?}");
+                assert_eq!((i2.decreases, i2.reversals), (0, 0), "{i2:?}");
+                assert!(i2.decrease_signals.is_empty(), "{i2:?}");
+                let j = run("J");
+                assert_eq!(j.decreases_without_nacks, 0, "{j:?}");
+            }
+        }
     }
 
     /// E (1.5 Mbit/s) stays over: the floor's 1.5 Mbit/s through the pacer's 1.3 x is more than
