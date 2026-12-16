@@ -61,26 +61,44 @@
 //! against 11-12 s from the old 2 Mbit/s start with no wait (at 5% it would be 14-15 s).
 //!
 //! Capacity memory (the netem runs of 2026-12-15 sawed between ~1.6 and ~2.7 Mbit/s, a
-//! decrease every ~10-15 s): a decrease for congestion (not for a silence) measures what the
-//! viewer got, the packets that got through between its latest two reports at the window's
-//! mean packet size (the reports see the link's own pace: a queue that grows without loss
-//! still delivers only what the link carries) or, before two reports, the rate sent less the
-//! share lost. The target then goes no higher than what sends 0.9 of it through the pacer
-//! (which sends up to `sending_factor`, 1.3, times the target): at once, as the decrease, and
-//! as the climb's cap for 60 s, the climb slowing to 1% of the ceiling per second from 85% of
-//! it; after 60 s it may climb past it, slowly, in case the link got better. A later decrease
-//! of the same congestion (within 5 s) replaces the measure only if it lost packets (the link
-//! still overflowed); without loss it measures a stream already slowed down. Within the 2 s
-//! wait, a report after the decrease that lost packets over its own interval corrects the
-//! target down to its measure at once (H, a link down from 6 to 2.5 Mbit/s: the first measure
-//! straddles the drop).
+//! decrease every ~10-15 s): a decrease for congestion with a queue behind it (the RTT over
+//! its baseline by more than 50 ms, or by more than 30 ms with the reports losing 2% or more)
+//! measures what the viewer got, the packets that got through between its latest two reports
+//! at the window's mean packet size (the reports see the link's own pace: a queue that grows
+//! without loss still delivers only what the link carries) or, before two reports, the rate
+//! sent less the share lost. The target then goes no higher than what sends 0.9 of it through
+//! the pacer (which sends up to `sending_factor`, 1.3, times the target): at once, as the
+//! decrease, and as the climb's cap, the climb slowing to 1% of the ceiling per second from 85%
+//! of it. Loss with the RTT at its baseline (J: bursts on a link with room) lowers the target
+//! all the same but records nothing, and the climb recovers (item 44; item 40 recorded every
+//! decrease, and J then stayed under a burst's rate for 60 s, one seed at the floor). A later
+//! decrease of the same congestion (within 5 s) replaces the measure only if it lost packets
+//! (the link still overflowed); without loss it measures a stream already slowed down. Within
+//! the 2 s wait, a report after the decrease that lost packets over its own interval, with a
+//! queue, corrects the target down to its measure at once (H, a link down from 6 to 2.5 Mbit/s:
+//! the first measure straddles the drop).
+//!
+//! The cap holds until a probe moves it (item 44; item 40's aged out after 60 s, and H then
+//! stayed at 1.6 Mbit/s for the 30 s after its link came back to 6). After 10 s quiet at the
+//! cap (every viewer's RTT within 30 ms of its baseline, NACKs under 2%), a probe: the target
+//! 25% higher, keyframes at the pacer's sustained rate. Two reports quiet since (at least 2 s
+//! after it started): the link has room, the cap is gone and the target climbs as on any clean
+//! link (a cap moved up 25% per probe, a probe every ~13 s, brought H back to 3.5 Mbit/s only
+//! after up to 70 s in the rate simulator). A report with the RTT over 50 ms: back to the
+//! target before the probe at once (not 0.85 of it), what got through recorded as the
+//! capacity, and the next probe after twice the quiet time (10, 20, 40 s at most; a probe that
+//! passed sets it back to 10). Between 30 and 50 ms, or no verdict in 5 s, the probe cannot
+//! pass: it ends the same way, with nothing recorded. In the rate simulator (10 seeds) a probe
+//! that waited for the RTT over 50 ms filled E2's queue for up to 4 s: the RTT of a report
+//! echoes a sender report up to a second old, and the probe sends 1.125 times the link.
 //!
 //! Keyframes pass at the pacer's boost (3 x the target) only while every viewer's RTT is clean
-//! ([`RateController::keyframe_boost`]): an IDR at the boost into a queue that grows loses its
-//! tail and needs another PLI (A, 2026-12-15: the stall from 5.7 to 12.7 s). In the rate
-//! simulator, 10 seeds, 7490a6f's controller lost packets of 38% of its IDRs in A and 54% in
-//! E2, and with this rule alone 13% and 33% (PLIs 49 to 26, 85 to 51); with the rest of item 40
-//! the queue hardly ever fills, and the rule changes little (0-2% against 2-5%).
+//! and no probe is under way ([`RateController::keyframe_boost`]): an IDR at the boost into a
+//! queue that grows loses its tail and needs another PLI (A, 2026-12-15: the stall from 5.7 to
+//! 12.7 s). In the rate simulator, 10 seeds, 7490a6f's controller lost packets of 38% of its
+//! IDRs in A and 54% in E2, and with this rule alone 13% and 33% (PLIs 49 to 26, 85 to 51);
+//! with the rest of item 40 the queue hardly ever fills, and the rule changes little (0-2%
+//! against 2-5%).
 //!
 //! Application-limited: when the stream sends under half the target (1 s peaks) for 3 s in a
 //! row with no viewer congested (a still screen), the target and the climb cap are frozen:
@@ -181,7 +199,7 @@ pub struct Tuning {
     /// ...after a decrease for congestion the climb stops where the target would send this
     /// share of the rate delivered...
     pub capacity_share: f64,
-    /// ...for this long (then it may climb past it, slowly)
+    /// ...for this long (then it may climb past it, slowly), when `probe` is off
     pub capacity_max_age: Duration,
     /// From this share of that cap on (and past it, once it aged), the climb is this share of
     /// the ceiling per second
@@ -192,6 +210,30 @@ pub struct Tuning {
     /// Keyframes pass at the pacer's boost only while every viewer's RTT is clean (a queue that
     /// does not grow)
     pub boost_needs_clean_rtt: bool,
+    /// Within this of its baseline the RTT shows no queue at all (the wait before a probe, a
+    /// probe's pass); over it, with the report losing `nack_clean`, a queue that overflowed
+    pub rtt_quiet: Duration,
+    /// Item 44: a decrease records the capacity only with a queue behind it: the RTT over its
+    /// baseline by more than `rtt_rise_clean`, or by more than `rtt_quiet` with the reports of
+    /// the NACK window losing `nack_clean` or more (false: every decrease for congestion, item
+    /// 40 a)
+    pub capacity_needs_queue: bool,
+    /// Item 44: the capacity cap holds until a probe moves it, instead of aging out after
+    /// `capacity_max_age`
+    pub probe: bool,
+    /// Quiet at the capacity cap (every viewer's RTT within `rtt_quiet`, NACKs under
+    /// `nack_clean`) this long before a probe; doubled after each failed probe up to
+    /// `probe_wait_max`, back to this after one that passed
+    pub probe_wait: Duration,
+    pub probe_wait_max: Duration,
+    /// A probe raises the target by this share
+    pub probe_step: f64,
+    /// It passes with this many reports in a row quiet after it started (and at least
+    /// `probe_min` after), fails on a report with the RTT over `rtt_rise_clean`, and gives up
+    /// after `probe_timeout`
+    pub probe_reports: usize,
+    pub probe_min: Duration,
+    pub probe_timeout: Duration,
 }
 
 impl Default for Tuning {
@@ -235,6 +277,28 @@ impl Default for Tuning {
             slow_increase_per_second: 0.01,
             capacity_episode: Duration::from_secs(5),
             boost_needs_clean_rtt: true,
+            rtt_quiet: Duration::from_millis(30),
+            capacity_needs_queue: true,
+            probe: true,
+            probe_wait: Duration::from_secs(10),
+            probe_wait_max: Duration::from_secs(40),
+            probe_step: 0.25,
+            probe_reports: 2,
+            probe_min: Duration::from_secs(2),
+            probe_timeout: Duration::from_secs(5),
+        }
+    }
+}
+
+impl Tuning {
+    /// The controller as it was at item 42 (bc81132): the capacity memory of item 40 a, every
+    /// decrease for congestion recorded, the cap aging out after 60 s, no probe. For the rate
+    /// simulator's comparisons.
+    pub fn item_42() -> Self {
+        Self {
+            capacity_needs_queue: false,
+            probe: false,
+            ..Self::default()
         }
     }
 }
@@ -391,6 +455,8 @@ struct Viewer {
     last_rtt: Option<Duration>,
     last_jitter: Option<Duration>,
     last_report_loss: Option<f64>,
+    /// The reports of the last 10 s: when, their RTT, the NACKed share then
+    reports: VecDeque<(Duration, Option<Duration>, f64)>,
     /// This silence already cost its one decrease
     silence_decreased: bool,
     /// Silent long enough to be left out of the calculation; whether that was reported; and
@@ -421,6 +487,7 @@ impl Viewer {
             last_rtt: None,
             last_jitter: None,
             last_report_loss: None,
+            reports: VecDeque::new(),
             silence_decreased: false,
             ignored: false,
             ignore_reported: false,
@@ -512,7 +579,50 @@ impl Viewer {
             }
             self.last_jitter = sample.jitter;
             self.last_report_loss = sample.report_loss;
+            self.reports
+                .push_back((sample.at, sample.rtt, self.nack_share()));
+            while self
+                .reports
+                .front()
+                .is_some_and(|&(at, _, _)| sample.at.saturating_sub(at) > REPORTS_KEPT)
+            {
+                self.reports.pop_front();
+            }
         }
+    }
+
+    /// How far the latest RTT is over its baseline (none without both).
+    fn rtt_over_base(&self) -> Option<Duration> {
+        self.last_rtt
+            .zip(self.rtt_base.min())
+            .map(|(rtt, base)| rtt.saturating_sub(base))
+    }
+
+    /// The highest loss of the receiver reports in the NACK window: the browser's own count,
+    /// which a packet that came late (reordered) does not raise.
+    fn window_report_loss(&self) -> f64 {
+        self.recent
+            .iter()
+            .filter_map(|s| s.report_loss)
+            .fold(0.0, f64::max)
+    }
+
+    /// Whether a queue stands behind the latest signals: the RTT over its baseline by more than
+    /// `rtt_rise_clean`, or by more than `rtt_quiet` with the reports losing `nack_clean` (a
+    /// queue that overflowed). Loss with the RTT at its baseline is not the link's capacity (J:
+    /// bursts of loss on a link with room).
+    fn queue_evidence(&self, tuning: &Tuning) -> bool {
+        self.rtt_over_base().is_some_and(|over| {
+            over > tuning.rtt_rise_clean
+                || (over > tuning.rtt_quiet && self.window_report_loss() >= tuning.nack_clean)
+        })
+    }
+
+    /// Quiet: the RTT within `rtt_quiet` of its baseline and NACKs under the clean share.
+    fn quiet(&self, tuning: &Tuning) -> bool {
+        self.rtt_over_base()
+            .is_some_and(|over| over <= tuning.rtt_quiet)
+            && self.nack_share() < tuning.nack_clean
     }
 
     /// Whether the stream without its keyframes sends 5% or more over what got through (the
@@ -685,6 +795,9 @@ impl Viewer {
     }
 }
 
+/// The reports a viewer keeps, for a probe's verdict.
+const REPORTS_KEPT: Duration = Duration::from_secs(10);
+
 /// What the controller did at a tick.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Action {
@@ -703,7 +816,55 @@ pub enum Action {
     },
     /// Application-limited: the target and the climb cap are frozen
     Frozen,
+    /// Raised the target past the capacity cap for a probe
+    Probe,
+    /// A probe failed (or gave up): the target is back where it was before it
+    ProbeEnded,
     Hold,
+}
+
+/// A probe past the capacity cap (item 44): started, passed (the cap moves up), failed.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ProbeEvent {
+    /// After `quiet` at the cap, the target from `from_bps` to `to_bps`
+    Started {
+        from_bps: f64,
+        to_bps: f64,
+        quiet: Duration,
+    },
+    /// Every viewer quiet in its reports since, at `to_bps` (the viewers got `delivered_bps`,
+    /// the lowest of them): the cap is gone, the target climbs from there
+    Passed { to_bps: f64, delivered_bps: f64 },
+    /// `viewer`'s `signal` (none: no verdict in time): back to `back_to_bps`; the capacity
+    /// recorded if a queue showed; the next probe after `next_wait` quiet at the cap
+    Failed {
+        viewer: u32,
+        signal: Option<Signal>,
+        back_to_bps: f64,
+        capacity: Option<CapacityEstimate>,
+        next_wait: Duration,
+    },
+}
+
+/// A probe under way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Probe {
+    started: Duration,
+    from: f64,
+    to: f64,
+}
+
+/// What the viewers' reports since a probe started say.
+enum ProbeVerdict {
+    Continue,
+    Passed {
+        delivered: f64,
+    },
+    Failed {
+        viewer: u32,
+        signal: Option<Signal>,
+        queue: bool,
+    },
 }
 
 /// The start and the end of an application-limited freeze.
@@ -765,6 +926,8 @@ pub enum HoldReason {
     Capacity { cap_bps: f64, estimate_bps: f64 },
     /// This viewer has sent no report with an RTT yet
     NoRtt { viewer: u32 },
+    /// A probe is under way: waiting for the viewers' reports
+    Probing,
 }
 
 impl HoldReason {
@@ -790,6 +953,7 @@ impl HoldReason {
             HoldReason::NoViewers => (8, 0),
             HoldReason::Capacity { .. } => (9, 0),
             HoldReason::NoRtt { .. } => (10, 0),
+            HoldReason::Probing => (11, 0),
         }
     }
 }
@@ -835,6 +999,7 @@ impl std::fmt::Display for HoldReason {
                 kbit(*estimate_bps)
             ),
             HoldReason::NoRtt { viewer } => write!(f, "viewer {viewer}: no RTT yet"),
+            HoldReason::Probing => write!(f, "probing: waiting for the reports"),
         }
     }
 }
@@ -853,6 +1018,8 @@ pub struct Decision {
     pub silence: Option<SilenceEvent>,
     /// Set on the tick a decrease for congestion measured the link (capacity memory)
     pub capacity: Option<CapacityEstimate>,
+    /// Set on the tick a probe starts, passes or fails
+    pub probe: Option<ProbeEvent>,
     /// The target is at the floor or the ceiling
     pub at_limit: bool,
 }
@@ -909,6 +1076,11 @@ pub struct RateController {
     /// Capacity memory: what the link delivered at the last congestion, and when it was
     /// last measured
     capacity: Option<(f64, Duration)>,
+    /// The probe under way, the quiet time the next one waits for, and since when quiet at the
+    /// capacity cap
+    probe: Option<Probe>,
+    probe_wait: Duration,
+    quiet_at_cap_since: Option<Duration>,
 }
 
 impl RateController {
@@ -938,6 +1110,9 @@ impl RateController {
             cap_floor: None,
             last_cap: 0.0,
             capacity: None,
+            probe: None,
+            probe_wait: tuning.probe_wait,
+            quiet_at_cap_since: None,
         }
     }
 
@@ -1025,139 +1200,226 @@ impl RateController {
         let freeze = self.track_freeze(now, elapsed, congested);
         let mut hold = None;
         let mut capacity = None;
-        let action = match worst {
-            Some((viewer, (Condition::Congested, Some(signal)))) => {
-                // Within the wait, a report since the decrease that still lost packets measured
-                // the link after it: if the target still sends over 0.9 of what got through,
-                // it goes there now (a measure, not another blind step: H, a link that dropped
-                // from 6 to 2.5 Mbit/s, measured half before the drop the first time)
-                let correction = if holding {
-                    self.capacity_correction(viewer, now)
-                } else {
-                    None
-                };
-                if let Some(c) = correction {
-                    self.target_bps = c.cap_bps.max(self.floor_bps);
-                    capacity = Some(c);
-                    self.spend_delay(viewer, signal);
-                    self.last_decrease = Some(now);
-                    Action::Decrease { viewer, signal }
-                } else if holding {
-                    hold = Some(HoldReason::WaitingAfterDecrease);
-                    Action::Waiting
-                } else {
-                    // Anchored to what the stream sends only when that says something about
-                    // the link: a still screen's trickle does not
-                    let mut lower = self.target_bps * tuning.decrease_factor;
-                    if let Some(peak) = self.peak_sent(now, tuning.decrease_peak_window, false)
-                        && peak >= self.target_bps * tuning.app_limited_share
-                    {
-                        lower = lower.min(peak * tuning.decrease_factor);
-                    }
-                    // A congestion (not a silence) measured the link: what the viewer got. The
-                    // target goes no higher than what sends 0.9 of it, however far that is
-                    if !matches!(signal, Signal::Silent(_)) {
-                        capacity = self.remember_capacity(viewer, now);
-                    }
-                    if let Some(c) = capacity {
-                        lower = lower.min(c.cap_bps);
-                    }
-                    self.target_bps = lower.max(self.floor_bps);
-                    self.spend_delay(viewer, signal);
-                    self.last_decrease = Some(now);
-                    // Every viewer silent long enough has had its one decrease
-                    for v in self.viewers.values_mut() {
-                        if now.saturating_sub(v.last_feedback) >= tuning.silent_congested {
-                            v.silence_decreased = true;
-                        }
-                    }
-                    Action::Decrease { viewer, signal }
-                }
-            }
-            Some((viewer, (Condition::Uncertain, _))) => {
-                hold = Some(HoldReason::Silent { viewer });
-                Action::Uncertain { viewer }
-            }
-            Some((viewer, (Condition::Unmeasured, _))) => {
-                hold = Some(HoldReason::NoRtt { viewer });
+        let mut probe_event = None;
+        // A probe under way: its verdict comes before anything else (a failure goes back to
+        // where the target was, not 0.85 of the probe)
+        let verdict = self.probe.map(|p| (p, self.probe_verdict(p, now)));
+        let mut action = match verdict {
+            Some((_, ProbeVerdict::Continue)) => {
+                hold = Some(HoldReason::Probing);
                 Action::Hold
             }
-            _ if self.frozen.is_some() => {
-                hold = Some(HoldReason::Frozen);
-                Action::Frozen
-            }
-            // The tick a freeze expires leaves the target where the expiry put it
-            Some((_, (Condition::Clean, _)))
-                if !holding && freeze != Some(FreezeEvent::Expired) =>
-            {
-                let floor_of_cap = self
-                    .cap_floor
-                    .filter(|&(until, _)| now < until)
-                    .map_or(0.0, |(_, cap)| cap);
-                let peak = self.peak_sent(now, tuning.increase_peak_window, true);
-                let cap = peak
-                    .map_or(0.0, |peak| peak * tuning.increase_cap_factor)
-                    .max(f64::from(MIN_INCREASE_CAP_BPS))
-                    .max(self.floor_bps)
-                    .max(floor_of_cap)
-                    .min(self.ceiling_bps);
-                self.last_cap = cap;
-                // Capacity memory: up to the target that sends 0.9 of what the link delivered
-                // (for 60 s), slowly near it and, once it aged, past it
-                let mut per_second = if self.capacity.is_none() && self.last_decrease.is_none() {
-                    tuning.first_increase_per_second
-                } else {
-                    tuning.increase_per_second
-                };
-                let mut capacity_cap = None;
-                if let Some((estimate, at)) = self.capacity {
-                    let limit = self.capacity_cap(estimate);
-                    if self.target_bps >= limit * tuning.capacity_near {
-                        per_second = tuning.slow_increase_per_second;
-                    }
-                    if now.saturating_sub(at) < tuning.capacity_max_age {
-                        capacity_cap = Some((limit, estimate));
-                    }
-                }
-                let step = self.ceiling_bps * per_second * elapsed.as_secs_f64();
-                let limit = capacity_cap.map_or(cap, |(limit, _)| cap.min(limit));
-                let raised = (self.target_bps + step).min(limit);
-                if raised > self.target_bps {
-                    self.target_bps = raised;
-                    Action::Increase
-                } else {
-                    hold = Some(match capacity_cap {
-                        _ if self.target_bps >= self.ceiling_bps => HoldReason::Ceiling,
-                        Some((cap_bps, estimate_bps)) if cap_bps <= cap => HoldReason::Capacity {
-                            cap_bps,
-                            estimate_bps,
-                        },
-                        _ => HoldReason::ClimbCap {
-                            cap_bps: cap,
-                            peak_bps: peak,
-                        },
-                    });
-                    Action::Hold
-                }
-            }
-            Some((_, (Condition::Clean, _))) => {
-                hold = Some(if freeze == Some(FreezeEvent::Expired) {
-                    HoldReason::Expired
-                } else {
-                    HoldReason::AfterDecrease
+            Some((p, ProbeVerdict::Passed { delivered })) => {
+                // The link carries more than the cap said: it no longer holds, and the target
+                // climbs as on any clean link until a congestion with a queue measures it again
+                // (a cap moved 25% at a time, a probe every ~13 s, took up to 70 s to bring H
+                // back from 1.6 to 3.5 Mbit/s)
+                self.capacity = None;
+                self.probe = None;
+                self.probe_wait = tuning.probe_wait;
+                probe_event = Some(ProbeEvent::Passed {
+                    to_bps: p.to,
+                    delivered_bps: delivered,
                 });
                 Action::Hold
             }
-            Some((viewer, (Condition::Neither, Some(signal)))) => {
-                hold = Some(HoldReason::NotClean { viewer, signal });
-                Action::Hold
+            Some((
+                p,
+                ProbeVerdict::Failed {
+                    viewer,
+                    signal,
+                    queue,
+                },
+            )) => {
+                self.target_bps = p.from;
+                capacity = if queue {
+                    self.measure_capacity(viewer, now)
+                } else {
+                    None
+                };
+                self.probe = None;
+                self.probe_wait = (self.probe_wait * 2).min(tuning.probe_wait_max);
+                self.last_decrease = Some(now);
+                if let Some(signal) = signal {
+                    self.spend_delay(viewer, signal);
+                }
+                probe_event = Some(ProbeEvent::Failed {
+                    viewer,
+                    signal,
+                    back_to_bps: p.from,
+                    capacity,
+                    next_wait: self.probe_wait,
+                });
+                Action::ProbeEnded
             }
-            None => {
-                hold = Some(HoldReason::NoViewers);
-                Action::Hold
-            }
-            _ => Action::Hold,
+            None => match worst {
+                Some((viewer, (Condition::Congested, Some(signal)))) => {
+                    // Within the wait, a report since the decrease that still lost packets measured
+                    // the link after it: if the target still sends over 0.9 of what got through,
+                    // it goes there now (a measure, not another blind step: H, a link that dropped
+                    // from 6 to 2.5 Mbit/s, measured half before the drop the first time)
+                    let correction = if holding {
+                        self.capacity_correction(viewer, now)
+                    } else {
+                        None
+                    };
+                    if let Some(c) = correction {
+                        self.target_bps = c.cap_bps.max(self.floor_bps);
+                        capacity = Some(c);
+                        self.spend_delay(viewer, signal);
+                        self.last_decrease = Some(now);
+                        Action::Decrease { viewer, signal }
+                    } else if holding {
+                        hold = Some(HoldReason::WaitingAfterDecrease);
+                        Action::Waiting
+                    } else {
+                        // Anchored to what the stream sends only when that says something about
+                        // the link: a still screen's trickle does not
+                        let mut lower = self.target_bps * tuning.decrease_factor;
+                        if let Some(peak) = self.peak_sent(now, tuning.decrease_peak_window, false)
+                            && peak >= self.target_bps * tuning.app_limited_share
+                        {
+                            lower = lower.min(peak * tuning.decrease_factor);
+                        }
+                        // A congestion (not a silence) measured the link: what the viewer got. The
+                        // target goes no higher than what sends 0.9 of it, however far that is
+                        if !matches!(signal, Signal::Silent(_)) {
+                            capacity = self.remember_capacity(viewer, now);
+                        }
+                        if let Some(c) = capacity {
+                            lower = lower.min(c.cap_bps);
+                        }
+                        self.target_bps = lower.max(self.floor_bps);
+                        self.spend_delay(viewer, signal);
+                        self.last_decrease = Some(now);
+                        // Every viewer silent long enough has had its one decrease
+                        for v in self.viewers.values_mut() {
+                            if now.saturating_sub(v.last_feedback) >= tuning.silent_congested {
+                                v.silence_decreased = true;
+                            }
+                        }
+                        Action::Decrease { viewer, signal }
+                    }
+                }
+                Some((viewer, (Condition::Uncertain, _))) => {
+                    hold = Some(HoldReason::Silent { viewer });
+                    Action::Uncertain { viewer }
+                }
+                Some((viewer, (Condition::Unmeasured, _))) => {
+                    hold = Some(HoldReason::NoRtt { viewer });
+                    Action::Hold
+                }
+                _ if self.frozen.is_some() => {
+                    hold = Some(HoldReason::Frozen);
+                    Action::Frozen
+                }
+                // The tick a freeze expires leaves the target where the expiry put it
+                Some((_, (Condition::Clean, _)))
+                    if !holding && freeze != Some(FreezeEvent::Expired) =>
+                {
+                    let floor_of_cap = self
+                        .cap_floor
+                        .filter(|&(until, _)| now < until)
+                        .map_or(0.0, |(_, cap)| cap);
+                    let peak = self.peak_sent(now, tuning.increase_peak_window, true);
+                    let cap = peak
+                        .map_or(0.0, |peak| peak * tuning.increase_cap_factor)
+                        .max(f64::from(MIN_INCREASE_CAP_BPS))
+                        .max(self.floor_bps)
+                        .max(floor_of_cap)
+                        .min(self.ceiling_bps);
+                    self.last_cap = cap;
+                    // Capacity memory: up to the target that sends 0.9 of what the link delivered
+                    // (for 60 s), slowly near it and, once it aged, past it
+                    let mut per_second = if self.capacity.is_none() && self.last_decrease.is_none()
+                    {
+                        tuning.first_increase_per_second
+                    } else {
+                        tuning.increase_per_second
+                    };
+                    let mut capacity_cap = None;
+                    if let Some((estimate, at)) = self.capacity {
+                        let limit = self.capacity_cap(estimate);
+                        if self.target_bps >= limit * tuning.capacity_near {
+                            per_second = tuning.slow_increase_per_second;
+                        }
+                        // Without probes the cap ages out; with them it holds until one moves it
+                        if tuning.probe || now.saturating_sub(at) < tuning.capacity_max_age {
+                            capacity_cap = Some((limit, estimate));
+                        }
+                    }
+                    let step = self.ceiling_bps * per_second * elapsed.as_secs_f64();
+                    let limit = capacity_cap.map_or(cap, |(limit, _)| cap.min(limit));
+                    let raised = (self.target_bps + step).min(limit);
+                    if raised > self.target_bps {
+                        self.target_bps = raised;
+                        Action::Increase
+                    } else {
+                        hold = Some(match capacity_cap {
+                            _ if self.target_bps >= self.ceiling_bps => HoldReason::Ceiling,
+                            Some((cap_bps, estimate_bps)) if cap_bps <= cap => {
+                                HoldReason::Capacity {
+                                    cap_bps,
+                                    estimate_bps,
+                                }
+                            }
+                            _ => HoldReason::ClimbCap {
+                                cap_bps: cap,
+                                peak_bps: peak,
+                            },
+                        });
+                        Action::Hold
+                    }
+                }
+                Some((_, (Condition::Clean, _))) => {
+                    hold = Some(if freeze == Some(FreezeEvent::Expired) {
+                        HoldReason::Expired
+                    } else {
+                        HoldReason::AfterDecrease
+                    });
+                    Action::Hold
+                }
+                Some((viewer, (Condition::Neither, Some(signal)))) => {
+                    hold = Some(HoldReason::NotClean { viewer, signal });
+                    Action::Hold
+                }
+                None => {
+                    hold = Some(HoldReason::NoViewers);
+                    Action::Hold
+                }
+                _ => Action::Hold,
+            },
         };
+        // Quiet at the capacity cap long enough: a probe past it
+        let at_cap = matches!(hold, Some(HoldReason::Capacity { .. }));
+        let quiet = self
+            .viewers
+            .values()
+            .filter(|v| !v.ignored)
+            .all(|v| v.quiet(&tuning));
+        if tuning.probe && self.probe.is_none() && at_cap && quiet {
+            let since = *self.quiet_at_cap_since.get_or_insert(now);
+            if now.saturating_sub(since) >= self.probe_wait && self.target_bps < self.ceiling_bps {
+                let from = self.target_bps;
+                let to = (from * (1.0 + tuning.probe_step)).min(self.ceiling_bps);
+                self.target_bps = to;
+                self.probe = Some(Probe {
+                    started: now,
+                    from,
+                    to,
+                });
+                self.quiet_at_cap_since = None;
+                probe_event = Some(ProbeEvent::Started {
+                    from_bps: from,
+                    to_bps: to,
+                    quiet: now.saturating_sub(since),
+                });
+                hold = None;
+                action = Action::Probe;
+            }
+        } else {
+            self.quiet_at_cap_since = None;
+        }
         let floor = self.track_floor(now, worst);
         Decision {
             target_bps: self.target_bps(),
@@ -1167,6 +1429,7 @@ impl RateController {
             hold,
             silence,
             capacity,
+            probe: probe_event,
             at_limit: self.target_bps <= self.floor_bps || self.target_bps >= self.ceiling_bps,
         }
     }
@@ -1197,7 +1460,13 @@ impl RateController {
         if !self.tuning.capacity_memory {
             return None;
         }
-        let (delivered, sent_bps, lost) = self.viewers.get(&viewer)?.delivered()?;
+        let v = self.viewers.get(&viewer)?;
+        // Item 44: loss without a queue (bursts on a link with room) says nothing of the
+        // link's capacity: the decrease applies, nothing is recorded, the climb recovers
+        if self.tuning.capacity_needs_queue && !v.queue_evidence(&self.tuning) {
+            return None;
+        }
+        let (delivered, sent_bps, lost) = v.delivered()?;
         let estimate = match self.capacity {
             Some((previous, at))
                 if now.saturating_sub(at) <= self.tuning.capacity_episode
@@ -1227,6 +1496,9 @@ impl RateController {
             return None;
         }
         let v = self.viewers.get(&viewer)?;
+        if self.tuning.capacity_needs_queue && !v.queue_evidence(&self.tuning) {
+            return None;
+        }
         let (delivered, sent_bps, _) = v.delivered_since(Some(since))?;
         let lost = v.last_report_loss.unwrap_or(0.0);
         let cap_bps = self.capacity_cap(delivered);
@@ -1242,10 +1514,123 @@ impl RateController {
         })
     }
 
+    /// A failed probe that showed a queue measured the link: what `viewer` got over the latest
+    /// reports becomes the estimate.
+    fn measure_capacity(&mut self, viewer: u32, now: Duration) -> Option<CapacityEstimate> {
+        if !self.tuning.capacity_memory {
+            return None;
+        }
+        let (delivered, sent_bps, lost) = self.viewers.get(&viewer)?.delivered()?;
+        self.capacity = Some((delivered, now));
+        Some(CapacityEstimate {
+            delivered_bps: delivered,
+            sent_bps,
+            lost,
+            cap_bps: self.capacity_cap(delivered),
+        })
+    }
+
+    /// What the reports since probe `p` started say: a report with the RTT over its baseline
+    /// by more than `rtt_rise_clean`, NACKs at the congested share or a viewer gone silent
+    /// fail it; the last `probe_reports` reports with an RTT of every viewer quiet (RTT within
+    /// `rtt_quiet`, NACKs under the clean share), `probe_min` after the start, pass it; no
+    /// verdict by `probe_timeout`, it gives up.
+    fn probe_verdict(&self, p: Probe, now: Duration) -> ProbeVerdict {
+        let tuning = &self.tuning;
+        let mut ids: Vec<u32> = self
+            .viewers
+            .iter()
+            .filter(|(_, v)| !v.ignored)
+            .map(|(&id, _)| id)
+            .collect();
+        ids.sort_unstable();
+        let mut pending = None;
+        for &id in &ids {
+            let v = &self.viewers[&id];
+            let base = v.rtt_base.min();
+            let since: Vec<(Option<Duration>, f64)> = v
+                .reports
+                .iter()
+                .filter(|&&(at, _, _)| at > p.started)
+                .map(|&(_, rtt, nacks)| (rtt, nacks))
+                .collect();
+            for &(rtt, _) in &since {
+                if let (Some(rtt), Some(base)) = (rtt, base)
+                    && rtt > base + tuning.rtt_quiet
+                {
+                    // Over the clean rise: a queue, measured. Between the quiet and the clean
+                    // rise the probe can no longer pass, and holding it on only fills the queue:
+                    // it ends, with nothing recorded
+                    return ProbeVerdict::Failed {
+                        viewer: id,
+                        signal: Some(Signal::Rtt {
+                            now: rtt,
+                            baseline: base,
+                        }),
+                        queue: rtt > base + tuning.rtt_rise_clean,
+                    };
+                }
+            }
+            let nacks = v.nack_share();
+            if nacks >= tuning.nack_congested {
+                return ProbeVerdict::Failed {
+                    viewer: id,
+                    signal: Some(Signal::Nacks(nacks)),
+                    queue: v.queue_evidence(tuning),
+                };
+            }
+            let silent = now.saturating_sub(v.last_feedback);
+            if silent > tuning.silent_uncertain {
+                return ProbeVerdict::Failed {
+                    viewer: id,
+                    signal: Some(Signal::Silent(silent)),
+                    queue: false,
+                };
+            }
+            let with_rtt: Vec<(Duration, f64)> = since
+                .iter()
+                .filter_map(|&(rtt, nacks)| rtt.map(|r| (r, nacks)))
+                .collect();
+            let passed = with_rtt.len() >= tuning.probe_reports
+                && base.is_some_and(|base| {
+                    with_rtt
+                        .iter()
+                        .rev()
+                        .take(tuning.probe_reports)
+                        .all(|&(rtt, nacks)| {
+                            rtt <= base + tuning.rtt_quiet && nacks < tuning.nack_clean
+                        })
+                });
+            if !passed {
+                pending = pending.or(Some(id));
+            }
+        }
+        let elapsed = now.saturating_sub(p.started);
+        match pending {
+            None if !ids.is_empty() && elapsed >= tuning.probe_min => ProbeVerdict::Passed {
+                delivered: ids
+                    .iter()
+                    .filter_map(|id| self.viewers[id].delivered().map(|(d, _, _)| d))
+                    .reduce(f64::min)
+                    .unwrap_or(p.to),
+            },
+            _ if elapsed >= tuning.probe_timeout => ProbeVerdict::Failed {
+                viewer: pending.or(ids.first().copied()).unwrap_or(0),
+                signal: None,
+                queue: false,
+            },
+            _ => ProbeVerdict::Continue,
+        }
+    }
+
     /// Whether keyframes may pass at the pacer's boost: with `boost_needs_clean_rtt`, only
     /// while every viewer in the calculation has a clean RTT (within 50 ms of its baseline: the
     /// queue is not growing); an IDR at the boost into a growing queue overflows it.
     pub fn keyframe_boost(&self) -> bool {
+        // An IDR at the boost during a probe would land on the queue the probe may be growing
+        if self.probe.is_some() {
+            return false;
+        }
         !self.tuning.boost_needs_clean_rtt
             || self
                 .viewers
@@ -1486,6 +1871,17 @@ impl RateApplier {
                 self.reason = format!("viewer {viewer}: {signal}")
             }
             Action::Increase => self.reason = "the links are clean".to_owned(),
+            Action::Probe => self.reason = "probe past the capacity cap".to_owned(),
+            Action::ProbeEnded => {
+                self.reason = match decision.probe {
+                    Some(ProbeEvent::Failed {
+                        viewer,
+                        signal: Some(signal),
+                        ..
+                    }) => format!("probe failed: viewer {viewer}: {signal}"),
+                    _ => "probe gave up: no verdict in time".to_owned(),
+                }
+            }
             Action::Waiting | Action::Uncertain { .. } | Action::Frozen | Action::Hold => {}
         }
         if decision.freeze == Some(FreezeEvent::Expired) {
@@ -1667,7 +2063,11 @@ mod tests {
     /// A controller at 8 Mbit/s with an 8 Mbit/s ceiling (room above the 1.5 floor for the
     /// capacity numbers), after 5 s of 6 Mbit/s that all got through.
     fn eight_mbit_after_a_clean_6() -> RateController {
-        let mut c = RateController::new(FLOOR_1080P30_BPS, 8_000_000, Tuning::default());
+        eight_mbit_after_a_clean_6_with(Tuning::default())
+    }
+
+    fn eight_mbit_after_a_clean_6_with(tuning: Tuning) -> RateController {
+        let mut c = RateController::new(FLOOR_1080P30_BPS, 8_000_000, tuning);
         c.target_bps = 8_000_000.0;
         let clean = Sample {
             received: Some((625, S)),
@@ -1678,19 +2078,22 @@ mod tests {
     }
 
     /// 6 Mbit/s sent (625 packets of 1 200 bytes), `asked` of them NACKed, `received` got
-    /// through in the second between the reports.
+    /// through in the second between the reports, the RTT 60 ms over its 100 ms baseline (a
+    /// queue: what got through measures the link).
     fn at_6_mbit(asked: u64, received: u64) -> Sample {
         Sample {
             packets_asked: asked,
             received: Some((received, S)),
             report_loss: Some(asked as f64 / 625.0),
+            rtt: Some(160 * MS),
             ..at_rate(6_000_000)
         }
     }
 
     #[test]
     fn test_a_decrease_goes_to_what_sends_0_9_of_what_got_through_and_caps_the_climb() {
-        let mut c = eight_mbit_after_a_clean_6();
+        // Item 40's cap, aging out after 60 s (no probes)
+        let mut c = eight_mbit_after_a_clean_6_with(Tuning::item_42());
         // 10% NACKed, 500 packets got through: 4.8 Mbit/s delivered. The target that sends 0.9
         // of it through the pacer's 1.3 x is 3.32 Mbit/s, under 0.85 x the 6 sent (5.1)
         let d = run(&mut c, 5, [at_6_mbit(63, 500)]);
@@ -1756,6 +2159,179 @@ mod tests {
         run(&mut c, 5, [at_6_mbit(63, 600)]);
         let d = run(&mut c, 6, [at_6_mbit(0, 300)]);
         assert_ne!(d[0].target_bps, cap.round() as u32);
+    }
+
+    #[test]
+    fn test_loss_without_a_queue_lowers_the_rate_but_records_no_capacity() {
+        // J: bursts of loss on a link with room, the RTT at its baseline
+        let mut c = eight_mbit_after_a_clean_6();
+        let burst = Sample {
+            rtt: Some(100 * MS),
+            ..at_6_mbit(63, 560)
+        };
+        let d = run(&mut c, 5, [burst]);
+        assert!(matches!(d[0].action, Action::Decrease { .. }), "{d:?}");
+        assert_eq!(d[0].capacity, None);
+        assert_eq!(d[0].target_bps, 5_100_000);
+        // Clean again: the climb goes on past where a recorded capacity would have stopped it
+        let fits = Sample {
+            received: Some((530, S)),
+            ..at_rate(5_100_000)
+        };
+        let d = run(&mut c, 6, (0..6).map(|_| fits));
+        assert!(
+            d.iter()
+                .all(|d| !matches!(d.hold, Some(HoldReason::Capacity { .. })))
+        );
+        assert!(d[5].target_bps > 5_100_000, "{d:?}");
+    }
+
+    #[test]
+    fn test_nacks_record_the_capacity_with_the_report_losing_and_the_rtt_30_ms_over() {
+        for (rtt, recorded) in [(135, true), (125, false), (155, true)] {
+            let mut c = eight_mbit_after_a_clean_6();
+            let s = Sample {
+                rtt: Some(rtt * MS),
+                ..at_6_mbit(63, 500)
+            };
+            let d = run(&mut c, 5, [s]);
+            assert!(
+                matches!(d[0].action, Action::Decrease { .. }),
+                "{rtt}: {d:?}"
+            );
+            assert_eq!(d[0].capacity.is_some(), recorded, "{rtt}: {d:?}");
+        }
+    }
+
+    /// Capped at 3.32 Mbit/s (0.9 of 4.8 delivered, through the pacer) at t=5, then quiet at
+    /// the cap: 450 packets a second got through, RTT at its 100 ms baseline, no NACK. The
+    /// decisions from t=6 until the first probe starts, and the cap.
+    fn capped_until_a_probe() -> (RateController, Vec<Decision>, f64) {
+        let mut c = eight_mbit_after_a_clean_6();
+        run(&mut c, 5, [at_6_mbit(63, 500)]);
+        let cap = c.target_bps;
+        let mut d = Vec::new();
+        for t in 6..60 {
+            let decision = run(&mut c, t, [quiet_at_cap()])[0];
+            d.push(decision);
+            if decision.action == Action::Probe {
+                return (c, d, cap);
+            }
+        }
+        panic!("no probe: {d:?}");
+    }
+
+    fn quiet_at_cap() -> Sample {
+        Sample {
+            received: Some((450, S)),
+            ..at_rate(4_300_000)
+        }
+    }
+
+    #[test]
+    fn test_ten_s_quiet_at_the_cap_starts_a_probe_25_percent_over_without_the_boost() {
+        let (c, d, cap) = capped_until_a_probe();
+        let first_at_cap = d
+            .iter()
+            .position(|d| matches!(d.hold, Some(HoldReason::Capacity { .. })))
+            .expect("at the cap");
+        let probe = d.len() - 1;
+        assert_eq!(probe - first_at_cap, 10, "{d:?}");
+        let Some(ProbeEvent::Started {
+            from_bps, to_bps, ..
+        }) = d[probe].probe
+        else {
+            panic!("{:?}", d[probe]);
+        };
+        assert_eq!(from_bps, cap);
+        assert!((to_bps - cap * 1.25).abs() < 1.0);
+        assert_eq!(d[probe].target_bps, (cap * 1.25).round() as u32);
+        assert!(!c.keyframe_boost());
+    }
+
+    #[test]
+    fn test_a_probe_quiet_for_two_reports_passes_and_the_target_climbs_past_the_old_cap() {
+        let (mut c, d, cap) = capped_until_a_probe();
+        let t = 6 + d.len() as u32;
+        let probing = Sample {
+            received: Some((560, S)),
+            ..at_rate(5_400_000)
+        };
+        let d = run(&mut c, t, (0..5).map(|_| probing));
+        assert_eq!(d[0].hold, Some(HoldReason::Probing));
+        assert!(
+            matches!(d[1].probe, Some(ProbeEvent::Passed { .. })),
+            "two reports, 2 s: {d:?}"
+        );
+        assert!(c.keyframe_boost());
+        assert_eq!(d[2].action, Action::Increase);
+        assert!(f64::from(d[4].target_bps) > cap * 1.25 + 500_000.0, "{d:?}");
+    }
+
+    #[test]
+    fn test_a_probe_with_the_rtt_over_50_ms_goes_back_records_and_doubles_the_wait() {
+        let (mut c, d, cap) = capped_until_a_probe();
+        let mut t = 6 + d.len() as u32;
+        let queued = Sample {
+            rtt: Some(170 * MS),
+            received: Some((480, S)),
+            ..at_rate(5_400_000)
+        };
+        let mut waits = Vec::new();
+        for _ in 0..3 {
+            let d = run(&mut c, t, [queued])[0];
+            let Some(ProbeEvent::Failed {
+                signal: Some(Signal::Rtt { .. }),
+                back_to_bps,
+                capacity: Some(_),
+                next_wait,
+                ..
+            }) = d.probe
+            else {
+                panic!("{d:?}");
+            };
+            assert_eq!(d.action, Action::ProbeEnded);
+            // Back where it was, not 0.85 of the probe
+            assert_eq!(back_to_bps, cap);
+            assert_eq!(d.target_bps, cap.round() as u32);
+            waits.push(next_wait);
+            // Quiet at the cap until the next probe
+            t += 1;
+            let start = t;
+            loop {
+                let d = run(&mut c, t, [quiet_at_cap()])[0];
+                t += 1;
+                if d.action == Action::Probe {
+                    assert!(S * (t - start) >= next_wait, "{t} {start} {next_wait:?}");
+                    break;
+                }
+                assert!(t < start + 60, "no probe");
+            }
+        }
+        assert_eq!(waits, [20 * S, 40 * S, 40 * S]);
+    }
+
+    #[test]
+    fn test_a_probe_with_the_rtt_30_to_50_ms_over_ends_without_a_measure() {
+        let (mut c, d, cap) = capped_until_a_probe();
+        let t = 6 + d.len() as u32;
+        let rising = Sample {
+            rtt: Some(140 * MS),
+            ..at_rate(5_400_000)
+        };
+        let d = run(&mut c, t, [rising])[0];
+        assert!(
+            matches!(
+                d.probe,
+                Some(ProbeEvent::Failed {
+                    capacity: None,
+                    next_wait,
+                    ..
+                }) if next_wait == 20 * S
+            ),
+            "{d:?}"
+        );
+        assert_eq!(d.target_bps, cap.round() as u32);
     }
 
     #[test]
@@ -2771,6 +3347,7 @@ mod tests {
             hold: None,
             silence: None,
             capacity: None,
+            probe: None,
             at_limit: false,
         }
     }

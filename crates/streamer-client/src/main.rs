@@ -748,6 +748,46 @@ impl Adaptation {
                 c.cap_bps / 1000.0
             );
         }
+        match decision.probe {
+            Some(rate_adapt::ProbeEvent::Started {
+                from_bps,
+                to_bps,
+                quiet,
+            }) => println!(
+                "rate: probe: {:.0} -> {:.0} kbit/s, after {:.0} s quiet at the capacity cap",
+                from_bps / 1000.0,
+                to_bps / 1000.0,
+                quiet.as_secs_f64()
+            ),
+            Some(rate_adapt::ProbeEvent::Passed {
+                to_bps,
+                delivered_bps,
+            }) => println!(
+                "rate: probe passed at {:.0} kbit/s (viewers got {:.0}): the capacity cap is \
+                 gone, climbing",
+                to_bps / 1000.0,
+                delivered_bps / 1000.0
+            ),
+            Some(rate_adapt::ProbeEvent::Failed {
+                viewer,
+                signal,
+                back_to_bps,
+                capacity,
+                next_wait,
+            }) => println!(
+                "rate: probe failed (viewer {viewer}: {}): back to {:.0} kbit/s{}; the next \
+                 after {:.0} s quiet at the cap",
+                signal.map_or("no verdict in time".to_owned(), |s| s.to_string()),
+                back_to_bps / 1000.0,
+                if capacity.is_some() {
+                    ", capacity measured"
+                } else {
+                    ""
+                },
+                next_wait.as_secs_f64()
+            ),
+            None => {}
+        }
         match decision.silence {
             Some(rate_adapt::SilenceEvent::Ignored { viewer }) => {
                 println!("rate: viewer {viewer} silent, ignored")

@@ -7,7 +7,13 @@
 //!   cargo run --release -p streamer-client --example rate-sim -- --trace A    # second by second
 //!   cargo run --release -p streamer-client --example rate-sim -- --compare A <results dir>
 //!
-//! `--trace` and `--compare` run this build's controller, or 7490a6f's with `--before`.
+//! The table puts three controllers side by side: 7490a6f's (the "before" of the netem runs),
+//! `prev` (this build's as at the previous item, `Tuning::item_42`) and `now` (this build's);
+//! then the links without a rate limit, item 44's criteria, and every scenario and seed where
+//! `now` is worse than `prev`. `--per-seed` adds a row per seed.
+//!
+//! `--trace` and `--compare` run this build's controller, `prev` with `--prev`, or 7490a6f's
+//! with `--before`.
 //! `--ideal-ticks` puts the controller's ticks exactly 1 s apart (items 39-40); by default
 //! they are 20 ms early or late at most, as the serve loop's are on average. `--j-bad X`
 //! runs J with X (0..1) lost in the Gilbert-Elliott bad state instead of 0.7. With more than
@@ -46,18 +52,31 @@ fn main() {
     } else {
         Model::default()
     };
-    let before = args.iter().any(|a| a == "--before");
-    let tuning = Tuning {
-        boost_needs_clean_rtt: !args.iter().any(|a| a == "--boost-always"),
-        ..Tuning::default()
+    let ctl = if args.iter().any(|a| a == "--before") {
+        Ctl::Frozen
+    } else if args.iter().any(|a| a == "--prev") {
+        Ctl::Prev
+    } else {
+        Ctl::Now
     };
     if let Some(name) = value("--trace") {
         let scenario = scenario(&name);
-        let outcome = simulate(&scenario, &model, seed, before, tuning);
+        let outcome = simulate(&scenario, &model, seed, ctl);
         print_trace(&outcome);
         print_nacks(&outcome);
-        let label = if before { "before" } else { "after" };
-        print_table(&[(summary(&scenario, &outcome, &model), seed, label)]);
+        let s = summary(&scenario, &outcome, &model);
+        let stalls: Vec<String> = s
+            .stall_list
+            .iter()
+            .map(|(at, l)| format!("{:.1} s for {:.1} s", at.as_secs_f64(), l.as_secs_f64()))
+            .collect();
+        let stalls = if stalls.is_empty() {
+            "none".to_owned()
+        } else {
+            stalls.join(", ")
+        };
+        println!("stalls of 1 s or more: {stalls}");
+        print_table(&[(s, seed, ctl.label())]);
         return;
     }
     if let Some(name) = value("--compare") {
@@ -67,7 +86,7 @@ fn main() {
             .and_then(|i| args.get(i + 2))
             .expect("--compare SCENARIO <results dir>");
         let scenario = scenario(&name);
-        let outcome = simulate(&scenario, &model, seed, before, tuning);
+        let outcome = simulate(&scenario, &model, seed, ctl);
         compare(&scenario, &outcome, &model, std::path::Path::new(dir));
         print_nacks(&outcome);
         return;
@@ -80,19 +99,194 @@ fn main() {
             Some(bad) if scenario.name == "J" => Scenario::j(bad),
             _ => scenario,
         };
-        for (label, before) in [("before", true), ("after", false)] {
+        for ctl in [Ctl::Frozen, Ctl::Prev, Ctl::Now] {
             for seed in 1..=seeds {
-                let outcome = simulate(&scenario, &model, seed, before, tuning);
-                rows.push((summary(&scenario, &outcome, &model), seed, label));
+                let outcome = simulate(&scenario, &model, seed, ctl);
+                rows.push((summary(&scenario, &outcome, &model), seed, ctl.label()));
             }
         }
     }
-    print_table(&rows);
-    if seeds > 1 {
+    if args.iter().any(|a| a == "--per-seed") || seeds == 1 {
+        print_table(&rows);
         println!();
-        print_aggregate(&rows, seeds);
-        println!();
-        print_links(&rows, seeds);
+    }
+    print_aggregate(&rows, seeds);
+    println!();
+    print_links(&rows, seeds);
+    println!();
+    print_criteria(&rows);
+    println!();
+    print_worse(&rows);
+}
+
+/// Which controller: 7490a6f's (frozen), or this build's as at the previous item
+/// (`Tuning::item_42`) or now (the default tuning).
+#[derive(Debug, Clone, Copy)]
+enum Ctl {
+    Frozen,
+    Prev,
+    Now,
+}
+
+impl Ctl {
+    fn label(self) -> &'static str {
+        match self {
+            Ctl::Frozen => "7490a6f",
+            Ctl::Prev => "prev",
+            Ctl::Now => "now",
+        }
+    }
+
+    /// This build's tuning for it (`--boost-always`: keyframes at the boost whatever the RTT).
+    fn tuning(self) -> Tuning {
+        let tuning = match self {
+            Ctl::Prev => Tuning::item_42(),
+            _ => Tuning::default(),
+        };
+        Tuning {
+            boost_needs_clean_rtt: !std::env::args().any(|a| a == "--boost-always"),
+            ..tuning
+        }
+    }
+}
+
+/// Item 44's criteria, over every seed, `prev` and `now` (the stall one against 7490a6f's
+/// seed by seed): from 20 s on the queue over 80% at most 2% of the time; under 1% of the
+/// bytes dropped; stalls at most 7490a6f's + 1 s; at most one failed probe in 15 s; H back to
+/// 3.5 Mbit/s within 60 s of the link's return; J never at the floor 20 s after a decrease.
+fn print_criteria(rows: &[(Summary, u64, &str)]) {
+    println!(
+        "item 44 criteria, worst over the seeds (scenarios A E2 C F H I1 I2 J)\n\
+         ctl  | q>80%>20 share | drop% | stall over 7490a6f's +1 s | failed probes /15 s | H \
+         recovery s, seed by seed | J at floor s"
+    );
+    let scenarios = ["A", "E2", "C", "F", "H", "I1", "I2", "J"];
+    for label in ["prev", "now"] {
+        let mine: Vec<&(Summary, u64, &str)> = rows
+            .iter()
+            .filter(|(s, _, l)| *l == label && scenarios.contains(&s.scenario))
+            .collect();
+        let queue_share = mine
+            .iter()
+            .map(|(s, _, _)| {
+                let after_20 = s.duration.saturating_sub(Duration::from_secs(20));
+                s.queue_over_80_after_20.as_secs_f64() / after_20.as_secs_f64().max(1.0)
+            })
+            .fold(0.0, f64::max);
+        let (drop_worst, drop_at) = mine
+            .iter()
+            .map(|(s, seed, _)| (s.dropped_share, format!("{} {seed}", s.scenario)))
+            .fold((0.0, String::new()), |a, b| if b.0 > a.0 { b } else { a });
+        let stall_over: Vec<String> = mine
+            .iter()
+            .filter_map(|(s, seed, _)| {
+                let frozen = rows.iter().find(|(f, fs, fl)| {
+                    *fl == "7490a6f" && f.scenario == s.scenario && fs == seed
+                })?;
+                let excess = s.stall_time.as_secs_f64() - frozen.0.stall_time.as_secs_f64();
+                (excess > 1.0).then(|| format!("{} {seed} +{excess:.1}", s.scenario))
+            })
+            .collect();
+        let failures = mine
+            .iter()
+            .map(|(s, _, _)| s.probe_failures_in_15_s)
+            .max()
+            .unwrap_or(0);
+        let recovery: Vec<Option<Duration>> = mine
+            .iter()
+            .filter(|(s, _, _)| s.scenario == "H")
+            .map(|(s, _, _)| s.recovery)
+            .collect();
+        let recovery = recovery
+            .iter()
+            .map(|r| r.map_or("-".to_owned(), |d| format!("{:.0}", d.as_secs_f64())))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let j_floor = mine
+            .iter()
+            .filter(|(s, _, _)| s.scenario == "J")
+            .map(|(s, _, _)| s.floor_after_decrease.as_secs_f64())
+            .fold(0.0, f64::max);
+        println!(
+            "{label:<4} | {:>13.1}% | {:>5.2} ({drop_at}) | {} | {:>19} | {:>10} | {:>4.1}",
+            queue_share * 100.0,
+            drop_worst * 100.0,
+            if stall_over.is_empty() {
+                "none".to_owned()
+            } else {
+                stall_over.join(", ")
+            },
+            failures,
+            recovery,
+            j_floor,
+        );
+    }
+}
+
+/// Every scenario and seed where `now` is worse than `prev` (tolerances: drop +0.05 points,
+/// stalls +0.5 s, goodput from 20 s -2%, queue over 80% from 20 s +0.5 s, PLI +0.5/min, fps
+/// -0.5, decreases +1).
+fn print_worse(rows: &[(Summary, u64, &str)]) {
+    println!("now worse than prev, scenario by scenario and seed by seed:");
+    let mut any = false;
+    for (s, seed, label) in rows {
+        if *label != "now" {
+            continue;
+        }
+        let Some((p, _, _)) = rows
+            .iter()
+            .find(|(p, ps, pl)| *pl == "prev" && p.scenario == s.scenario && ps == seed)
+        else {
+            continue;
+        };
+        let mut worse = Vec::new();
+        if s.dropped_share > p.dropped_share + 0.0005 {
+            worse.push(format!(
+                "drop {:.2} -> {:.2}%",
+                p.dropped_share * 100.0,
+                s.dropped_share * 100.0
+            ));
+        }
+        if s.stall_time > p.stall_time + Duration::from_millis(500) {
+            worse.push(format!(
+                "stalls {:.1} -> {:.1} s",
+                p.stall_time.as_secs_f64(),
+                s.stall_time.as_secs_f64()
+            ));
+        }
+        if s.goodput_after_20 < p.goodput_after_20 * 0.98 {
+            worse.push(format!(
+                "goodput>20 {:.0} -> {:.0} kbit/s",
+                p.goodput_after_20 / 1000.0,
+                s.goodput_after_20 / 1000.0
+            ));
+        }
+        if s.queue_over_80_after_20 > p.queue_over_80_after_20 + Duration::from_millis(500) {
+            worse.push(format!(
+                "q>80%>20 {:.1} -> {:.1} s",
+                p.queue_over_80_after_20.as_secs_f64(),
+                s.queue_over_80_after_20.as_secs_f64()
+            ));
+        }
+        if s.plis_per_minute > p.plis_per_minute + 0.5 {
+            worse.push(format!(
+                "PLI {:.1} -> {:.1}/min",
+                p.plis_per_minute, s.plis_per_minute
+            ));
+        }
+        if s.fps < p.fps - 0.5 {
+            worse.push(format!("fps {:.1} -> {:.1}", p.fps, s.fps));
+        }
+        if s.decreases > p.decreases + 1 {
+            worse.push(format!("decreases {} -> {}", p.decreases, s.decreases));
+        }
+        if !worse.is_empty() {
+            any = true;
+            println!("  {} seed {seed}: {}", s.scenario, worse.join("; "));
+        }
+    }
+    if !any {
+        println!("  none");
     }
 }
 
@@ -101,7 +295,7 @@ fn main() {
 fn print_links(rows: &[(Summary, u64, &str)], seeds: u64) {
     println!(
         "links without a rate limit, over {seeds} seeds: worst (mean)\n\
-         scen ctl    | decr  rev(max) | decreases by signal (all seeds) | w/o NACK>=2% x2 | RTT \
+         scen ctl     | decr  rev(max) | decreases by signal (all seeds) | w/o NACK>=2% x2 | RTT \
          spread ms | NACK% run, 2 s max | drop% | stall s | goodput>20 kbit/s | target>20 | fps"
     );
     let mut keys: Vec<(&str, &str)> = rows
@@ -137,8 +331,9 @@ fn print_links(rows: &[(Summary, u64, &str)], seeds: u64) {
                 .join(", ")
         };
         println!(
-            "{:<4} {:<6} | {:>4.1} {:>4.0}     | {:<31} | {:>15.0} | {:>6.0} ({:>3.0}) | {:>5.2} \
-             {:>5.2} ({:>4.1}) | {:>5.2} | {:>3.1} ({:>3.1}) | {:>8.0} ({:>5.0}) | {:>4}-{:<4} | {:>4.1}",
+            "{:<4} {:<7} | {:>4.1} {:>4.0}     | {:<31} | {:>15.0} | {:>6.0} ({:>3.0}) | {:>5.2} \
+             {:>5.2} ({:>4.1}) | {:>5.2} | {:>3.1} ({:>3.1}) | {:>8.0} ({:>5.0}) | {:>4}-{:<4} \
+             | {:>4.1}",
             scenario,
             label,
             mean(&|s| s.decreases as f64),
@@ -167,7 +362,7 @@ fn print_links(rows: &[(Summary, u64, &str)], seeds: u64) {
 fn print_aggregate(rows: &[(Summary, u64, &str)], seeds: u64) {
     println!(
         "over {seeds} seeds: worst (mean)\n\
-         scen ctl    | decr  rev(max) | target>20 kbit/s | ceiling s | q>80%>20 s | drop% all \
+         scen ctl     | decr  rev(max) | target>20 kbit/s | ceiling s | q>80%>20 s | drop% all \
          >20 | deliv>20 | stall s  after | PLI/min |  fps | H overflow s | gap min, climb max s"
     );
     let mut keys: Vec<(&str, &str)> = rows.iter().map(|(s, _, l)| (s.scenario, *l)).collect();
@@ -199,7 +394,7 @@ fn print_aggregate(rows: &[(Summary, u64, &str)], seeds: u64) {
                 .map_or("-".to_owned(), |d| format!("{:.2}", d.as_secs_f64())),
         );
         println!(
-            "{:<4} {:<6} | {:>4.1} {:>4.0}     | {:>7}-{:<7}  | {:>9} | {:>9.1} | {:>4.2} {:>4.2} \
+            "{:<4} {:<7} | {:>4.1} {:>4.0}     | {:>7}-{:<7}  | {:>9} | {:>9.1} | {:>4.2} {:>4.2} \
              | {:>8.0} | {:>5.1} {:>6.1} | {:>7.1} | {:>4.1} | {:>12} | {}",
             scenario,
             label,
@@ -239,20 +434,12 @@ fn scenario(name: &str) -> Scenario {
 }
 
 /// `before`: the controller of 7490a6f; else this build's, with `tuning`.
-fn simulate(
-    scenario: &Scenario,
-    model: &Model,
-    seed: u64,
-    before: bool,
-    tuning: Tuning,
-) -> Outcome {
+fn simulate(scenario: &Scenario, model: &Model, seed: u64, ctl: Ctl) -> Outcome {
     let gate = std::env::args().any(|a| a == "--boost-gate");
-    let mut control: Box<dyn Control> = if before && gate {
-        Box::new(Baseline7490a6f::new(model.ceiling_bps).with_boost_gate())
-    } else if before {
-        Box::new(Baseline7490a6f::new(model.ceiling_bps))
-    } else {
-        Box::new(Current::new(model.ceiling_bps, tuning))
+    let mut control: Box<dyn Control> = match ctl {
+        Ctl::Frozen if gate => Box::new(Baseline7490a6f::new(model.ceiling_bps).with_boost_gate()),
+        Ctl::Frozen => Box::new(Baseline7490a6f::new(model.ceiling_bps)),
+        Ctl::Prev | Ctl::Now => Box::new(Current::new(model.ceiling_bps, ctl.tuning())),
     };
     rate_sim::run(
         scenario,
@@ -277,13 +464,13 @@ fn secs(d: Option<Duration>) -> String {
 
 fn print_table(rows: &[(Summary, u64, &str)]) {
     println!(
-        "scen ctl    seed | decr rev decr>20 | target>20 kbit/s | settled ceiling | q>80%>20 \
+        "scen ctl     seed | decr rev decr>20 | target>20 kbit/s | settled ceiling | q>80%>20 \
          drop% drop%>20 | deliv>20 | stalls stall_s after_adapt | PLI/min  fps | RTT low/high \
          | H overflow"
     );
     for (s, seed, label) in rows {
         println!(
-            "{:<4} {:<6} {:>4} | {:>4} {:>3} {:>7} | {:>7}-{:<7} | {:>7} {:>7} | {:>7.1}s {:>5.2} \
+            "{:<4} {:<7} {:>4} | {:>4} {:>3} {:>7} | {:>7}-{:<7} | {:>7} {:>7} | {:>7.1}s {:>5.2} \
              {:>7.2} | {:>8} | {:>6} {:>7.1} {:>11.1} | {:>7.1} {:>4.1} | {:>4}/{:<4} | {}",
             s.scenario,
             label,
