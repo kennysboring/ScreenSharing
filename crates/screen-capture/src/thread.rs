@@ -72,8 +72,9 @@ pub enum Command {
     /// A session asks for an IDR (it just subscribed, its browser sent a PLI/FIR, or it fell
     /// behind)
     Keyframe(IdrReason),
-    /// A new rate (same mode), carried by the next frame without an IDR
-    SetRate(RateControl),
+    /// A new rate (same mode), carried by the next frame without an IDR, with a QP ceiling
+    /// other than the usual one if given (the capture probe's measurements)
+    SetRate(RateControl, Option<u32>),
     /// A viewer is joining while nobody receives: encode once and discard it, so the ~110 ms
     /// an encode costs after ~1 s idle is paid now and not on the viewer's first frame
     WarmUp,
@@ -99,7 +100,12 @@ impl CaptureControl {
 
     /// Changes the encoder's rate while it runs (the mode stays the one it opened with).
     pub fn set_rate(&self, rate_control: RateControl) {
-        let _ = self.0.send(Command::SetRate(rate_control));
+        let _ = self.0.send(Command::SetRate(rate_control, None));
+    }
+
+    /// [`Self::set_rate`] with a QP ceiling other than the usual one (`None`: the usual one).
+    pub fn set_rate_with_max_qp(&self, rate_control: RateControl, max_qp: Option<u32>) {
+        let _ = self.0.send(Command::SetRate(rate_control, max_qp));
     }
 
     pub fn warm_up(&self) {
@@ -114,6 +120,8 @@ pub struct EncodeOptions {
     pub gop_frames: u32,
     pub min_forced_idr_interval: Duration,
     pub rate_control: RateControl,
+    /// A QP ceiling other than the usual one (see `vaapi_encoder::vaapi::Config`)
+    pub max_qp: Option<u32>,
     /// Encode on a kernel that is not accepted (see `vaapi_encoder::vaapi::Config`)
     pub allow_unsafe_kernel: bool,
     /// Whether anyone receives the frames; without receivers nothing is encoded
@@ -722,6 +730,7 @@ impl State {
                     // What the VPP writes
                     bt709_vui: true,
                     rate_control: o.rate_control,
+                    max_qp: o.max_qp,
                     allow_unsafe_kernel: o.allow_unsafe_kernel,
                 })
                 .map_err(|e| format!("opening the encoder: {e}"))?;
@@ -891,19 +900,21 @@ impl State {
     /// frame is an IDR, so no P-frame refers to the discarded one; once a receiver is seen
     /// that would no longer hold, so a late request is skipped. Not counted in the encode
     /// statistics.
-    /// A new rate for the running encoder and for any it reopens (after a format change).
-    fn set_rate(&mut self, rate_control: RateControl) {
+    /// A new rate (and QP ceiling) for the running encoder and for any it reopens (after a
+    /// format change).
+    fn set_rate(&mut self, rate_control: RateControl, max_qp: Option<u32>) {
         let State {
             encoding, picture, ..
         } = self;
         if let Some(encoding) = encoding {
             encoding.options.rate_control = rate_control;
+            encoding.options.max_qp = max_qp;
         }
         if let Some(Picture {
             target: Target::Encoder(encoder),
             ..
         }) = picture
-            && let Err(e) = encoder.set_rate_control(rate_control)
+            && let Err(e) = encoder.set_rate_control_with_max_qp(rate_control, max_qp)
         {
             eprintln!("capture: new rate refused: {e}");
         }
@@ -1833,7 +1844,7 @@ fn run(
                     }
                 }
                 Command::WarmUp => st.warm_up(),
-                Command::SetRate(rate_control) => st.set_rate(rate_control),
+                Command::SetRate(rate_control, max_qp) => st.set_rate(rate_control, max_qp),
             }
         }
     });

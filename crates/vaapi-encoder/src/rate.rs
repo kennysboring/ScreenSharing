@@ -31,6 +31,18 @@ pub const VBV: Duration = Duration::from_millis(500);
 /// CQP mode used.
 pub const MIN_QP: u32 = 26;
 pub const MAX_QP: u32 = 42;
+/// The highest QP H.264 has.
+pub const H264_MAX_QP: u32 = 51;
+
+/// A QP ceiling other than [`MAX_QP`] (the capture probe's measurements: whether the firmware
+/// keeps to a new one while it runs, and what each costs): from [`MIN_QP`] to [`H264_MAX_QP`].
+pub fn validate_max_qp(max_qp: u32) -> Result<(), Error> {
+    if (MIN_QP..=H264_MAX_QP).contains(&max_qp) {
+        Ok(())
+    } else {
+        Err(format!("max QP {max_qp} is outside {MIN_QP}..={H264_MAX_QP}").into())
+    }
+}
 /// VBR target as a percentage of the peak.
 pub const VBR_TARGET_PERCENT: u32 = 70;
 
@@ -71,6 +83,16 @@ pub struct RcParams {
     pub initial_fullness_bits: u32,
     /// FrameRate: frames per second (denominator 1)
     pub framerate: u32,
+}
+
+impl RcParams {
+    /// The same with `max_qp` as the QP ceiling instead, if given.
+    pub fn with_max_qp(self, max_qp: Option<u32>) -> Self {
+        Self {
+            max_qp: max_qp.unwrap_or(self.max_qp),
+            ..self
+        }
+    }
 }
 
 impl RateControl {
@@ -234,6 +256,32 @@ pub fn is_filler(nal: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_qp_ceiling_other_than_42() {
+        assert!(validate_max_qp(26).is_ok());
+        assert!(validate_max_qp(51).is_ok());
+        assert!(validate_max_qp(25).is_err());
+        assert!(validate_max_qp(52).is_err());
+        let p = RateControl::Vbr {
+            peak_bits_per_second: 2_000_000,
+        }
+        .params(30)
+        .expect("a bit rate mode");
+        assert_eq!(p.max_qp, MAX_QP);
+        assert_eq!(p.with_max_qp(None), p);
+        let capped = p.with_max_qp(Some(46));
+        assert_eq!(capped.max_qp, 46);
+        assert_eq!(
+            RcParams {
+                max_qp: MAX_QP,
+                ..capped
+            },
+            p
+        );
+        // A new ceiling alone is not a new target: Mesa keeps it (see `reaches_firmware`)
+        assert!(!reaches_firmware(&p, &capped));
+    }
 
     #[test]
     fn test_with_peak_keeps_the_mode() {

@@ -4,8 +4,8 @@
 //! cargo run --release -p screen-capture --features capture --example capture-probe -- \
 //!     [--seconds N] [--dump-frame /path/outside/git/frame.png] [--forget-screen] \
 //!     [--encode /path/outside/git/out.h264 [--viewer FROM-TO] [--join-lead MS]
-//!      [--rate-control cqp|cbr|vbr] [--bitrate BPS]
-//!      [--rate-steps BPS[,BPS...] [--step-seconds N]]]
+//!      [--rate-control cqp|cbr|vbr] [--bitrate BPS] [--max-qp QP]
+//!      [--rate-steps BPS[/QP][,BPS[/QP]...] [--step-seconds N]]]
 //!
 //! Every mode but `--verify-h264` opens the portal and uses the GPU (the VPP; `--encode` and
 //! `--idle-sweep` also the VCE): it refuses on a kernel that is not accepted or without
@@ -22,11 +22,17 @@
 //! picks the mode (default cqp); `--bitrate` is the CBR rate or the VBR peak (default 4000000).
 //! `--rate-steps` (CBR or VBR) sets each rate in turn while the viewer watches, N seconds apart
 //! (default 5) from its subscription, as the streamer's rate controller does: the next frame
-//! carries it, without an IDR (rates as `4000000`, `4000k` or `4M`).
+//! carries it, without an IDR (rates as `4000000`, `4000k` or `4M`). `--max-qp` (CBR or VBR)
+//! opens the encoder with that QP ceiling instead of 42, and `/QP` after a step's rate sets
+//! one with the step (a step without it goes back to 42); 26 to 51. Mesa hands the firmware a
+//! new config only when the target changes, the QP ceiling with it: a step that keeps the rate
+//! and changes only the ceiling is reported as staying in Mesa (`--sequence qp` of
+//! ~/screensharing-netem/probe-rate-steps.sh measures whether the firmware follows).
 //! The diagnostics build ends with the frame sizes, the rates and a VBV check; then, for the
 //! start (the viewer's IDR until the first step) and for each rate step: kbit/s, frames and
-//! average QP in each whole second, what the misc buffers carry (peak, Mesa's target, QP range,
-//! VBV) and whether Mesa hands them to the firmware (only when the target changes, see
+//! average QP in each whole second, its QP average and highest and P-frame sizes, what the misc
+//! buffers carry (peak, Mesa's target, QP range, VBV) and whether Mesa hands them to the
+//! firmware (only when the target changes, see
 //! `vaapi_encoder::rate::reaches_firmware`); for each step also the frames until it showed, the
 //! largest 0.5 s in its first second against the new VBV, and the IDRs off the GOP grid (a step
 //! must cause none). It also says where Mesa's rate control GOP restarts (960 pictures with
@@ -91,8 +97,12 @@ struct Args {
     viewer: (Duration, Duration),
     join_lead: Duration,
     rate_control: RateControl,
-    /// Rates set one after the other while the viewer watches, `step_every` apart
+    /// The QP ceiling the encoder opens with, if not the usual one
+    max_qp: Option<u32>,
+    /// Rates set one after the other while the viewer watches, `step_every` apart, and the QP
+    /// ceiling each sets with it (`None`: the usual one)
     rate_steps: Vec<u32>,
+    step_max_qp: Vec<Option<u32>>,
     step_every: Duration,
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     check_pattern: Option<PathBuf>,
@@ -141,7 +151,9 @@ fn parse_args(command_line: impl IntoIterator<Item = String>) -> Result<Args, St
         viewer: (Duration::from_secs(3), Duration::from_secs(20)),
         join_lead: Duration::from_millis(500),
         rate_control: RateControl::Cqp,
+        max_qp: None,
         rate_steps: Vec::new(),
+        step_max_qp: Vec::new(),
         step_every: Duration::from_secs(5),
         check_pattern: None,
         verify_h264: None,
@@ -228,7 +240,14 @@ fn parse_args(command_line: impl IntoIterator<Item = String>) -> Result<Args, St
             }
             "--rate-steps" => {
                 let list = it.next().ok_or("--rate-steps needs rates")?;
-                args.rate_steps = list.split(',').map(parse_rate).collect::<Result<_, _>>()?;
+                let steps = list
+                    .split(',')
+                    .map(parse_step)
+                    .collect::<Result<Vec<_>, _>>()?;
+                (args.rate_steps, args.step_max_qp) = steps.into_iter().unzip();
+            }
+            "--max-qp" => {
+                args.max_qp = Some(parse_max_qp(&it.next().ok_or("--max-qp needs a QP")?)?);
             }
             "--step-seconds" => {
                 args.step_every = Duration::from_secs(positive(it.next(), "--step-seconds")?);
@@ -275,6 +294,14 @@ fn parse_args(command_line: impl IntoIterator<Item = String>) -> Result<Args, St
             + Duration::from_secs(2))
         .as_secs();
     }
+    if args.max_qp.is_some() {
+        if args.encode.is_none() {
+            return Err("--max-qp needs --encode".to_owned());
+        }
+        if args.rate_control.params(MAX_FPS).is_none() {
+            return Err("--max-qp needs --rate-control cbr or vbr".to_owned());
+        }
+    }
     if !args.rate_steps.is_empty() {
         if args.encode.is_none() {
             return Err("--rate-steps needs --encode".to_owned());
@@ -298,6 +325,23 @@ fn parse_args(command_line: impl IntoIterator<Item = String>) -> Result<Args, St
         }
     }
     Ok(args)
+}
+
+/// A rate step: `BPS` or `BPS/QP` (with a QP ceiling).
+fn parse_step(text: &str) -> Result<(u32, Option<u32>), String> {
+    match text.split_once('/') {
+        None => Ok((parse_rate(text)?, None)),
+        Some((rate, qp)) => Ok((parse_rate(rate)?, Some(parse_max_qp(qp)?))),
+    }
+}
+
+/// A QP ceiling, within what `vaapi_encoder::rate::validate_max_qp` accepts.
+fn parse_max_qp(text: &str) -> Result<u32, String> {
+    let qp = text
+        .parse::<u32>()
+        .map_err(|_| format!("{text:?}: a QP ceiling is a number, 26 to 51"))?;
+    vaapi_encoder::rate::validate_max_qp(qp).map_err(|e| e.to_string())?;
+    Ok(qp)
 }
 
 /// `4000000`, `4000k` or `4M` bits per second.
@@ -499,8 +543,10 @@ fn describe_run(args: &Args) -> String {
     if args.encode.is_some() {
         let (from, to) = args.viewer;
         what += &format!(
-            ", encode on the VCE ({:?}) for a viewer from {} to {} s",
+            ", encode on the VCE ({:?}{}) for a viewer from {} to {} s",
             args.rate_control,
+            args.max_qp
+                .map_or(String::new(), |qp| format!(", QP ceiling {qp}")),
             from.as_secs(),
             to.as_secs()
         );
@@ -508,7 +554,11 @@ fn describe_run(args: &Args) -> String {
             let steps: Vec<String> = args
                 .rate_steps
                 .iter()
-                .map(|b| format!("{}k", b / 1000))
+                .zip(&args.step_max_qp)
+                .map(|(b, qp)| match qp {
+                    Some(qp) => format!("{}k/QP {qp}", b / 1000),
+                    None => format!("{}k", b / 1000),
+                })
                 .collect();
             what += &format!(
                 ", rate steps {} every {} s",
@@ -646,6 +696,7 @@ async fn run() -> Result<(), String> {
             gop_frames: GOP_FRAMES,
             min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
             rate_control: args.rate_control,
+            max_qp: args.max_qp,
             allow_unsafe_kernel: false,
             has_receivers: Box::new(move || (from..to).contains(&start.elapsed())),
             publish: Box::new(move |nal, pts| {
@@ -691,8 +742,12 @@ async fn run() -> Result<(), String> {
     if output.is_some() {
         let control = control.clone();
         let lead = args.join_lead.min(from);
-        let (rate_steps, step_every, rate_control) =
-            (args.rate_steps.clone(), args.step_every, args.rate_control);
+        let (rate_steps, step_max_qp, step_every, rate_control) = (
+            args.rate_steps.clone(),
+            args.step_max_qp.clone(),
+            args.step_every,
+            args.rate_control,
+        );
         let steps = Arc::clone(&steps);
         tokio::spawn(async move {
             if !lead.is_zero() {
@@ -714,8 +769,13 @@ async fn run() -> Result<(), String> {
                 if let Ok(mut steps) = steps.lock() {
                     steps.push((Duration::from_nanos(monotonic_ns()), bps));
                 }
-                eprintln!("probe: rate step to {} kbit/s", bps / 1000);
-                control.set_rate(step);
+                let max_qp = step_max_qp.get(k).copied().flatten();
+                eprintln!(
+                    "probe: rate step to {} kbit/s{}",
+                    bps / 1000,
+                    max_qp.map_or(String::new(), |qp| format!(", QP ceiling {qp}"))
+                );
+                control.set_rate_with_max_qp(step, max_qp);
             }
             tokio::time::sleep_until((start + to).into()).await;
             eprintln!("probe: viewer leaves");
@@ -769,6 +829,7 @@ async fn run() -> Result<(), String> {
             &o.pictures,
             args.rate_control,
             &steps.lock().map(|s| s.clone()).unwrap_or_default(),
+            (args.max_qp, &args.step_max_qp),
             // The viewer's warm-up encode, unless there is no lead
             u32::from(!args.join_lead.min(args.viewer.0).is_zero()),
         );
@@ -786,6 +847,8 @@ fn report_frame_sizes(
     pictures: &[(Duration, bool, usize, Option<u8>)],
     rate_control: RateControl,
     steps: &[(Duration, u32)],
+    // The QP ceiling at the start and each step's (`None`: the usual one)
+    (start_qp, step_qps): (Option<u32>, &[Option<u32>]),
     warm_ups: u32,
 ) {
     use screen_capture::frame_stats::{self, Frame, Sizes};
@@ -885,22 +948,40 @@ fn report_frame_sizes(
             qps.join(", ")
         )
     };
-    // What a rate's misc buffers carry, and whether Mesa hands them to the firmware
-    let sent = |bps: u32, before: Option<u32>| {
+    // P-frame sizes of the pictures in [from, to)
+    let p_sizes = |from: Duration, to: Option<Duration>| {
+        Sizes::of(
+            pictures
+                .iter()
+                .filter(|p| !p.1 && p.0 >= from && to.is_none_or(|to| p.0 < to))
+                .map(|p| p.2),
+        )
+    };
+    // What a rate's misc buffers carry (with its QP ceiling), and whether Mesa hands them to
+    // the firmware
+    let sent = |bps: u32, qp: Option<u32>, before: Option<(u32, Option<u32>)>| {
         let Some(p) = rate_control
             .with_peak(bps)
             .and_then(|rc| rc.params(MAX_FPS))
+            .map(|p| p.with_max_qp(qp))
         else {
             return String::new();
         };
-        let firmware = match before
-            .and_then(|b| rate_control.with_peak(b))
-            .and_then(|rc| rc.params(MAX_FPS))
-        {
+        let firmware = match before.and_then(|(b, qp)| {
+            rate_control
+                .with_peak(b)
+                .and_then(|rc| rc.params(MAX_FPS))
+                .map(|p| p.with_max_qp(qp))
+        }) {
             None => "the session's first config".to_owned(),
             Some(old) if vaapi_encoder::rate::reaches_firmware(&old, &p) => {
                 "new config to the firmware (the target changed)".to_owned()
             }
+            Some(old) if old.max_qp != p.max_qp => format!(
+                "stays in Mesa (same target): the QP ceiling {} -> {} too, if Mesa's reading \
+                 holds",
+                old.max_qp, p.max_qp
+            ),
             Some(_) => "stays in Mesa (same target)".to_owned(),
         };
         format!(
@@ -914,11 +995,17 @@ fn report_frame_sizes(
     };
     let origin = frames.first().map_or(Duration::ZERO, |f| f.pts);
     // From the first frame (the viewer's IDR) until the first step: the starting rate
+    let first = steps.first().map(|&(at, _)| at);
     eprintln!(
         "probe: start at {} kbit/s, {}; {}",
         initial / 1000,
-        sent(initial, None),
-        seconds_line(origin, steps.first().map(|&(at, _)| at))
+        sent(initial, start_qp, None),
+        seconds_line(origin, first)
+    );
+    eprintln!(
+        "probe:   start: {}; P sizes: {}",
+        qp_of(origin, first),
+        p_sizes(origin, first)
     );
     let reports = frame_stats::step_report(&frames, steps, initial, GOP_FRAMES);
     for (n, r) in reports.iter().enumerate() {
@@ -937,8 +1024,17 @@ fn report_frame_sizes(
             r.idrs_off_gop,
             qp_of(r.at, next)
         );
-        eprintln!("probe:   {}", sent(r.to_bps, Some(r.from_bps)));
+        let qp = step_qps.get(n).copied().flatten();
+        let qp_before = match n {
+            0 => start_qp,
+            _ => step_qps.get(n - 1).copied().flatten(),
+        };
+        eprintln!(
+            "probe:   {}",
+            sent(r.to_bps, qp, Some((r.from_bps, qp_before)))
+        );
         eprintln!("probe:   {}", seconds_line(r.at, next));
+        eprintln!("probe:   P sizes: {}", p_sizes(r.at, next));
     }
 }
 
@@ -1068,6 +1164,7 @@ fn idle_sweep() -> Result<(), String> {
         min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
         bt709_vui: true,
         rate_control: RateControl::Cqp,
+        max_qp: None,
         // The probe never overrides: its gate already requires an accepted kernel
         allow_unsafe_kernel: false,
     })
@@ -1252,6 +1349,48 @@ mod tests {
             // The last step (at 3 + 36 s) lasts 12 s before the viewer leaves at 51 s
             assert_eq!(long.viewer.1 - long.step_every * 4, long.viewer.0);
         }
+    }
+
+    #[test]
+    fn test_the_qp_sequence_script_line_is_valid() {
+        // probe-rate-steps.sh --sequence qp: 2000k with a QP ceiling of 46 from the start, then
+        // 1000k/51, 1000k/42 (the same target: Mesa's reading says it stays in Mesa), 4000k/42,
+        // 12 s each
+        for mode in ["vbr", "cbr"] {
+            let qp = parse(&format!(
+                "--encode /tmp/x.h264 --rate-control {mode} --viewer 3-51 --seconds 54 \
+                 --bitrate 2000000 --max-qp 46 --rate-steps 1M/51,1M/42,4M/42 --step-seconds 12"
+            ))
+            .expect("valid");
+            assert_eq!(qp.max_qp, Some(46));
+            assert_eq!(qp.rate_steps, [1_000_000, 1_000_000, 4_000_000]);
+            assert_eq!(qp.step_max_qp, [Some(51), Some(42), Some(42)]);
+            assert_eq!(qp.viewer.1 - qp.step_every * 4, qp.viewer.0);
+            let what = describe_run(&qp);
+            assert!(what.contains("QP ceiling 46"), "{what}");
+            assert!(
+                what.contains("1000k/QP 51, 1000k/QP 42, 4000k/QP 42"),
+                "{what}"
+            );
+        }
+        // A step without a QP goes back to the usual ceiling
+        let mixed =
+            parse("--encode /tmp/x.h264 --rate-control vbr --rate-steps 1M/30,2M").expect("valid");
+        assert_eq!(mixed.step_max_qp, [Some(30), None]);
+    }
+
+    #[test]
+    fn test_qp_ceilings_are_refused_where_they_cannot_work() {
+        let high = refused("--encode /tmp/x.h264 --rate-control vbr --rate-steps 1M/52");
+        assert!(high.contains("outside 26..=51"), "{high}");
+        let low = refused("--encode /tmp/x.h264 --rate-control vbr --max-qp 20");
+        assert!(low.contains("outside 26..=51"), "{low}");
+        let word = refused("--encode /tmp/x.h264 --rate-control vbr --rate-steps 1M/high");
+        assert!(word.contains("a QP ceiling is a number"), "{word}");
+        let cqp = refused("--encode /tmp/x.h264 --max-qp 46");
+        assert!(cqp.contains("cbr or vbr"), "{cqp}");
+        let no_encode = refused("--rate-control vbr --max-qp 46");
+        assert!(no_encode.contains("needs --encode"), "{no_encode}");
     }
 
     #[test]

@@ -111,6 +111,7 @@ pub async fn start_screen_source(
             gop_frames: gop,
             min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
             rate_control,
+            max_qp: None,
             allow_unsafe_kernel,
             has_receivers: Box::new(move || watch.receiver_count() > 0),
             publish: Box::new(move |nal, pts| {

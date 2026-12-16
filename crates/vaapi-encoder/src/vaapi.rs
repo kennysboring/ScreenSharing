@@ -56,6 +56,9 @@ pub struct Config {
     /// it the colour space is unspecified and each browser guesses.
     pub bt709_vui: bool,
     pub rate_control: RateControl,
+    /// A QP ceiling other than [`rate::MAX_QP`](crate::rate::MAX_QP), in the RateControl
+    /// buffer with the rate (the capture probe's `--max-qp`); `None`: the usual one
+    pub max_qp: Option<u32>,
     /// Encode on a kernel that is not accepted (the caller's explicit override; the VCE may
     /// hang)
     pub allow_unsafe_kernel: bool,
@@ -68,6 +71,9 @@ impl Config {
         }
         if !(1..=MAX_FRAME_NUM).contains(&self.gop_frames) {
             return Err(format!("gop_frames must be 1..={MAX_FRAME_NUM}").into());
+        }
+        if let Some(max_qp) = self.max_qp {
+            crate::rate::validate_max_qp(max_qp)?;
         }
         self.rate_control.validate()
     }
@@ -277,6 +283,24 @@ impl Encoder {
     /// next frame carries it: an IDR as always, a P-frame as RateControl then HRD, which the
     /// driver hands the firmware without an IDR. Out-of-range rates are refused.
     pub fn set_rate_control(&mut self, rate_control: RateControl) -> Result<(), Error> {
+        self.set_rate_control_with_max_qp(rate_control, None)
+    }
+
+    /// [`Self::set_rate_control`] with a QP ceiling (`None`: the usual one), in the same
+    /// RateControl buffer. Mesa hands the firmware a new config only when the target changes:
+    /// a new ceiling alone stays in Mesa (`RATE_CONTROL.md`).
+    pub fn set_rate_control_with_max_qp(
+        &mut self,
+        rate_control: RateControl,
+        max_qp: Option<u32>,
+    ) -> Result<(), Error> {
+        if let Some(max_qp) = max_qp {
+            crate::rate::validate_max_qp(max_qp)?;
+        }
+        if max_qp != self.config.max_qp {
+            self.config.max_qp = max_qp;
+            self.rate_changed = true;
+        }
         if rate_control.mode() != self.config.rate_control.mode() {
             return Err(format!(
                 "the encoder runs {:?}; it cannot switch to {:?} without reopening",
@@ -412,7 +436,12 @@ impl Encoder {
     /// order given, RateControl sets the VBV to one second of the target and HRD then replaces
     /// it; the sequence buffer before them resets the frame rate from the VUI.
     fn rate_control_buffers(&self, set: MiscSet) -> Vec<EncMiscParameter> {
-        let Some(p) = self.config.rate_control.params(self.config.fps) else {
+        let Some(p) = self
+            .config
+            .rate_control
+            .params(self.config.fps)
+            .map(|p| p.with_max_qp(self.config.max_qp))
+        else {
             return Vec::new();
         };
         let flags = || RcFlags::new(0, 0, u32::from(p.disable_bit_stuffing), 0, 0, 0, 0, 0, 0);

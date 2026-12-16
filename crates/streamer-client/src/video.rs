@@ -375,6 +375,7 @@ pub fn start_vaapi_test_source(
         // same SPS, so the test pattern exercises it
         bt709_vui: true,
         rate_control,
+        max_qp: None,
         allow_unsafe_kernel,
     };
     let publish = frames.clone();
