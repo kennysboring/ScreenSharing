@@ -493,11 +493,21 @@ async fn serve(
     let mut rate_ticks = tokio::time::interval(ADAPTATION_INTERVAL);
     rate_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        // A rate change the applier's 1 s interval holds back goes out when it ends, not at the
+        // next tick (see `RateApplier`)
+        let rate_due = adaptation.as_ref().and_then(Adaptation::due);
         let message = tokio::select! {
             message = split_stream.next() => message,
             _ = rate_ticks.tick(), if adaptation.is_some() => {
                 if let Some(adaptation) = &mut adaptation {
                     adaptation.tick(&sessions, source);
+                }
+                continue;
+            }
+            _ = tokio::time::sleep_until(rate_due.unwrap_or_else(tokio::time::Instant::now)),
+                if rate_due.is_some() => {
+                if let Some(adaptation) = &mut adaptation {
+                    adaptation.retry(source);
                 }
                 continue;
             }
@@ -645,6 +655,26 @@ impl Adaptation {
         }
     }
 
+    /// When a change the applier holds back may go (see `RateApplier::due_at`).
+    fn due(&self) -> Option<tokio::time::Instant> {
+        self.applier.due_at().map(|at| self.started + at)
+    }
+
+    /// The change the applier held back, now that its interval is over.
+    fn retry(&mut self, source: &FrameSource) {
+        if let Some(change) = self.applier.retry(self.started.elapsed()) {
+            self.apply(&change, source);
+        }
+    }
+
+    fn apply(&mut self, change: &rate_adapt::RateChange, source: &FrameSource) {
+        self.last_hold = None;
+        println!("{change}");
+        (self.setter.set)(change.to_bps);
+        // The sessions' buckets follow the encoder's rate
+        source.rate_changed(change.to_bps, self.keyframe_boost);
+    }
+
     /// One sample per connected session, the decision, and the change it brings, if any.
     fn tick(&mut self, sessions: &HashMap<ViewerId, Session>, source: &FrameSource) {
         let now = self.started.elapsed();
@@ -706,11 +736,7 @@ impl Adaptation {
             source.rate_changed(self.applier.applied_bps(), boost);
         }
         if let Some(change) = self.applier.update(now, &decision) {
-            self.last_hold = None;
-            println!("{change}");
-            (self.setter.set)(change.to_bps);
-            // The sessions' buckets follow the encoder's rate
-            source.rate_changed(change.to_bps, self.keyframe_boost);
+            self.apply(&change, source);
         }
         if let Some(c) = decision.capacity {
             println!(

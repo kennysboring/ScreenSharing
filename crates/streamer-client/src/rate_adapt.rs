@@ -1446,11 +1446,18 @@ impl std::fmt::Display for RateChange {
 /// Turns the controller's targets into encoder changes: at most one per [`Self::MIN_INTERVAL`],
 /// and only when the target is [`Self::MIN_CHANGE`] away from the rate applied. Each change
 /// carries the reason of the last decision that moved the target.
+///
+/// The interval is kept on the clock, not on the ticks: a change the interval holds back goes
+/// out at [`Self::due_at`], where the serve loop wakes for it ([`Self::retry`]), not at the
+/// next tick. The ticks are 1 s apart only on average: in C (netem, 2026-12-15) every climb
+/// step came 2 s after the last, because the tick after each change came 0.999 s after it.
 #[derive(Debug, Clone)]
 pub struct RateApplier {
     applied_bps: u32,
     last_change: Option<Duration>,
     reason: String,
+    /// The latest decision's target, and whether it was at the floor or the ceiling
+    wanted: Option<(u32, bool)>,
 }
 
 impl RateApplier {
@@ -1468,6 +1475,7 @@ impl RateApplier {
             applied_bps,
             last_change: None,
             reason: "start".to_owned(),
+            wanted: None,
         }
     }
 
@@ -1483,15 +1491,26 @@ impl RateApplier {
         if decision.freeze == Some(FreezeEvent::Expired) {
             self.reason = "application-limited for 60 s: back to at most 2 Mbit/s".to_owned();
         }
-        let target = decision.target_bps;
-        let applied = f64::from(self.applied_bps);
-        // A target at the ceiling or the floor goes out however close: it moves no further
-        let far_enough = (f64::from(target) - applied).abs() >= applied * Self::MIN_CHANGE
-            || (decision.at_limit && target != self.applied_bps);
+        self.wanted = Some((decision.target_bps, decision.at_limit));
+        self.retry(now)
+    }
+
+    /// When the change the latest decision wants may go, if [`Self::MIN_INTERVAL`] holds it
+    /// back: the serve loop wakes then and calls [`Self::retry`].
+    pub fn due_at(&self) -> Option<Duration> {
+        self.wanted_change()
+            .and(self.last_change)
+            .map(|last| last + Self::MIN_INTERVAL)
+    }
+
+    /// The change the latest decision wants, if [`Self::MIN_INTERVAL`] since the last one has
+    /// passed at `now` (the same decision again: nothing new to decide between ticks).
+    pub fn retry(&mut self, now: Duration) -> Option<RateChange> {
+        let target = self.wanted_change()?;
         let time = self
             .last_change
             .is_none_or(|last| now.saturating_sub(last) >= Self::MIN_INTERVAL);
-        if !(far_enough && time) {
+        if !time {
             return None;
         }
         let change = RateChange {
@@ -1502,6 +1521,16 @@ impl RateApplier {
         self.applied_bps = target;
         self.last_change = Some(now);
         Some(change)
+    }
+
+    /// The latest decision's target, if far enough from the rate applied to change it.
+    fn wanted_change(&self) -> Option<u32> {
+        let (target, at_limit) = self.wanted?;
+        let applied = f64::from(self.applied_bps);
+        // A target at the ceiling or the floor goes out however close: it moves no further
+        let far_enough = (f64::from(target) - applied).abs() >= applied * Self::MIN_CHANGE
+            || (at_limit && target != self.applied_bps);
+        far_enough.then_some(target)
     }
 }
 
@@ -2784,6 +2813,107 @@ mod tests {
             b.update(S * 2, &decision(1_445_000, Action::Hold))
                 .is_some()
         );
+    }
+
+    /// Drives an applier as the serve loop does, for `seconds`: a tick every `period`, each
+    /// `jitter` early or late at most (a fixed pseudo-random sequence), with a decision 10%
+    /// away from the rate applied (a change always wanted); with `wakeups`, the loop's wakeup
+    /// at [`RateApplier::due_at`] too, up to 2 ms late, when it comes before the next tick.
+    /// The times of the changes.
+    fn applier_cadence(
+        period: Duration,
+        jitter: Duration,
+        wakeups: bool,
+        seconds: u32,
+    ) -> Vec<Duration> {
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut a = RateApplier::new(2_000_000);
+        let mut changes = Vec::new();
+        let ticks = (S * seconds).as_millis() / period.as_millis();
+        for k in 1..=ticks as u32 {
+            let tick = period * k - jitter + jitter.mul_f64(2.0 * unit());
+            if wakeups && let Some(due) = a.due_at() {
+                let at = due + (2 * MS).mul_f64(unit());
+                if at < tick && a.retry(at).is_some() {
+                    changes.push(at);
+                }
+            }
+            let target = if a.applied_bps() == 2_000_000 {
+                2_200_000
+            } else {
+                2_000_000
+            };
+            if a.update(tick, &decision(target, Action::Hold)).is_some() {
+                changes.push(tick);
+            }
+        }
+        changes
+    }
+
+    /// The gaps between consecutive changes: shortest, longest.
+    fn gaps(changes: &[Duration]) -> (Duration, Duration) {
+        let gaps: Vec<Duration> = changes.windows(2).map(|w| w[1] - w[0]).collect();
+        (
+            gaps.iter().copied().min().unwrap_or_default(),
+            gaps.iter().copied().max().unwrap_or_default(),
+        )
+    }
+
+    #[test]
+    fn test_applier_keeps_one_second_on_the_clock_with_100_ms_ticks_20_ms_off() {
+        let changes = applier_cadence(100 * MS, 20 * MS, true, 60);
+        let (shortest, longest) = gaps(&changes);
+        // Never two changes within a second, never one more than ~0.1 s after it
+        assert!(shortest >= RateApplier::MIN_INTERVAL, "{shortest:?}");
+        assert!(longest <= 1100 * MS, "{longest:?}");
+        assert!(changes.len() >= 58, "{}", changes.len());
+    }
+
+    #[test]
+    fn test_applier_keeps_one_second_on_the_clock_with_1_s_ticks_20_ms_off() {
+        // The serve loop's ticks: a change held back by a few ms goes out then, not at the next
+        // tick
+        let changes = applier_cadence(S, 20 * MS, true, 60);
+        let (shortest, longest) = gaps(&changes);
+        assert!(shortest >= RateApplier::MIN_INTERVAL, "{shortest:?}");
+        assert!(longest <= 1100 * MS, "{longest:?}");
+        // Without the wakeup (as before item 42), about one tick in two came a little under
+        // 1 s after the change and left it to the next: 2 s
+        let ticks_only = applier_cadence(S, 20 * MS, false, 60);
+        let (shortest, longest) = gaps(&ticks_only);
+        assert!(shortest >= RateApplier::MIN_INTERVAL, "{shortest:?}");
+        assert!(longest >= 1900 * MS, "{longest:?}");
+        assert!(ticks_only.len() < 50, "{}", ticks_only.len());
+    }
+
+    #[test]
+    fn test_applier_due_only_while_the_interval_holds_a_change_back() {
+        let mut a = RateApplier::new(2_000_000);
+        assert_eq!(a.due_at(), None);
+        assert!(a.update(S, &decision(1_700_000, Action::Hold)).is_some());
+        // Under 5% away: nothing to wait for
+        assert_eq!(
+            a.update(S + 999 * MS, &decision(1_750_000, Action::Hold)),
+            None
+        );
+        assert_eq!(a.due_at(), None);
+        // Far enough, 1 ms short of the interval: due at 2 s, and only then
+        assert_eq!(
+            a.update(S + 999 * MS, &decision(1_445_000, Action::Hold)),
+            None
+        );
+        assert_eq!(a.due_at(), Some(2 * S));
+        assert_eq!(a.retry(S + 999 * MS), None);
+        let change = a.retry(2 * S).expect("the change held back");
+        assert_eq!((change.from_bps, change.to_bps), (1_700_000, 1_445_000));
+        assert_eq!(a.due_at(), None);
+        assert_eq!(a.retry(3 * S), None);
     }
 
     #[test]

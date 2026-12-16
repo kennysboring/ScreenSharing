@@ -32,6 +32,10 @@
 //!   for a keyframe (PLI) after 3 s without a frame to show (not while keyframe packets are
 //!   arriving).
 //!
+//! The serve loop around the controller: a tick every second on average, each up to 20 ms early
+//! or late, and, for this build's applier, a wakeup (up to 2 ms late) when its 1 s interval
+//! held a change back (`RateApplier::due_at`).
+//!
 //! Time is event-driven: each event at its exact time (the encoder's 33.3 ms interval cut to
 //! 10 ms steps would make 30 fps 25), and the state (queue, decoded frames, the PLI timer) is
 //! looked at every [`Model::step`] (10 ms). Random numbers come from fixed seeds: a run is
@@ -51,6 +55,14 @@
 //!   23-31 (10 and 24); the first RTT already ~360 ms and the baseline held there until ~11 s
 //!   (346 ms, 12.8 s); 8.8-10.8 fps, 7-10 PLI/min, 25-33 s of stalls (10.1, 9.4, 27.5);
 //! - C: the ceiling at 10 s (11 s), no decrease, no loss.
+//!
+//! Those were with the controller's ticks exactly 1 s apart. Since item 42 the ticks are up to
+//! 20 ms early or late ([`Model::tick_jitter`]), as the serve loop's are, and 7490a6f's applier
+//! then leaves about one change in two to the tick after (the recorded C's 2 s climb steps):
+//! A 11-12 decreases, the target between 1.53-1.62 and 2.54-2.89 Mbit/s, RTT 19-23 and 15-26,
+//! 13-18 fps, 3-6 PLI/min, 14-24 s of stalls; E2 11-13, 1.50-1.51 and 2.30-2.50, RTT 7-20 and
+//! 23-34, 7.4-11.5 fps, 6-10 PLI/min, 25-37 s of stalls; C never quite at the ceiling in 7 of
+//! 10 seeds (a last step under 5%, which that applier never makes).
 //!
 //! Known gap: A's picture is milder here (13-19 fps, 2-6 PLI/min, 10-23 s of stalls; recorded
 //! 11.8, 10.4 and 26): the real browser lost more packets for good (5.7% of the packets NACKed
@@ -119,6 +131,11 @@ pub struct Model {
     /// The controller's tick, and the first one after the viewer joined
     pub tick: Duration,
     pub first_tick: Duration,
+    /// Each tick this early or late at most, uniform (tokio's interval: 1 s on average, not
+    /// between any two ticks)
+    pub tick_jitter: Duration,
+    /// The serve loop's wakeup for a change the applier held back: this late at most
+    pub wake_lateness: Duration,
 }
 
 impl Default for Model {
@@ -150,6 +167,8 @@ impl Default for Model {
             sr_interval: Duration::from_secs(1),
             tick: Duration::from_secs(1),
             first_tick: 700 * MS,
+            tick_jitter: 20 * MS,
+            wake_lateness: 2 * MS,
         }
     }
 }
@@ -226,6 +245,15 @@ pub trait Control {
     fn observe(&mut self, viewer: u32, sample: Sample);
     fn encoder_skipped(&mut self);
     fn tick(&mut self, now: Duration) -> TickOutcome;
+    /// When a change the applier held back may go (`RateApplier::due_at`; the applier of
+    /// 7490a6f has none: a change waits for a tick).
+    fn due_at(&self) -> Option<Duration> {
+        None
+    }
+    /// The change held back, at its wakeup.
+    fn retry(&mut self, _now: Duration) -> Option<u32> {
+        None
+    }
     /// Whether keyframes pass at the pacer's boost now.
     fn keyframe_boost(&self) -> bool {
         true
@@ -283,6 +311,18 @@ impl Control for Current {
             decreased: matches!(decision.action, Action::Decrease { .. }),
             note: note(&decision.action, decision.hold.map(|h| h.to_string())),
         }
+    }
+
+    fn due_at(&self) -> Option<Duration> {
+        self.applier.due_at()
+    }
+
+    fn retry(&mut self, now: Duration) -> Option<u32> {
+        let change = self.applier.retry(now).map(|c| c.to_bps);
+        if let Some(bps) = change {
+            self.applied = bps;
+        }
+        change
     }
 
     fn keyframe_boost(&self) -> bool {
@@ -546,6 +586,8 @@ enum Ev {
     NackProcess,
     Measure,
     Tick,
+    /// The serve loop's wakeup for a change the applier held back, if still the one set
+    ApplierWake(Duration),
     LinkRate(u32),
 }
 
@@ -720,6 +762,11 @@ struct Sim<'a> {
     rng_loss: Rng,
     rng_size: Rng,
     rng_rtcp: Rng,
+    rng_tick: Rng,
+    /// Ticks so far, the last one's time, the applier's wakeup set
+    ticks: u32,
+    last_tick: Duration,
+    applier_wake: Option<Duration>,
 
     // The encoder
     pacer: FramePacer,
@@ -842,6 +889,10 @@ impl<'a> Sim<'a> {
             rng_loss: Rng::new(seed),
             rng_size: Rng::new(seed ^ 0x5157),
             rng_rtcp: Rng::new(seed ^ 0xA11CE),
+            rng_tick: Rng::new(seed ^ 0x71C4),
+            ticks: 0,
+            last_tick: Duration::ZERO,
+            applier_wake: None,
             pacer,
             wake_at: None,
             next_screen: 0,
@@ -940,7 +991,8 @@ impl<'a> Sim<'a> {
         let first_rr = m.rr_interval.mul_f64(self.rng_rtcp.around_one(0.5));
         self.push(first_rr, Ev::ReceiverReport);
         self.push(m.nack_process, Ev::NackProcess);
-        self.push(m.first_tick, Ev::Tick);
+        let first = self.tick_time(0);
+        self.push(first, Ev::Tick);
         for &(at, bps) in &scenario.link[1..] {
             self.push(at, Ev::LinkRate(bps));
         }
@@ -1023,6 +1075,15 @@ impl<'a> Sim<'a> {
             }
             Ev::Measure => self.measure(),
             Ev::Tick => self.tick(),
+            Ev::ApplierWake(at) => {
+                if self.applier_wake == Some(at) {
+                    self.applier_wake = None;
+                    let change = self.control.retry(t);
+                    let boost = self.control.keyframe_boost();
+                    self.applied(change, boost);
+                    self.wake_applier();
+                }
+            }
             Ev::LinkRate(bps) => {
                 self.link_bps = bps;
                 self.generation += 1;
@@ -1611,21 +1672,10 @@ impl<'a> Sim<'a> {
         self.last_skipped = skipped;
         let outcome = self.control.tick(t);
         let boost = self.control.keyframe_boost();
-        if let Some(bps) = outcome.change {
-            self.out.changes.push((t, self.target_bps, bps));
-            self.target_bps = bps;
-        }
-        if outcome.change.is_some() || boost != self.keyframe_boost {
-            self.keyframe_boost = boost;
-            let pacing = Pacing::for_stream(self.target_bps, self.model.fps, self.pacer_factor);
-            self.pacing = if boost {
-                pacing
-            } else {
-                pacing.without_keyframe_boost()
-            };
-            self.pacing_version += 1;
-        }
-        let seconds = self.model.tick.as_secs_f64();
+        self.applied(outcome.change, boost);
+        self.wake_applier();
+        let seconds = t.saturating_sub(self.last_tick).as_secs_f64().max(1e-3);
+        self.last_tick = t;
         self.out.seconds.push(Second {
             at: t,
             target_bps: self.target_bps,
@@ -1644,7 +1694,50 @@ impl<'a> Sim<'a> {
         self.sec_queue_max = 0.0;
         self.sec_decoded = 0;
         self.encoded_second = 0;
-        self.push(t + self.model.tick, Ev::Tick);
+        self.ticks += 1;
+        let next = self.tick_time(self.ticks);
+        self.push(next.max(t), Ev::Tick);
+    }
+
+    /// Tick `k`'s time: on the 1 s grid from the first, early or late by up to the jitter.
+    fn tick_time(&mut self, k: u32) -> Duration {
+        let m = self.model;
+        let jitter = m.tick_jitter.mul_f64(2.0 * self.rng_tick.unit());
+        (m.first_tick + m.tick * k + jitter).saturating_sub(m.tick_jitter)
+    }
+
+    /// A rate change (from a tick or a wakeup) and the keyframe boost: the encoder's target
+    /// and the session's pacing follow.
+    fn applied(&mut self, change: Option<u32>, boost: bool) {
+        if let Some(bps) = change {
+            self.out.changes.push((self.now, self.target_bps, bps));
+            self.target_bps = bps;
+        }
+        if change.is_some() || boost != self.keyframe_boost {
+            self.keyframe_boost = boost;
+            let pacing = Pacing::for_stream(self.target_bps, self.model.fps, self.pacer_factor);
+            self.pacing = if boost {
+                pacing
+            } else {
+                pacing.without_keyframe_boost()
+            };
+            self.pacing_version += 1;
+        }
+    }
+
+    /// The serve loop's wakeup for a change the applier holds back, a little late.
+    fn wake_applier(&mut self) {
+        let Some(due) = self.control.due_at() else {
+            self.applier_wake = None;
+            return;
+        };
+        if self.applier_wake.is_some_and(|at| at >= due) {
+            return;
+        }
+        let late = self.model.wake_lateness.mul_f64(self.rng_tick.unit());
+        let at = (due + late).max(self.now);
+        self.applier_wake = Some(at);
+        self.push(at, Ev::ApplierWake(at));
     }
 }
 
@@ -1662,8 +1755,12 @@ pub struct Summary {
     /// From when the target stays within 15% of its median over the last 20 s (None: it does
     /// not by the end)
     pub settled_at: Option<Duration>,
-    /// When the target first reached the ceiling
+    /// When the applier first changed to the ceiling
     pub ceiling_at: Option<Duration>,
+    /// The applier's cadence: the shortest gap between two changes, and the longest between
+    /// two increases of the first climb (the changes up to the first decrease)
+    pub shortest_gap: Option<Duration>,
+    pub climb_gap: Option<Duration>,
     pub queue_over_80_after_20: Duration,
     /// Bytes the full buffer dropped, per byte put on the link: in all, and from 20 s on
     pub dropped_share: f64,
@@ -1714,10 +1811,14 @@ impl Outcome {
             }
         });
         let ceiling_at = self
-            .seconds
+            .changes
             .iter()
-            .find(|s| s.target_bps >= ceiling_bps)
-            .map(|s| s.at);
+            .find(|&&(_, _, to)| to >= ceiling_bps)
+            .map(|&(at, _, _)| at);
+        let gap = |w: &[(Duration, u32, u32)]| w[1].0 - w[0].0;
+        let shortest_gap = self.changes.windows(2).map(gap).min();
+        let climb = self.changes.iter().take_while(|&&(_, a, b)| b > a).count();
+        let climb_gap = self.changes[..climb].windows(2).map(gap).max();
         let share = |dropped: u64, sent: u64| dropped as f64 / (sent.max(1)) as f64;
         let delivered_after_20 =
             late.iter().map(|s| s.delivered_bps).sum::<f64>() / late.len().max(1) as f64;
@@ -1759,6 +1860,8 @@ impl Outcome {
             target_after_20,
             settled_at,
             ceiling_at,
+            shortest_gap,
+            climb_gap,
             queue_over_80_after_20: self.queue_over_80_after_20,
             dropped_share: share(self.dropped_bytes, self.sent_bytes),
             dropped_share_after_20: share(self.dropped_bytes_after_20, self.sent_bytes_after_20),
@@ -2017,6 +2120,27 @@ mod tests {
         }
     }
 
+    /// Item 42: with the ticks up to 20 ms off, this build's applier climbs C one step a second
+    /// (the wakeup at the end of its interval) and never makes two changes within a second;
+    /// 7490a6f's leaves steps to the tick after, 2 s apart, as the recorded C did.
+    #[test]
+    fn test_the_applier_keeps_its_second_on_jittered_ticks() {
+        let c = scenario("C", 30);
+        let mut late_steps = 0;
+        for seed in 1..=5 {
+            let s = current(&c, seed).summary(4_000_000, None);
+            assert!(s.shortest_gap.is_some_and(|g| g >= S), "{s:?}");
+            assert!(s.climb_gap.is_some_and(|g| g <= 1100 * MS), "{s:?}");
+            assert!(s.ceiling_at.is_some_and(|t| t <= 13 * S), "{s:?}");
+            let before = baseline(&c, seed).summary(4_000_000, None);
+            assert!(before.shortest_gap.is_some_and(|g| g >= S), "{before:?}");
+            if before.climb_gap.is_some_and(|g| g >= 1900 * MS) {
+                late_steps += 1;
+            }
+        }
+        assert!(late_steps >= 4, "{late_steps}");
+    }
+
     /// E (1.5 Mbit/s) stays over: the floor's 1.5 Mbit/s through the pacer's 1.3 x is more than
     /// the link. Expected until a lower floor (the backpressure already sends what the pacer
     /// allows) or a resolution ladder.
@@ -2042,7 +2166,7 @@ mod tests {
                 assert!(s.rtt_low >= 5 && s.rtt_high >= 5, "{name} {seed}: {s:?}");
                 let (low, high) = s.target_after_20;
                 assert!(
-                    low <= 1_600_000 && high >= 2_100_000,
+                    low <= 1_650_000 && high >= 2_100_000,
                     "{name} {seed}: {s:?}"
                 );
                 assert!(s.stall_time > 5 * S, "{name} {seed}: {s:?}");

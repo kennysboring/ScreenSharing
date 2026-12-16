@@ -8,6 +8,8 @@
 //!   cargo run --release -p streamer-client --example rate-sim -- --compare A <results dir>
 //!
 //! `--trace` and `--compare` run this build's controller, or 7490a6f's with `--before`.
+//! `--ideal-ticks` puts the controller's ticks exactly 1 s apart (items 39-40); by default
+//! they are 20 ms early or late at most, as the serve loop's are on average.
 //! `--boost-always` lets keyframes pass at the pacer's boost whatever the RTT (this build's
 //! controller without its item 40 d); `--boost-gate` puts item 40 d alone on 7490a6f's.
 //! `--compare` puts a recorded netem run (its streamer.log, with the per-second "rate: signals:"
@@ -30,7 +32,16 @@ fn main() {
     };
     let seeds: u64 = value("--seeds").and_then(|v| v.parse().ok()).unwrap_or(1);
     let seed: u64 = value("--seed").and_then(|v| v.parse().ok()).unwrap_or(1);
-    let model = Model::default();
+    // `--ideal-ticks`: the controller's ticks exactly 1 s apart (the simulator of items 39-40)
+    let model = if args.iter().any(|a| a == "--ideal-ticks") {
+        Model {
+            tick_jitter: Duration::ZERO,
+            wake_lateness: Duration::ZERO,
+            ..Model::default()
+        }
+    } else {
+        Model::default()
+    };
     let before = args.iter().any(|a| a == "--before");
     let tuning = Tuning {
         boost_needs_clean_rtt: !args.iter().any(|a| a == "--boost-always"),
@@ -79,7 +90,7 @@ fn print_aggregate(rows: &[(Summary, u64, &str)], seeds: u64) {
     println!(
         "over {seeds} seeds: worst (mean)\n\
          scen ctl    | decr  rev(max) | target>20 kbit/s | ceiling s | q>80%>20 s | drop% all \
-         >20 | deliv>20 | stall s  after | PLI/min |  fps | H overflow s"
+         >20 | deliv>20 | stall s  after | PLI/min |  fps | H overflow s | gap min, climb max s"
     );
     let mut keys: Vec<(&str, &str)> = rows.iter().map(|(s, _, l)| (s.scenario, *l)).collect();
     keys.dedup();
@@ -96,9 +107,22 @@ fn print_aggregate(rows: &[(Summary, u64, &str)], seeds: u64) {
             .iter()
             .map(|s| s.ceiling_at.map_or(f64::NAN, |d| d.as_secs_f64()))
             .collect();
+        let gaps = format!(
+            "{} {}",
+            group
+                .iter()
+                .filter_map(|s| s.shortest_gap)
+                .min()
+                .map_or("-".to_owned(), |d| format!("{:.2}", d.as_secs_f64())),
+            group
+                .iter()
+                .filter_map(|s| s.climb_gap)
+                .max()
+                .map_or("-".to_owned(), |d| format!("{:.2}", d.as_secs_f64())),
+        );
         println!(
             "{:<4} {:<6} | {:>4.1} {:>4.0}     | {:>7}-{:<7}  | {:>9} | {:>9.1} | {:>4.2} {:>4.2} \
-             | {:>8.0} | {:>5.1} {:>6.1} | {:>7.1} | {:>4.1} | {}",
+             | {:>8.0} | {:>5.1} {:>6.1} | {:>7.1} | {:>4.1} | {:>12} | {}",
             scenario,
             label,
             mean(&|s| s.decreases as f64),
@@ -108,7 +132,7 @@ fn print_aggregate(rows: &[(Summary, u64, &str)], seeds: u64) {
             if ceiling.iter().any(|c| c.is_nan()) {
                 "-".to_owned()
             } else {
-                format!("{:.0}", ceiling.iter().copied().fold(0.0, f64::max))
+                format!("{:.1}", ceiling.iter().copied().fold(0.0, f64::max))
             },
             max(&|s| s.queue_over_80_after_20.as_secs_f64()),
             max(&|s| s.dropped_share * 100.0),
@@ -124,6 +148,7 @@ fn print_aggregate(rows: &[(Summary, u64, &str)], seeds: u64) {
                 .map(|d| d.as_secs_f64())
                 .reduce(f64::max)
                 .map_or("-".to_owned(), |d| format!("{d:.1}")),
+            gaps,
         );
     }
 }
@@ -169,7 +194,7 @@ fn kbit(bps: f64) -> String {
 }
 
 fn secs(d: Option<Duration>) -> String {
-    d.map_or("-".to_owned(), |d| format!("{:.0}", d.as_secs_f64()))
+    d.map_or("-".to_owned(), |d| format!("{:.1}", d.as_secs_f64()))
 }
 
 fn print_table(rows: &[(Summary, u64, &str)]) {
