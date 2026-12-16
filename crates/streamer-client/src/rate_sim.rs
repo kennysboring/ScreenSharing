@@ -1,0 +1,1810 @@
+//! Closed-loop simulator of the rate adaptation: no GPU, no network, no clock.
+//!
+//! The streamer's own decisions run as they are: the rate controller and its applier
+//! ([`rate_adapt`](crate::rate_adapt)), the session's pacer and queue limit
+//! ([`send_pacer`](crate::send_pacer)), the encoder's backpressure and IDR scheduling
+//! (`vaapi_encoder::pacer::FramePacer`, `vaapi_encoder::schedule::IdrScheduler`) and the NACK
+//! responder's rules and budget ([`resend_rules`](crate::resend_rules)). Around them, a model:
+//! - the screen: a moving page (motion.html#medium), a new picture every 1/60 s as KWin sends
+//!   it; the encoder takes at most 30 a second ([`Model::fps`]);
+//! - the encoder as a producer: a P frame of max(target, what QP 42 allows, ~3.4 Mbit/s) / fps
+//!   (~14 KB at 30 fps, ±20%), an IDR of ~87 KB (±10%) when the scheduler says (every 120
+//!   frames, on request), out ~11 ms after the poll; its frame rate falls only through the
+//!   backpressure (frames skipped);
+//! - the session: the broadcast channel (30 NALs), the keyframe gate, the queue limit (drop
+//!   until the next SPS, a Lag request at most once a second), the token bucket; its packets
+//!   (RTP payload at most 1188 bytes) leave at the bucket's times, resends at once;
+//! - the bottleneck as netem + tbf on the host side: 1% random loss when asked, then a FIFO at
+//!   the link rate whose buffer holds 400 ms of it plus the 4000-byte burst (tbf's `latency
+//!   400ms burst 32kbit`), dropping what does not fit; each packet counts its RTP bytes plus 52
+//!   (SRTP tag, UDP, IPv4, Ethernet); 50 ms each way besides;
+//! - RTCP: a sender report every second through the same bottleneck, a receiver report every
+//!   0.5-1.5 s (libwebrtc's video interval) back with no queue; the RTT is the sender report's
+//!   way out (queue included) plus the receiver report's way back, as the real one;
+//! - the browser (libwebrtc's receiver, simplified): the RFC 3550 jitter between frames, the
+//!   report's loss fraction from its cumulative loss, NACKs for each gap at once and again
+//!   every 100 ms (its RTT without one), 10 times at most, none for packets before a frame
+//!   that was decoded; a decoder that shows a frame when it and the chain before it are whole,
+//!   freezes on a frame it lacks until that frame completes or a later IDR is whole, and asks
+//!   for a keyframe (PLI) after 3 s without a frame to show (not while keyframe packets are
+//!   arriving).
+//!
+//! Time is event-driven: each event at its exact time (the encoder's 33.3 ms interval cut to
+//! 10 ms steps would make 30 fps 25), and the state (queue, decoded frames, the PLI timer) is
+//! looked at every [`Model::step`] (10 ms). Random numbers come from fixed seeds: a run is
+//! reproducible, and the loss pattern and frame sizes do not depend on the controller.
+//!
+//! What it leaves out: the CPU, the encoder's own rate control (the production rule above
+//! stands for it), reordering, the browser's jitter buffer and render timing, its exact PLI and
+//! NACK rules, more than one viewer.
+//!
+//! Calibration (2026-12-16) against the netem runs of 2026-12-15 with commit 7490a6f, A at
+//! 01:54 and E2 at 01:56 (the example's `--compare`), the controller of 7490a6f, seeds 1-5
+//! (recorded in brackets):
+//! - A: 11-15 decreases (12), in groups every ~9-13 s; the target from 12 s on between
+//!   1.50-1.55 and 2.48-2.74 Mbit/s (1.59 and 2.79); 19-23 RTT reports within 50 ms of the
+//!   lowest and 11-23 at 300 ms or more over it (18 and 20);
+//! - E2: 12-14 decreases (10); between 1.50-1.52 and 2.30-2.50 (1.52 and 2.53); RTT 9-14 and
+//!   23-31 (10 and 24); the first RTT already ~360 ms and the baseline held there until ~11 s
+//!   (346 ms, 12.8 s); 8.8-10.8 fps, 7-10 PLI/min, 25-33 s of stalls (10.1, 9.4, 27.5);
+//! - C: the ceiling at 10 s (11 s), no decrease, no loss.
+//!
+//! Known gap: A's picture is milder here (13-19 fps, 2-6 PLI/min, 10-23 s of stalls; recorded
+//! 11.8, 10.4 and 26): the real browser lost more packets for good (5.7% of the packets NACKed
+//! against 2.6% here with seed 1) and asked ~25 times for each, where this one asks 5-6.
+
+use crate::rate_adapt::{Action, FLOOR_1080P30_BPS, RateApplier, RateController, Sample, Tuning};
+use crate::resend_rules::{Budget, MAX_AGE, MIN_RESEND_INTERVAL};
+use crate::send_pacer::{Pacing, TokenBucket, queue_limit};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BinaryHeap, HashMap, VecDeque},
+    time::{Duration, Instant},
+};
+use vaapi_encoder::{
+    pacer::{FramePacer, KEEPALIVE},
+    schedule::{IdrReason, IdrScheduler},
+};
+
+const MS: Duration = Duration::from_millis(1);
+
+/// The world around the streamer's code.
+#[derive(Debug, Clone, Copy)]
+pub struct Model {
+    /// How often the state is looked at
+    pub step: Duration,
+    /// Each way, besides the queue (netem `delay 50ms` on both sides)
+    pub one_way: Duration,
+    /// tbf `latency`: the buffer holds this long of the link rate...
+    pub tbf_latency: Duration,
+    /// ...plus its burst, bytes
+    pub tbf_burst: usize,
+    /// Bytes on the wire besides the RTP packet: SRTP tag 10, UDP 8, IPv4 20, Ethernet 14
+    pub wire_overhead: usize,
+    /// A sender report's bytes on the wire
+    pub sr_bytes: usize,
+    pub fps: u32,
+    /// Screen pictures per second (KWin, moving page)
+    pub screen_hz: u32,
+    /// What the encoder produces at its QP ceiling (42) whatever the target, bit/s
+    pub qp_ceiling_bps: f64,
+    /// P frame size spread: ± this share, uniform
+    pub p_spread: f64,
+    pub idr_bytes: f64,
+    pub idr_spread: f64,
+    /// From the poll to the NALs published
+    pub encode_time: Duration,
+    /// Periodic IDR (frames) and the least time between forced ones
+    pub gop_frames: u32,
+    pub min_forced_idr: Duration,
+    /// NALs the session's channel holds
+    pub channel_capacity: usize,
+    /// The `--bitrate`
+    pub ceiling_bps: u32,
+    /// The receiver's NACK retry interval (libwebrtc's RTT without one) and retries
+    pub nack_retry: Duration,
+    pub nack_retries: u32,
+    pub nack_process: Duration,
+    /// No frame to show for this long: a PLI (again this long after it)
+    pub pli_after: Duration,
+    /// ...unless a keyframe packet came this recently
+    pub keyframe_arriving: Duration,
+    /// The receiver report interval (each one 0.5-1.5 times it)
+    pub rr_interval: Duration,
+    pub sr_interval: Duration,
+    /// The controller's tick, and the first one after the viewer joined
+    pub tick: Duration,
+    pub first_tick: Duration,
+}
+
+impl Default for Model {
+    fn default() -> Self {
+        Self {
+            step: 10 * MS,
+            one_way: 50 * MS,
+            tbf_latency: 400 * MS,
+            tbf_burst: 4_000,
+            wire_overhead: 52,
+            sr_bytes: 52 + 52,
+            fps: 30,
+            screen_hz: 60,
+            qp_ceiling_bps: 3_400_000.0,
+            p_spread: 0.2,
+            idr_bytes: 87_000.0,
+            idr_spread: 0.1,
+            encode_time: 11 * MS,
+            gop_frames: 120,
+            min_forced_idr: Duration::from_secs(1),
+            channel_capacity: 30,
+            ceiling_bps: 4_000_000,
+            nack_retry: 100 * MS,
+            nack_retries: 10,
+            nack_process: 20 * MS,
+            pli_after: Duration::from_secs(3),
+            keyframe_arriving: 200 * MS,
+            rr_interval: Duration::from_secs(1),
+            sr_interval: Duration::from_secs(1),
+            tick: Duration::from_secs(1),
+            first_tick: 700 * MS,
+        }
+    }
+}
+
+/// A link and how long it runs.
+#[derive(Debug, Clone)]
+pub struct Scenario {
+    pub name: &'static str,
+    /// The link rate (bit/s) from each time on; the first at zero
+    pub link: Vec<(Duration, u32)>,
+    /// Random loss before the queue (0..1)
+    pub loss: f64,
+    pub duration: Duration,
+}
+
+impl Scenario {
+    fn fixed(name: &'static str, bps: u32, loss: f64) -> Self {
+        Self {
+            name,
+            link: vec![(Duration::ZERO, bps)],
+            loss,
+            duration: Duration::from_secs(60),
+        }
+    }
+
+    /// The netem scenarios: A (3 Mbit/s, 1% loss), E2 (2.5), C (100), F (6), H (6, 2.5 from
+    /// 30 s, 6 from 60 s), E (1.5).
+    pub fn all() -> Vec<Scenario> {
+        vec![
+            Self::fixed("A", 3_000_000, 0.01),
+            Self::fixed("E2", 2_500_000, 0.0),
+            Self::fixed("C", 100_000_000, 0.0),
+            Self::fixed("F", 6_000_000, 0.0),
+            Scenario {
+                name: "H",
+                link: vec![
+                    (Duration::ZERO, 6_000_000),
+                    (Duration::from_secs(30), 2_500_000),
+                    (Duration::from_secs(60), 6_000_000),
+                ],
+                loss: 0.0,
+                duration: Duration::from_secs(90),
+            },
+            Self::fixed("E", 1_500_000, 0.0),
+        ]
+    }
+
+    pub fn by_name(name: &str) -> Option<Scenario> {
+        Self::all().into_iter().find(|s| s.name == name)
+    }
+
+    /// Whether the link keeps one rate the whole run.
+    pub fn is_fixed(&self) -> bool {
+        self.link.len() == 1
+    }
+}
+
+/// One tick of the controller under test, as the simulator sees it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TickOutcome {
+    /// The rate applied to the encoder after the tick
+    pub applied_bps: u32,
+    /// The rate the applier changed to at this tick
+    pub change: Option<u32>,
+    pub decreased: bool,
+}
+
+/// The controller and its applier, as the serve loop drives them.
+pub trait Control {
+    /// The rate the encoder opens with.
+    fn start_bps(&self) -> u32;
+    fn observe(&mut self, viewer: u32, sample: Sample);
+    fn encoder_skipped(&mut self);
+    fn tick(&mut self, now: Duration) -> TickOutcome;
+    /// Whether keyframes pass at the pacer's boost now.
+    fn keyframe_boost(&self) -> bool {
+        true
+    }
+}
+
+/// The controller of this build (`rate_adapt`) with its applier.
+pub struct Current {
+    controller: RateController,
+    applier: RateApplier,
+    applied: u32,
+}
+
+impl Current {
+    pub fn new(ceiling_bps: u32, tuning: Tuning) -> Self {
+        let controller = RateController::new(FLOOR_1080P30_BPS, ceiling_bps, tuning);
+        let applied = controller.target_bps();
+        Self {
+            controller,
+            applier: RateApplier::new(applied),
+            applied,
+        }
+    }
+}
+
+impl Control for Current {
+    fn start_bps(&self) -> u32 {
+        self.controller.target_bps()
+    }
+
+    fn observe(&mut self, viewer: u32, sample: Sample) {
+        self.controller.observe(viewer, sample);
+    }
+
+    fn encoder_skipped(&mut self) {
+        self.controller.encoder_skipped();
+    }
+
+    fn tick(&mut self, now: Duration) -> TickOutcome {
+        let decision = self.controller.tick(now);
+        let change = self.applier.update(now, &decision).map(|c| c.to_bps);
+        if let Some(bps) = change {
+            self.applied = bps;
+        }
+        TickOutcome {
+            applied_bps: self.applied,
+            change,
+            decreased: matches!(decision.action, Action::Decrease { .. }),
+        }
+    }
+}
+
+/// xorshift64*: small, fixed, the same on every build.
+#[derive(Debug, Clone)]
+struct Rng(u64);
+
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 ^= self.0 >> 12;
+        self.0 ^= self.0 << 25;
+        self.0 ^= self.0 >> 27;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    /// Uniform in [0, 1).
+    fn unit(&mut self) -> f64 {
+        (self.next() >> 11) as f64 / (1u64 << 53) as f64
+    }
+
+    /// Uniform in [1 - spread, 1 + spread].
+    fn around_one(&mut self, spread: f64) -> f64 {
+        1.0 + spread * (2.0 * self.unit() - 1.0)
+    }
+}
+
+/// The largest RTP payload (`rtp::RTP_MTU` 1200 less the 12-byte header).
+const MAX_PAYLOAD: usize = 1188;
+/// The RTP header, counted with the payload by the pacer and the NACK responder.
+const RTP_HEADER: usize = 12;
+/// A NACKed sequence number counts once per this long (`feedback::UNIQUE_NACK_WINDOW`).
+const UNIQUE_NACK_WINDOW: Duration = Duration::from_secs(1);
+/// A session counts in the backpressure until this long after its latest receiver report
+/// (`pressure::HEALTH_WINDOW`).
+const HEALTH_WINDOW: Duration = Duration::from_secs(3);
+/// A falling-behind session asks for a keyframe at most once per this long
+/// (`video::LAG_REQUEST_INTERVAL`).
+const LAG_REQUEST_INTERVAL: Duration = Duration::from_secs(1);
+
+/// RTP payload sizes of a NAL of `bytes`: one packet if it fits, else FU-A fragments, each with
+/// the 2-byte FU header and up to 1186 bytes of the NAL past its header byte.
+fn payload_sizes(bytes: usize) -> Vec<usize> {
+    if bytes <= MAX_PAYLOAD {
+        return vec![bytes];
+    }
+    let body = bytes - 1;
+    let per = MAX_PAYLOAD - 2;
+    (0..body.div_ceil(per))
+        .map(|i| 2 + per.min(body - i * per))
+        .collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NalKind {
+    Sps,
+    Pps,
+    Idr,
+    P,
+}
+
+impl NalKind {
+    fn keyframe(self) -> bool {
+        self != NalKind::P
+    }
+}
+
+/// One NAL as the encoder publishes it.
+#[derive(Debug, Clone, Copy)]
+struct Nal {
+    kind: NalKind,
+    bytes: usize,
+    /// Its access unit (the encoder's frame number), the unit's pts and packets in all
+    unit: u64,
+    pts: Duration,
+    unit_packets: u32,
+    published: Duration,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Rtp {
+    seq: u64,
+    payload: usize,
+    unit: u64,
+    unit_packets: u32,
+    pts: Duration,
+    keyframe: bool,
+    /// The first packet of a keyframe's unit (the SPS)
+    starts_keyframe: bool,
+    resend: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Packet {
+    Rtp(Rtp),
+    /// A sender report, by its number
+    Sr(usize),
+}
+
+impl Packet {
+    fn wire_bytes(&self, model: &Model) -> usize {
+        match self {
+            Packet::Rtp(r) => r.payload + RTP_HEADER + model.wire_overhead,
+            Packet::Sr(_) => model.sr_bytes,
+        }
+    }
+}
+
+/// A receiver report's block.
+#[derive(Debug, Clone, Copy)]
+struct Report {
+    fraction_lost: f64,
+    jitter: Duration,
+    /// The last sender report received (its number) and the time since
+    sr: Option<(usize, Duration)>,
+}
+
+#[derive(Debug, Clone)]
+enum Feedback {
+    Nack(Vec<u64>),
+    Pli,
+    Report(Report),
+}
+
+#[derive(Debug, Clone)]
+enum Ev {
+    /// A new screen picture (KWin, 60 Hz)
+    Screen,
+    /// The encoder pacer's wakeup, if still the one set
+    Wake(Duration),
+    /// An encoded access unit's NALs reach the session's channel
+    Publish(Vec<Nal>),
+    /// The session wrote its NAL's last packet
+    SessionFree,
+    /// A packet leaves the streamer for the link
+    Wire(Packet),
+    /// The bottleneck's head packet is out (if the generation still holds)
+    LinkOut(u64),
+    /// A packet reaches the browser
+    Arrive(Packet),
+    /// RTCP reaches the streamer
+    Feedback(Feedback),
+    ReceiverReport,
+    SenderReport,
+    NackProcess,
+    Measure,
+    Tick,
+    LinkRate(u32),
+}
+
+struct Queued {
+    at: Duration,
+    n: u64,
+    ev: Ev,
+}
+
+impl PartialEq for Queued {
+    fn eq(&self, other: &Self) -> bool {
+        (self.at, self.n) == (other.at, other.n)
+    }
+}
+impl Eq for Queued {}
+impl PartialOrd for Queued {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Queued {
+    // The earliest first (BinaryHeap is a max-heap), then in the order they were queued
+    fn cmp(&self, other: &Self) -> Ordering {
+        (other.at, other.n).cmp(&(self.at, self.n))
+    }
+}
+
+/// The session's counters (`feedback::LinkCounters`, what the samples are made of).
+#[derive(Debug, Clone, Copy, Default)]
+struct Counters {
+    packets_sent: u64,
+    bytes_sent: u64,
+    keyframes_sent: u64,
+    keyframe_bytes_sent: u64,
+    packets_asked_unique: u64,
+    reports: u64,
+    rtt: Option<Duration>,
+    jitter: Duration,
+    fraction_lost: f64,
+}
+
+/// `feedback::sample_between`.
+fn sample_between(previous: &Counters, now: &Counters, at: Duration) -> Sample {
+    let new_report = now.reports != previous.reports;
+    Sample {
+        at,
+        packets_sent: now.packets_sent - previous.packets_sent,
+        bytes_sent: now.bytes_sent - previous.bytes_sent,
+        packets_asked: now.packets_asked_unique - previous.packets_asked_unique,
+        new_report,
+        keyframe: now.keyframes_sent != previous.keyframes_sent,
+        keyframe_bytes: now.keyframe_bytes_sent - previous.keyframe_bytes_sent,
+        rtt: now.rtt.filter(|_| new_report),
+        jitter: new_report.then_some(now.jitter),
+        report_loss: new_report.then_some(now.fraction_lost),
+    }
+}
+
+/// A packet the NACK responder holds.
+#[derive(Debug, Clone, Copy)]
+struct Held {
+    rtp: Rtp,
+    at: Duration,
+    bytes: usize,
+    last_resent: Option<Duration>,
+}
+
+/// One NACK entry of the browser's list.
+#[derive(Debug, Clone, Copy)]
+struct NackEntry {
+    sent_at: Option<Duration>,
+    retries: u32,
+}
+
+/// An access unit the browser is assembling.
+#[derive(Debug, Clone, Copy)]
+struct Unit {
+    total: u32,
+    got: u32,
+    keyframe: bool,
+    max_seq: u64,
+}
+
+/// What a second looked like (at each controller tick).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Second {
+    pub at: Duration,
+    /// The rate applied to the encoder after the tick
+    pub target_bps: u32,
+    /// The RTT of the report the tick saw, if a new one came
+    pub rtt: Option<Duration>,
+    /// RTP bytes the session sent (resends included) and the browser got, over the second
+    pub sent_bps: f64,
+    pub delivered_bps: f64,
+    /// The fullest the bottleneck's buffer was (share of its limit)
+    pub queue_max: f64,
+    /// Frames the browser showed
+    pub decoded: u32,
+    /// Frames the encoder made, and skipped for the queues
+    pub encoded: u32,
+    pub skipped: u64,
+    pub decreased: bool,
+}
+
+/// What a run measured.
+#[derive(Debug, Clone)]
+pub struct Outcome {
+    pub scenario: &'static str,
+    pub duration: Duration,
+    pub seconds: Vec<Second>,
+    /// The applier's changes: when, from, to
+    pub changes: Vec<(Duration, u32, u32)>,
+    /// Time the bottleneck's buffer was over 80% full, in all and from 20 s on
+    pub queue_over_80: Duration,
+    pub queue_over_80_after_20: Duration,
+    /// Bytes put on the link (resends and sender reports included), dropped by the full
+    /// buffer, lost at random; from 20 s on too
+    pub sent_bytes: u64,
+    pub dropped_bytes: u64,
+    pub sent_bytes_after_20: u64,
+    pub dropped_bytes_after_20: u64,
+    pub lost_bytes: u64,
+    /// When the buffer dropped a packet
+    pub drops: Vec<Duration>,
+    pub plis: u32,
+    pub idrs: u32,
+    pub frames_decoded: u32,
+    /// (sample time, frames decoded so far) every 0.5 s, as the harness samples the browser
+    pub decoded_windows: Vec<(Duration, u32)>,
+    /// Every report's RTT, when it came
+    pub rtts: Vec<(Duration, Duration)>,
+    pub resends: u64,
+    /// NACKed sequence numbers in all, and once per second (the controller's count)
+    pub asked: u64,
+    pub asked_unique: u64,
+    /// Not resent: too old (or not held), before the keyframe, too soon, over budget
+    pub denied: [u64; 4],
+    /// Packets sent (new), and those the browser never got
+    pub packets_sent: u64,
+    pub packets_never_received: u64,
+}
+
+/// The run: the streamer's parts, the link and the browser, on one event queue.
+struct Sim<'a> {
+    model: Model,
+    control: &'a mut dyn Control,
+    pacer_factor: f64,
+    base: Instant,
+    now: Duration,
+    events: BinaryHeap<Queued>,
+    n: u64,
+    rng_loss: Rng,
+    rng_size: Rng,
+    rng_rtcp: Rng,
+
+    // The encoder
+    pacer: FramePacer,
+    wake_at: Option<Duration>,
+    next_screen: u64,
+    target_bps: u32,
+    next_unit: u64,
+    encoded_second: u32,
+
+    // The session
+    pacing: Pacing,
+    pacing_version: u64,
+    bucket: TokenBucket,
+    bucket_version: u64,
+    channel: VecDeque<Nal>,
+    lagged: bool,
+    gate_open: bool,
+    lag_pending: bool,
+    lag_last: Option<Duration>,
+    keyframe_bytes: Option<usize>,
+    last_keyframe_bytes: usize,
+    busy: bool,
+    current_published: Duration,
+    next_seq: u64,
+    counters: Counters,
+    previous: Option<Counters>,
+    last_skipped: u64,
+    unique: HashMap<u64, Duration>,
+    last_report_at: Option<Duration>,
+
+    // The NACK responder
+    held: HashMap<u64, Held>,
+    held_order: VecDeque<u64>,
+    held_bytes: usize,
+    newest_sent: Option<u64>,
+    keyframe_start: Option<u64>,
+    budget: Budget,
+
+    // RTCP
+    sr_sent: Vec<Duration>,
+
+    // The link
+    link_bps: u32,
+    loss: f64,
+    queue: VecDeque<Packet>,
+    backlog: usize,
+    generation: u64,
+
+    // The browser
+    newest: Option<u64>,
+    received: std::collections::HashSet<u64>,
+    nacks: BTreeMap<u64, NackEntry>,
+    cumulative_loss: i64,
+    report_loss_mark: i64,
+    report_newest_mark: Option<u64>,
+    jitter: f64,
+    last_transit: Option<f64>,
+    last_pts: Option<Duration>,
+    last_sr: Option<(usize, Duration)>,
+    units: BTreeMap<u64, Unit>,
+    next_decode: Option<u64>,
+    last_decoded: Option<Duration>,
+    last_pli: Option<Duration>,
+    last_keyframe_packet: Option<Duration>,
+
+    out: Outcome,
+    // This second's
+    sec_sent: u64,
+    sec_delivered: u64,
+    sec_queue_max: f64,
+    sec_decoded: u32,
+}
+
+/// Runs `scenario` with `control` deciding the rate.
+pub fn run(
+    scenario: &Scenario,
+    control: &mut dyn Control,
+    model: &Model,
+    pacer_factor: f64,
+    seed: u64,
+) -> Outcome {
+    let mut sim = Sim::new(scenario, control, model, pacer_factor, seed);
+    sim.start(scenario);
+    sim.run_until(scenario.duration);
+    sim.finish()
+}
+
+impl<'a> Sim<'a> {
+    fn new(
+        scenario: &Scenario,
+        control: &'a mut dyn Control,
+        model: &Model,
+        pacer_factor: f64,
+        seed: u64,
+    ) -> Self {
+        let start_bps = control.start_bps();
+        let pacing = Pacing::for_stream(start_bps, model.fps, pacer_factor);
+        let mut pacer = FramePacer::new(
+            model.fps,
+            KEEPALIVE,
+            IdrScheduler::new(model.gop_frames, model.min_forced_idr),
+        );
+        pacer.set_receivers(true);
+        pacer.request_keyframe_for(IdrReason::Join, Duration::ZERO);
+        Sim {
+            model: *model,
+            control,
+            pacer_factor,
+            base: Instant::now(),
+            now: Duration::ZERO,
+            events: BinaryHeap::new(),
+            n: 0,
+            rng_loss: Rng::new(seed),
+            rng_size: Rng::new(seed ^ 0x5157),
+            rng_rtcp: Rng::new(seed ^ 0xA11CE),
+            pacer,
+            wake_at: None,
+            next_screen: 0,
+            target_bps: start_bps,
+            next_unit: 0,
+            encoded_second: 0,
+            pacing,
+            pacing_version: 0,
+            bucket: TokenBucket::new(pacing),
+            bucket_version: 0,
+            channel: VecDeque::new(),
+            lagged: false,
+            gate_open: false,
+            lag_pending: false,
+            lag_last: None,
+            keyframe_bytes: None,
+            last_keyframe_bytes: 0,
+            busy: false,
+            current_published: Duration::ZERO,
+            next_seq: 0,
+            counters: Counters::default(),
+            previous: None,
+            last_skipped: 0,
+            unique: HashMap::new(),
+            last_report_at: None,
+            held: HashMap::new(),
+            held_order: VecDeque::new(),
+            held_bytes: 0,
+            newest_sent: None,
+            keyframe_start: None,
+            budget: Budget::default(),
+            sr_sent: Vec::new(),
+            link_bps: scenario.link[0].1,
+            loss: scenario.loss,
+            queue: VecDeque::new(),
+            backlog: 0,
+            generation: 0,
+            newest: None,
+            received: std::collections::HashSet::new(),
+            nacks: BTreeMap::new(),
+            cumulative_loss: 0,
+            report_loss_mark: 0,
+            report_newest_mark: None,
+            jitter: 0.0,
+            last_transit: None,
+            last_pts: None,
+            last_sr: None,
+            units: BTreeMap::new(),
+            next_decode: None,
+            last_decoded: None,
+            last_pli: None,
+            last_keyframe_packet: None,
+            out: Outcome {
+                scenario: scenario.name,
+                duration: scenario.duration,
+                seconds: Vec::new(),
+                changes: Vec::new(),
+                queue_over_80: Duration::ZERO,
+                queue_over_80_after_20: Duration::ZERO,
+                sent_bytes: 0,
+                dropped_bytes: 0,
+                sent_bytes_after_20: 0,
+                dropped_bytes_after_20: 0,
+                lost_bytes: 0,
+                drops: Vec::new(),
+                plis: 0,
+                idrs: 0,
+                frames_decoded: 0,
+                decoded_windows: Vec::new(),
+                rtts: Vec::new(),
+                resends: 0,
+                asked: 0,
+                asked_unique: 0,
+                denied: [0; 4],
+                packets_sent: 0,
+                packets_never_received: 0,
+            },
+            sec_sent: 0,
+            sec_delivered: 0,
+            sec_queue_max: 0.0,
+            sec_decoded: 0,
+        }
+    }
+
+    /// Queues the timers and the scenario's link changes.
+    fn start(&mut self, scenario: &Scenario) {
+        let m = self.model;
+        self.push(Duration::ZERO, Ev::Screen);
+        self.push(Duration::ZERO, Ev::Measure);
+        self.push(Duration::ZERO, Ev::SenderReport);
+        let first_rr = m.rr_interval.mul_f64(self.rng_rtcp.around_one(0.5));
+        self.push(first_rr, Ev::ReceiverReport);
+        self.push(m.nack_process, Ev::NackProcess);
+        self.push(m.first_tick, Ev::Tick);
+        for &(at, bps) in &scenario.link[1..] {
+            self.push(at, Ev::LinkRate(bps));
+        }
+    }
+
+    /// Handles every event up to `end`.
+    fn run_until(&mut self, end: Duration) {
+        while self.events.peek().is_some_and(|q| q.at <= end) {
+            let Some(q) = self.events.pop() else {
+                break;
+            };
+            self.now = q.at;
+            self.handle(q.ev);
+        }
+    }
+
+    fn finish(mut self) -> Outcome {
+        self.out.packets_sent = self.counters.packets_sent;
+        self.out.packets_never_received = (0..self.newest.map_or(0, |n| n + 1))
+            .filter(|seq| !self.received.contains(seq))
+            .count() as u64;
+        self.out
+    }
+
+    fn push(&mut self, at: Duration, ev: Ev) {
+        self.n += 1;
+        self.events.push(Queued { at, n: self.n, ev });
+    }
+
+    fn instant(&self, t: Duration) -> Instant {
+        self.base + t
+    }
+
+    fn handle(&mut self, ev: Ev) {
+        let t = self.now;
+        match ev {
+            Ev::Screen => {
+                self.pacer.frame_arrived(t);
+                self.encoder_poll();
+                self.next_screen += 1;
+                let next = Duration::from_secs(1) * self.next_screen as u32 / self.model.screen_hz;
+                self.push(next, Ev::Screen);
+            }
+            Ev::Wake(at) => {
+                if self.wake_at == Some(at) {
+                    self.wake_at = None;
+                    self.encoder_poll();
+                }
+            }
+            Ev::Publish(nals) => {
+                for nal in nals {
+                    if self.channel.len() >= self.model.channel_capacity {
+                        self.channel.pop_front();
+                        self.lagged = true;
+                    }
+                    self.channel.push_back(nal);
+                }
+                self.session_take();
+            }
+            Ev::SessionFree => {
+                self.busy = false;
+                self.session_take();
+            }
+            Ev::Wire(packet) => self.wire(packet),
+            Ev::LinkOut(generation) => self.link_out(generation),
+            Ev::Arrive(packet) => self.arrive(packet),
+            Ev::Feedback(feedback) => self.feedback(feedback),
+            Ev::ReceiverReport => self.receiver_report(),
+            Ev::SenderReport => {
+                if self.counters.packets_sent > 0 {
+                    let id = self.sr_sent.len();
+                    self.sr_sent.push(t);
+                    self.wire(Packet::Sr(id));
+                }
+                self.push(t + self.model.sr_interval, Ev::SenderReport);
+            }
+            Ev::NackProcess => {
+                self.send_nacks(false);
+                self.push(t + self.model.nack_process, Ev::NackProcess);
+            }
+            Ev::Measure => self.measure(),
+            Ev::Tick => self.tick(),
+            Ev::LinkRate(bps) => {
+                self.link_bps = bps;
+                self.generation += 1;
+                if let Some(head) = self.queue.front() {
+                    let done = t + self.serialization(head.wire_bytes(&self.model));
+                    self.push(done, Ev::LinkOut(self.generation));
+                }
+            }
+        }
+    }
+
+    // --- The encoder ---
+
+    /// The longest wait in the session's queue, as the backpressure reads it: only while the
+    /// session counts (a receiver report within the last 3 s).
+    fn pressure_wait(&self) -> Duration {
+        let healthy = self
+            .last_report_at
+            .is_some_and(|at| self.now.saturating_sub(at) < HEALTH_WINDOW);
+        if healthy && self.busy {
+            self.now.saturating_sub(self.current_published)
+        } else {
+            Duration::ZERO
+        }
+    }
+
+    fn encoder_poll(&mut self) {
+        let t = self.now;
+        if let Some(encode) = self.pacer.poll_under(t, self.pressure_wait()) {
+            self.produce(encode.idr, encode.pts);
+        }
+        if let Some(at) = self.pacer.next_wakeup() {
+            let at = at.max(t + Duration::from_micros(1)).max(t);
+            if self.wake_at != Some(at) {
+                self.wake_at = Some(at);
+                self.push(at, Ev::Wake(at));
+            }
+        }
+    }
+
+    fn produce(&mut self, idr: bool, pts: Duration) {
+        let m = self.model;
+        let unit = self.next_unit;
+        self.next_unit += 1;
+        self.encoded_second += 1;
+        let nals: Vec<(NalKind, usize)> = if idr {
+            self.out.idrs += 1;
+            let bytes = m.idr_bytes * self.rng_size.around_one(m.idr_spread);
+            vec![
+                (NalKind::Sps, 20),
+                (NalKind::Pps, 8),
+                (NalKind::Idr, bytes as usize),
+            ]
+        } else {
+            let rate = f64::from(self.target_bps).max(m.qp_ceiling_bps);
+            let bytes = rate / f64::from(m.fps) / 8.0 * self.rng_size.around_one(m.p_spread);
+            vec![(NalKind::P, bytes as usize)]
+        };
+        let unit_packets = nals
+            .iter()
+            .map(|&(_, bytes)| payload_sizes(bytes).len() as u32)
+            .sum();
+        let published = self.now + m.encode_time;
+        let nals = nals
+            .into_iter()
+            .map(|(kind, bytes)| Nal {
+                kind,
+                bytes,
+                unit,
+                pts,
+                unit_packets,
+                published,
+            })
+            .collect();
+        self.push(published, Ev::Publish(nals));
+    }
+
+    fn request_keyframe(&mut self, reason: IdrReason) {
+        self.pacer.request_keyframe_for(reason, self.now);
+        self.encoder_poll();
+    }
+
+    // --- The session (`video::forward_frames_paced`) ---
+
+    /// `video::LagRequests::poll`.
+    fn lag_poll(&mut self) -> bool {
+        if !self.lag_pending
+            || self
+                .lag_last
+                .is_some_and(|last| self.now.saturating_sub(last) < LAG_REQUEST_INTERVAL)
+        {
+            return false;
+        }
+        self.lag_pending = false;
+        self.lag_last = Some(self.now);
+        true
+    }
+
+    fn fell_behind(&mut self) {
+        self.lag_pending = true;
+        if self.lag_poll() {
+            self.request_keyframe(IdrReason::Lag);
+        }
+    }
+
+    fn session_take(&mut self) {
+        let t = self.now;
+        while !self.busy {
+            if std::mem::take(&mut self.lagged) {
+                self.gate_open = false;
+                self.fell_behind();
+            }
+            let Some(nal) = self.channel.pop_front() else {
+                break;
+            };
+            self.current_published = nal.published;
+            if nal.kind == NalKind::Sps {
+                self.lag_pending = false;
+                self.keyframe_bytes = Some(0);
+            } else if self.lag_poll() {
+                self.request_keyframe(IdrReason::Lag);
+            }
+            if let Some(bytes) = self.keyframe_bytes.as_mut() {
+                *bytes += nal.bytes;
+                if nal.kind == NalKind::Idr {
+                    self.last_keyframe_bytes = *bytes;
+                    self.keyframe_bytes = None;
+                }
+            }
+            let waited = t.saturating_sub(nal.published);
+            let limit = queue_limit(Some(self.pacing), self.last_keyframe_bytes);
+            if self.gate_open && !nal.kind.keyframe() && waited > limit {
+                self.gate_open = false;
+                self.fell_behind();
+                continue;
+            }
+            if !self.gate_open && nal.kind != NalKind::Sps {
+                continue;
+            }
+            self.gate_open = true;
+            self.write(nal);
+        }
+    }
+
+    /// Schedules `nal`'s packets through the bucket; the session is busy until the last.
+    fn write(&mut self, nal: Nal) {
+        if self.bucket_version != self.pacing_version {
+            self.bucket.set_pacing(self.pacing);
+            self.bucket_version = self.pacing_version;
+        }
+        let sizes = payload_sizes(nal.bytes);
+        let times = self.bucket.schedule(
+            self.instant(self.now),
+            sizes.iter().map(|s| s + RTP_HEADER),
+            nal.kind.keyframe(),
+        );
+        let mut last = self.now;
+        for (i, (&payload, at)) in sizes.iter().zip(times).enumerate() {
+            let at = at.duration_since(self.base);
+            let rtp = Rtp {
+                seq: self.next_seq,
+                payload,
+                unit: nal.unit,
+                unit_packets: nal.unit_packets,
+                pts: nal.pts,
+                keyframe: nal.kind.keyframe(),
+                starts_keyframe: nal.kind == NalKind::Sps && i == 0,
+                resend: false,
+            };
+            self.next_seq += 1;
+            self.push(at, Ev::Wire(Packet::Rtp(rtp)));
+            last = last.max(at);
+        }
+        self.busy = true;
+        self.push(last, Ev::SessionFree);
+    }
+
+    /// A packet leaves the streamer: counted, held for resends, onto the link.
+    fn wire(&mut self, packet: Packet) {
+        let t = self.now;
+        if let Packet::Rtp(rtp) = packet {
+            let bytes = (rtp.payload + RTP_HEADER) as u64;
+            self.sec_sent += bytes;
+            if rtp.resend {
+                self.out.resends += 1;
+            } else {
+                let c = &mut self.counters;
+                c.packets_sent += 1;
+                c.bytes_sent += rtp.payload as u64;
+                if rtp.keyframe {
+                    c.keyframe_bytes_sent += rtp.payload as u64;
+                }
+                if rtp.starts_keyframe {
+                    c.keyframes_sent += 1;
+                    self.keyframe_start = Some(rtp.seq);
+                }
+                self.newest_sent = Some(rtp.seq);
+                self.held.insert(
+                    rtp.seq,
+                    Held {
+                        rtp,
+                        at: t,
+                        bytes: rtp.payload + RTP_HEADER,
+                        last_resent: None,
+                    },
+                );
+                self.held_order.push_back(rtp.seq);
+                self.held_bytes += rtp.payload + RTP_HEADER;
+                self.expire_held();
+            }
+        }
+        self.enqueue(packet);
+    }
+
+    fn expire_held(&mut self) {
+        while let Some(&seq) = self.held_order.front() {
+            match self.held.get(&seq) {
+                Some(h) if self.now.saturating_sub(h.at) <= MAX_AGE => break,
+                Some(h) => {
+                    self.held_bytes -= h.bytes;
+                    self.held.remove(&seq);
+                }
+                None => {}
+            }
+            self.held_order.pop_front();
+        }
+    }
+
+    /// The NACK responder's answer (`nack_responder::NackResponder::answer`).
+    fn answer(&mut self, seqs: &[u64]) {
+        let t = self.now;
+        self.expire_held();
+        let reference = f64::from(self.target_bps).max(self.held_bytes as f64 * 8.0);
+        let interval = self
+            .counters
+            .rtt
+            .unwrap_or_default()
+            .max(MIN_RESEND_INTERVAL);
+        let now = self.instant(t);
+        for &seq in seqs {
+            let Some(held) = self.held.get_mut(&seq) else {
+                self.out.denied[0] += 1;
+                continue;
+            };
+            let denial = if t.saturating_sub(held.at) > MAX_AGE {
+                Some(0)
+            } else if self.keyframe_start.is_some_and(|start| seq < start) {
+                Some(1)
+            } else if held
+                .last_resent
+                .is_some_and(|at| t.saturating_sub(at) < interval)
+            {
+                Some(2)
+            } else if !self.budget.take(held.bytes, reference, now) {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(reason) = denial {
+                self.out.denied[reason] += 1;
+            } else {
+                held.last_resent = Some(t);
+                let rtp = Rtp {
+                    resend: true,
+                    ..held.rtp
+                };
+                self.wire(Packet::Rtp(rtp));
+            }
+        }
+    }
+
+    fn feedback(&mut self, feedback: Feedback) {
+        let t = self.now;
+        match feedback {
+            Feedback::Nack(seqs) => {
+                self.out.asked += seqs.len() as u64;
+                for &seq in &seqs {
+                    let fresh = self
+                        .unique
+                        .get(&seq)
+                        .is_none_or(|&at| t.saturating_sub(at) >= UNIQUE_NACK_WINDOW);
+                    if fresh {
+                        self.unique.insert(seq, t);
+                        self.counters.packets_asked_unique += 1;
+                        self.out.asked_unique += 1;
+                    }
+                }
+                self.answer(&seqs);
+            }
+            Feedback::Pli => self.request_keyframe(IdrReason::Viewer),
+            Feedback::Report(report) => {
+                let rtt = report.sr.and_then(|(id, since)| {
+                    self.sr_sent
+                        .get(id)
+                        .map(|&sent| t.saturating_sub(sent).saturating_sub(since))
+                });
+                let c = &mut self.counters;
+                c.reports += 1;
+                c.rtt = rtt;
+                c.jitter = report.jitter;
+                c.fraction_lost = report.fraction_lost;
+                self.last_report_at = Some(t);
+                if let Some(rtt) = rtt {
+                    self.out.rtts.push((t, rtt));
+                }
+            }
+        }
+    }
+
+    // --- The link (netem loss, then tbf) ---
+
+    fn serialization(&self, wire_bytes: usize) -> Duration {
+        Duration::from_secs_f64(wire_bytes as f64 * 8.0 / f64::from(self.link_bps))
+    }
+
+    fn limit(&self) -> usize {
+        (f64::from(self.link_bps) / 8.0 * self.model.tbf_latency.as_secs_f64()) as usize
+            + self.model.tbf_burst
+    }
+
+    fn enqueue(&mut self, packet: Packet) {
+        let t = self.now;
+        let wire = packet.wire_bytes(&self.model);
+        let after_20 = t >= Duration::from_secs(20);
+        self.out.sent_bytes += wire as u64;
+        if after_20 {
+            self.out.sent_bytes_after_20 += wire as u64;
+        }
+        if self.loss > 0.0 && self.rng_loss.unit() < self.loss {
+            self.out.lost_bytes += wire as u64;
+            return;
+        }
+        if self.backlog + wire > self.limit() {
+            self.out.dropped_bytes += wire as u64;
+            if after_20 {
+                self.out.dropped_bytes_after_20 += wire as u64;
+            }
+            self.out.drops.push(t);
+            return;
+        }
+        self.queue.push_back(packet);
+        self.backlog += wire;
+        if self.queue.len() == 1 {
+            self.push(t + self.serialization(wire), Ev::LinkOut(self.generation));
+        }
+    }
+
+    fn link_out(&mut self, generation: u64) {
+        if generation != self.generation {
+            return;
+        }
+        let t = self.now;
+        let Some(packet) = self.queue.pop_front() else {
+            return;
+        };
+        self.backlog -= packet.wire_bytes(&self.model);
+        self.push(t + self.model.one_way, Ev::Arrive(packet));
+        if let Some(head) = self.queue.front() {
+            let done = t + self.serialization(head.wire_bytes(&self.model));
+            self.push(done, Ev::LinkOut(self.generation));
+        }
+    }
+
+    /// RTCP from the browser: 50 ms, no queue, no loss.
+    fn send_back(&mut self, feedback: Feedback) {
+        let at = self.now + self.model.one_way;
+        self.push(at, Ev::Feedback(feedback));
+    }
+
+    // --- The browser ---
+
+    fn arrive(&mut self, packet: Packet) {
+        let t = self.now;
+        let rtp = match packet {
+            Packet::Sr(id) => {
+                self.last_sr = Some((id, t));
+                return;
+            }
+            Packet::Rtp(rtp) => rtp,
+        };
+        self.sec_delivered += (rtp.payload + RTP_HEADER) as u64;
+        if rtp.keyframe {
+            self.last_keyframe_packet = Some(t);
+        }
+        let fresh = self.received.insert(rtp.seq);
+        match self.newest {
+            None => {
+                self.newest = Some(rtp.seq);
+                self.report_newest_mark = Some(rtp.seq.saturating_sub(1));
+            }
+            Some(newest) if rtp.seq > newest => {
+                for seq in newest + 1..rtp.seq {
+                    self.nacks.insert(
+                        seq,
+                        NackEntry {
+                            sent_at: None,
+                            retries: 0,
+                        },
+                    );
+                }
+                self.cumulative_loss += (rtp.seq - newest - 1) as i64;
+                self.newest = Some(rtp.seq);
+                // RFC 3550 jitter, between frames, in-order packets that are not resends
+                if !rtp.resend && self.last_pts != Some(rtp.pts) {
+                    let transit = t.as_secs_f64() - rtp.pts.as_secs_f64();
+                    if let Some(last) = self.last_transit {
+                        self.jitter += ((transit - last).abs() - self.jitter) / 16.0;
+                    }
+                    self.last_transit = Some(transit);
+                    self.last_pts = Some(rtp.pts);
+                }
+                self.send_nacks(true);
+            }
+            Some(_) => {
+                self.nacks.remove(&rtp.seq);
+                if fresh {
+                    self.cumulative_loss -= 1;
+                }
+            }
+        }
+        if !fresh {
+            return;
+        }
+        let unit = self.units.entry(rtp.unit).or_insert(Unit {
+            total: rtp.unit_packets,
+            got: 0,
+            keyframe: rtp.keyframe,
+            max_seq: rtp.seq,
+        });
+        unit.got += 1;
+        unit.max_seq = unit.max_seq.max(rtp.seq);
+        self.decode();
+    }
+
+    /// Shows what can be shown: the next frame if whole, else a later whole IDR.
+    fn decode(&mut self) {
+        let whole = |u: &Unit| u.got >= u.total;
+        loop {
+            let next = match self.next_decode {
+                Some(n) if self.units.get(&n).is_some_and(whole) => Some(n),
+                _ => {
+                    let from = self.next_decode.unwrap_or(0);
+                    self.units
+                        .range(from..)
+                        .find(|(_, u)| u.keyframe && whole(u))
+                        .map(|(&k, _)| k)
+                }
+            };
+            let Some(n) = next else {
+                return;
+            };
+            let max_seq = self.units[&n].max_seq;
+            self.units = self.units.split_off(&(n + 1));
+            self.next_decode = Some(n + 1);
+            self.last_decoded = Some(self.now);
+            self.out.frames_decoded += 1;
+            self.sec_decoded += 1;
+            // libwebrtc's ClearUpTo: nothing before a frame shown is asked for again
+            self.nacks = self.nacks.split_off(&(max_seq + 1));
+        }
+    }
+
+    /// The NACK list: the new entries at once (`fresh`), else those due again.
+    fn send_nacks(&mut self, fresh: bool) {
+        let t = self.now;
+        let (retry, retries) = (self.model.nack_retry, self.model.nack_retries);
+        let mut batch = Vec::new();
+        self.nacks.retain(|&seq, e| {
+            let due = match e.sent_at {
+                None => fresh,
+                Some(at) => !fresh && t.saturating_sub(at) >= retry,
+            };
+            if due {
+                batch.push(seq);
+                e.sent_at = Some(t);
+                e.retries += 1;
+            }
+            e.retries < retries
+        });
+        if !batch.is_empty() {
+            self.send_back(Feedback::Nack(batch));
+        }
+    }
+
+    fn receiver_report(&mut self) {
+        let t = self.now;
+        if let Some(newest) = self.newest {
+            let mark = self.report_newest_mark.unwrap_or(newest);
+            let expected = newest.saturating_sub(mark) as i64;
+            let lost = self.cumulative_loss - self.report_loss_mark;
+            let fraction_lost = if expected > 0 && lost > 0 {
+                (lost as f64 / expected as f64).min(255.0 / 256.0)
+            } else {
+                0.0
+            };
+            self.report_newest_mark = Some(newest);
+            self.report_loss_mark = self.cumulative_loss;
+            let report = Report {
+                fraction_lost,
+                jitter: Duration::from_secs_f64(self.jitter),
+                sr: self.last_sr.map(|(id, at)| (id, t.saturating_sub(at))),
+            };
+            self.send_back(Feedback::Report(report));
+        }
+        let next = self
+            .model
+            .rr_interval
+            .mul_f64(self.rng_rtcp.around_one(0.5));
+        self.push(t + next, Ev::ReceiverReport);
+    }
+
+    // --- Measuring, the PLI timer, the controller ---
+
+    fn measure(&mut self) {
+        let t = self.now;
+        let m = self.model;
+        let fill = self.backlog as f64 / self.limit() as f64;
+        self.sec_queue_max = self.sec_queue_max.max(fill);
+        if fill > 0.8 {
+            self.out.queue_over_80 += m.step;
+            if t >= Duration::from_secs(20) {
+                self.out.queue_over_80_after_20 += m.step;
+            }
+        }
+        // libwebrtc: no frame to show for 3 s asks for a keyframe, unless one is arriving
+        let since = self
+            .last_decoded
+            .into_iter()
+            .chain(self.last_pli)
+            .max()
+            .unwrap_or(Duration::ZERO);
+        let arriving = self
+            .last_keyframe_packet
+            .is_some_and(|k| t.saturating_sub(k) < m.keyframe_arriving);
+        if t.saturating_sub(since) >= m.pli_after && !arriving {
+            self.last_pli = Some(t);
+            self.out.plis += 1;
+            self.send_back(Feedback::Pli);
+        }
+        // The harness samples the browser every 0.5 s
+        if t.as_millis().is_multiple_of(500) {
+            self.out.decoded_windows.push((t, self.out.frames_decoded));
+        }
+        self.push(t + m.step, Ev::Measure);
+    }
+
+    fn tick(&mut self) {
+        let t = self.now;
+        let current = self.counters;
+        let mut rtt = None;
+        if current.packets_sent > 0 {
+            let previous = self.previous.replace(current).unwrap_or(current);
+            let sample = sample_between(&previous, &current, t);
+            rtt = sample.rtt;
+            self.control.observe(0, sample);
+        }
+        let skipped = self.pacer.skipped();
+        if skipped > self.last_skipped {
+            self.control.encoder_skipped();
+        }
+        let skipped_second = skipped - self.last_skipped;
+        self.last_skipped = skipped;
+        let outcome = self.control.tick(t);
+        if let Some(bps) = outcome.change {
+            self.out.changes.push((t, self.target_bps, bps));
+            self.target_bps = bps;
+            self.pacing = Pacing::for_stream(bps, self.model.fps, self.pacer_factor);
+            self.pacing_version += 1;
+        }
+        let seconds = self.model.tick.as_secs_f64();
+        self.out.seconds.push(Second {
+            at: t,
+            target_bps: self.target_bps,
+            rtt,
+            sent_bps: self.sec_sent as f64 * 8.0 / seconds,
+            delivered_bps: self.sec_delivered as f64 * 8.0 / seconds,
+            queue_max: self.sec_queue_max,
+            decoded: self.sec_decoded,
+            encoded: self.encoded_second,
+            skipped: skipped_second,
+            decreased: outcome.decreased,
+        });
+        self.sec_sent = 0;
+        self.sec_delivered = 0;
+        self.sec_queue_max = 0.0;
+        self.sec_decoded = 0;
+        self.encoded_second = 0;
+        self.push(t + self.model.tick, Ev::Tick);
+    }
+}
+
+/// The numbers of a run, as the harness's analyze.py takes them where it has the same ones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Summary {
+    pub scenario: &'static str,
+    /// Rate changes down, and direction reversals over all changes (analyze.py's)
+    pub decreases: usize,
+    pub reversals: usize,
+    /// Decreases from 20 s on
+    pub decreases_after_20: usize,
+    /// The applied target from 20 s on: lowest, highest
+    pub target_after_20: (u32, u32),
+    /// From when the target stays within 15% of its median over the last 20 s (None: it does
+    /// not by the end)
+    pub settled_at: Option<Duration>,
+    /// When the target first reached the ceiling
+    pub ceiling_at: Option<Duration>,
+    pub queue_over_80_after_20: Duration,
+    /// Bytes the full buffer dropped, per byte put on the link: in all, and from 20 s on
+    pub dropped_share: f64,
+    pub dropped_share_after_20: f64,
+    /// What the browser got from 20 s on, bit/s
+    pub delivered_after_20: f64,
+    /// Stalls of 1 s or more (0.5 s samples), in all and after adaptation (analyze.py: from
+    /// the first decrease + 5 s, a stall counting whole if it overlaps)
+    pub stalls: usize,
+    pub stall_time: Duration,
+    pub stall_time_after_adaptation: Duration,
+    pub plis_per_minute: f64,
+    pub fps: f64,
+    /// Reports with the RTT within 50 ms of the run's lowest, and 300 ms or more over it
+    pub rtt_low: usize,
+    pub rtt_high: usize,
+    /// After a link drop (scenario H, at 30 s): how long the buffer kept dropping
+    pub overflow_after_drop: Option<Duration>,
+}
+
+impl Outcome {
+    pub fn summary(&self, ceiling_bps: u32, link_drop: Option<Duration>) -> Summary {
+        let s20 = Duration::from_secs(20);
+        let directions: Vec<bool> = self.changes.iter().map(|&(_, a, b)| b > a).collect();
+        let reversals = directions.windows(2).filter(|w| w[0] != w[1]).count();
+        let decreases: Vec<Duration> = self
+            .changes
+            .iter()
+            .filter(|&&(_, a, b)| b < a)
+            .map(|&(t, _, _)| t)
+            .collect();
+        let late: Vec<&Second> = self.seconds.iter().filter(|s| s.at >= s20).collect();
+        let target_after_20 = (
+            late.iter().map(|s| s.target_bps).min().unwrap_or(0),
+            late.iter().map(|s| s.target_bps).max().unwrap_or(0),
+        );
+        let tail: Vec<u32> = self
+            .seconds
+            .iter()
+            .filter(|s| s.at + s20 >= self.duration)
+            .map(|s| s.target_bps)
+            .collect();
+        let settled_at = median(&tail).and_then(|settled| {
+            let inside = |s: &Second| (f64::from(s.target_bps) - settled).abs() <= 0.15 * settled;
+            match self.seconds.iter().rposition(|s| !inside(s)) {
+                None => self.seconds.first().map(|s| s.at),
+                Some(i) => self.seconds.get(i + 1).map(|s| s.at),
+            }
+        });
+        let ceiling_at = self
+            .seconds
+            .iter()
+            .find(|s| s.target_bps >= ceiling_bps)
+            .map(|s| s.at);
+        let share = |dropped: u64, sent: u64| dropped as f64 / (sent.max(1)) as f64;
+        let delivered_after_20 =
+            late.iter().map(|s| s.delivered_bps).sum::<f64>() / late.len().max(1) as f64;
+
+        // analyze.py's stalls: a 0.5 s sample with no new frame starts one at the sample
+        // before; it ends at the next sample that has one
+        let mut stalls = Vec::new();
+        let mut since = None;
+        for w in self.decoded_windows.windows(2) {
+            let ((a_at, a), (b_at, b)) = (w[0], w[1]);
+            if b <= a {
+                since = since.or(Some(a_at));
+            } else if let Some(from) = since.take() {
+                stalls.push((from, b_at - from));
+            }
+        }
+        if let (Some(from), Some(&(end, _))) = (since, self.decoded_windows.last()) {
+            stalls.push((from, end - from));
+        }
+        let long: Vec<(Duration, Duration)> = stalls
+            .into_iter()
+            .filter(|&(_, l)| l >= Duration::from_millis(900))
+            .collect();
+        let adapted = decreases.first().copied().unwrap_or_default() + Duration::from_secs(5);
+        let minutes = self.duration.as_secs_f64() / 60.0;
+        let lowest = self.rtts.iter().map(|&(_, r)| r).min().unwrap_or_default();
+        let overflow_after_drop = link_drop.map(|at| {
+            self.drops
+                .iter()
+                .filter(|&&d| d >= at && d < at + Duration::from_secs(30))
+                .max()
+                .map_or(Duration::ZERO, |&d| d - at)
+        });
+        Summary {
+            scenario: self.scenario,
+            decreases: decreases.len(),
+            reversals,
+            decreases_after_20: decreases.iter().filter(|&&t| t >= s20).count(),
+            target_after_20,
+            settled_at,
+            ceiling_at,
+            queue_over_80_after_20: self.queue_over_80_after_20,
+            dropped_share: share(self.dropped_bytes, self.sent_bytes),
+            dropped_share_after_20: share(self.dropped_bytes_after_20, self.sent_bytes_after_20),
+            delivered_after_20,
+            stalls: long.len(),
+            stall_time: long.iter().map(|&(_, l)| l).sum(),
+            stall_time_after_adaptation: long
+                .iter()
+                .filter(|&&(s, l)| s + l > adapted)
+                .map(|&(_, l)| l)
+                .sum(),
+            plis_per_minute: f64::from(self.plis) / minutes,
+            fps: f64::from(self.frames_decoded) / self.duration.as_secs_f64(),
+            rtt_low: self
+                .rtts
+                .iter()
+                .filter(|&&(_, r)| r < lowest + Duration::from_millis(50))
+                .count(),
+            rtt_high: self
+                .rtts
+                .iter()
+                .filter(|&&(_, r)| r >= lowest + Duration::from_millis(300))
+                .count(),
+            overflow_after_drop,
+        }
+    }
+}
+
+/// The middle value (the mean of the two middle ones for an even count).
+fn median(values: &[u32]) -> Option<f64> {
+    let mut v: Vec<u32> = values.to_vec();
+    v.sort_unstable();
+    match v.len() {
+        0 => None,
+        n if n % 2 == 1 => Some(f64::from(v[n / 2])),
+        n => Some((f64::from(v[n / 2 - 1]) + f64::from(v[n / 2])) / 2.0),
+    }
+}
+
+/// When a scenario's link drops (H: the first change to a lower rate).
+pub fn link_drop(scenario: &Scenario) -> Option<Duration> {
+    scenario
+        .link
+        .windows(2)
+        .find(|w| w[1].1 < w[0].1)
+        .map(|w| w[1].0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::send_pacer::DEFAULT_PACER_FACTOR;
+
+    const S: Duration = Duration::from_secs(1);
+
+    /// A controller that never moves the rate.
+    struct Fixed(u32);
+
+    impl Control for Fixed {
+        fn start_bps(&self) -> u32 {
+            self.0
+        }
+        fn observe(&mut self, _viewer: u32, _sample: Sample) {}
+        fn encoder_skipped(&mut self) {}
+        fn tick(&mut self, _now: Duration) -> TickOutcome {
+            TickOutcome {
+                applied_bps: self.0,
+                change: None,
+                decreased: false,
+            }
+        }
+    }
+
+    fn scenario(name: &str, seconds: u64) -> Scenario {
+        Scenario {
+            duration: S * seconds as u32,
+            ..Scenario::by_name(name).unwrap()
+        }
+    }
+
+    fn fixed(bps: u32, scenario: &Scenario, seed: u64) -> Outcome {
+        let mut control = Fixed(bps);
+        run(
+            scenario,
+            &mut control,
+            &Model::default(),
+            DEFAULT_PACER_FACTOR,
+            seed,
+        )
+    }
+
+    fn current(scenario: &Scenario, seed: u64) -> Outcome {
+        let model = Model::default();
+        let mut control = Current::new(model.ceiling_bps, Tuning::default());
+        run(scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
+    }
+
+    #[test]
+    fn test_payload_sizes_follow_the_fu_a_split() {
+        assert_eq!(payload_sizes(1_188), [1_188]);
+        // 1 188 bytes past the header byte: 1 186 in the first fragment, 2 in the second
+        assert_eq!(payload_sizes(1_189), [1_188, 4]);
+        let idr = payload_sizes(87_000);
+        assert_eq!(idr.len(), 74);
+        assert_eq!(idr.iter().sum::<usize>(), 87_000 - 1 + 2 * 74);
+    }
+
+    #[test]
+    fn test_under_the_link_the_rtt_is_the_base_and_nothing_drops() {
+        let o = fixed(1_500_000, &scenario("C", 20), 1);
+        assert!(!o.rtts.is_empty());
+        for &(_, rtt) in &o.rtts {
+            assert!(rtt >= 100 * MS && rtt < 110 * MS, "{rtt:?}");
+        }
+        assert_eq!(o.dropped_bytes, 0);
+        assert_eq!(o.plis, 0);
+        assert!(o.frames_decoded > 0);
+    }
+
+    #[test]
+    fn test_the_encoder_skips_what_the_pacer_cannot_send() {
+        // 1.5 Mbit/s: the pacer sends 1.95, the encoder makes ~3.4 at its QP ceiling
+        let o = fixed(1_500_000, &scenario("C", 20), 1);
+        let late: Vec<&Second> = o.seconds.iter().filter(|s| s.at >= 5 * S).collect();
+        let skipped: u64 = late.iter().map(|s| s.skipped).sum();
+        let encoded: u32 = late.iter().map(|s| s.encoded).sum();
+        assert!(skipped > 0);
+        assert!(f64::from(encoded) / (late.len() as f64) < 25.0, "{encoded}");
+        let sent = late.iter().map(|s| s.sent_bps).sum::<f64>() / late.len() as f64;
+        // The pacer's 1.3 x, the IDRs' boost and the RTP headers
+        assert!((1_800_000.0..2_400_000.0).contains(&sent), "{sent}");
+    }
+
+    #[test]
+    fn test_over_the_link_the_buffer_fills_to_400_ms_and_drops() {
+        // 4 Mbit/s into 2.5: the pacer alone sends 5.2
+        let o = fixed(4_000_000, &scenario("E2", 20), 1);
+        let worst = o.rtts.iter().map(|&(_, r)| r).max().unwrap();
+        assert!(worst >= 480 * MS && worst <= 520 * MS, "{worst:?}");
+        assert!(o.dropped_bytes > 0);
+        assert!(o.queue_over_80 > 5 * S, "{:?}", o.queue_over_80);
+    }
+
+    #[test]
+    fn test_a_link_change_reaches_the_buffer() {
+        // 2.2 Mbit/s, ~3 on the wire with the pacer's 1.3 x: fits 6, not 2.5 (from 30 s), and 6
+        // again from 60 s
+        let o = fixed(2_200_000, &scenario("H", 90), 1);
+        assert!(o.drops.iter().all(|&d| d >= 30 * S));
+        assert!(o.drops.iter().any(|&d| d < 60 * S));
+        assert!(o.drops.iter().all(|&d| d < 62 * S));
+    }
+
+    /// An RTP packet of unit `unit` (`total` packets) for [`Sim::arrive`].
+    fn rtp(seq: u64, unit: u64, total: u32, keyframe: bool) -> Packet {
+        Packet::Rtp(Rtp {
+            seq,
+            payload: 1_000,
+            unit,
+            unit_packets: total,
+            pts: Duration::from_millis(33 * unit),
+            keyframe,
+            starts_keyframe: false,
+            resend: false,
+        })
+    }
+
+    #[test]
+    fn test_the_decoder_freezes_on_a_lost_packet_until_a_whole_idr() {
+        let scenario = scenario("C", 10);
+        let mut control = Fixed(2_000_000);
+        let model = Model::default();
+        let mut sim = Sim::new(&scenario, &mut control, &model, DEFAULT_PACER_FACTOR, 1);
+        // An IDR in 2 packets, then a P frame in 2 whose second is lost, then a whole P frame
+        for (seq, unit, total, key) in [(0, 0, 2, true), (1, 0, 2, true), (2, 1, 2, false)] {
+            sim.arrive(rtp(seq, unit, total, key));
+        }
+        assert_eq!(sim.out.frames_decoded, 1);
+        sim.arrive(rtp(4, 2, 1, false));
+        // The gap asked for at once; the whole P frame waits for the one before it
+        assert_eq!(sim.out.frames_decoded, 1);
+        assert!(sim.nacks.contains_key(&3));
+        assert!(
+            sim.events
+                .iter()
+                .any(|q| matches!(&q.ev, Ev::Feedback(Feedback::Nack(s)) if s == &[3]))
+        );
+        // A whole IDR later: shown, and the NACK for the frame before it dropped
+        sim.arrive(rtp(5, 3, 1, true));
+        assert_eq!(sim.out.frames_decoded, 2);
+        assert!(sim.nacks.is_empty());
+        // The lost packet, late: nothing more to show
+        sim.arrive(rtp(3, 1, 2, false));
+        assert_eq!(sim.out.frames_decoded, 2);
+    }
+
+    #[test]
+    fn test_a_resend_that_completes_the_frame_unfreezes_the_picture() {
+        let scenario = scenario("C", 10);
+        let mut control = Fixed(2_000_000);
+        let model = Model::default();
+        let mut sim = Sim::new(&scenario, &mut control, &model, DEFAULT_PACER_FACTOR, 1);
+        for (seq, unit, total, key) in [(0, 0, 1, true), (1, 1, 2, false), (3, 2, 1, false)] {
+            sim.arrive(rtp(seq, unit, total, key));
+        }
+        assert_eq!(sim.out.frames_decoded, 1);
+        sim.arrive(rtp(2, 1, 2, false));
+        assert_eq!(sim.out.frames_decoded, 3);
+    }
+
+    #[test]
+    fn test_a_run_is_reproducible() {
+        let a = current(&scenario("A", 30), 7);
+        let b = current(&scenario("A", 30), 7);
+        assert_eq!(a.changes, b.changes);
+        assert_eq!(a.drops, b.drops);
+        assert_eq!(a.frames_decoded, b.frames_decoded);
+    }
+
+    /// The calibration against the netem runs of 2026-12-15 01:54 (A) and 01:56 (E2), commit
+    /// 7490a6f: 12 and 10 decreases in ~58 s, in groups of 2-3 every ~10-15 s, the target
+    /// sawing between ~1.6 and ~2.7 Mbit/s (A) and ~1.5 and ~2.5 (E2), the RTT either ~100 ms
+    /// or ~505 ms (18 and 20 reports in A, 10 and 24 in E2). The model must keep doing the
+    /// same with that controller, whatever the seed.
+    #[test]
+    fn test_calibration_the_controller_of_7490a6f_saws_on_a_and_e2() {
+        for name in ["A", "E2"] {
+            for seed in 1..=5 {
+                let o = current(&scenario(name, 60), seed);
+                let s = o.summary(4_000_000, None);
+                assert!((9..=16).contains(&s.decreases), "{name} {seed}: {s:?}");
+                assert!(s.rtt_low >= 5 && s.rtt_high >= 5, "{name} {seed}: {s:?}");
+                let (low, high) = s.target_after_20;
+                assert!(
+                    low <= 1_600_000 && high >= 2_100_000,
+                    "{name} {seed}: {s:?}"
+                );
+                assert!(s.stall_time > 5 * S, "{name} {seed}: {s:?}");
+            }
+        }
+    }
+}

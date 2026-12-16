@@ -5,14 +5,15 @@ mod nack_responder;
 mod panel;
 mod peer;
 mod pressure;
-mod rate_adapt;
 mod rtp;
 #[cfg(feature = "screen")]
 mod screen;
-mod send_pacer;
 mod signaling;
 mod tls;
 mod video;
+
+// The pure parts are the library's (see lib.rs)
+use streamer_client::{rate_adapt, send_pacer};
 
 use common::secret::Secret;
 use common::stop::StopSignals;

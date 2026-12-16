@@ -21,8 +21,10 @@ bytes = { workspace = true }
 # One client TLS config for https:// and wss://, with the ring provider reqwest already uses
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 webpki-roots = "1"
-# VA-API encoder; needs libva headers and libclang to build (see crates/vaapi-encoder)
-vaapi-encoder = { path = "../vaapi-encoder", optional = true }
+# The encoder crate: without its `vaapi` feature only its GPU-free parts (the frame pacer and
+# the IDR scheduler, which the rate simulator runs); the VA-API encoder itself needs libva
+# headers and libclang to build (see crates/vaapi-encoder)
+vaapi-encoder = { path = "../vaapi-encoder" }
 # Screen capture through the ScreenCast portal and PipeWire (see crates/screen-capture)
 screen-capture = { path = "../screen-capture", optional = true }
 
@@ -38,7 +40,7 @@ tower = { version = "0.5", features = ["util"] }
 [features]
 # `--source vaapi-test`: live H.264 encode of synthetic frames on the GPU (accepted kernels
 # only: crates/vaapi-encoder/accepted-kernels.txt)
-vaapi = ["dep:vaapi-encoder", "vaapi-encoder/vaapi"]
+vaapi = ["vaapi-encoder/vaapi"]
 # `--source screen`: the screen through the ScreenCast portal, encoded by VA-API (accepted
 # kernels only); needs libpipewire too
 screen = ["vaapi", "dep:screen-capture", "screen-capture/capture"]
