@@ -29,8 +29,8 @@
 //!   the report's highest sequence number and cumulative loss give the packets received;
 //! - the browser (libwebrtc's receiver, simplified): the RFC 3550 jitter between frames, the
 //!   report's loss fraction from its cumulative loss, NACKs as libwebrtc's `NackRequester`: a
-//!   gap's packets at once, again every 100 ms (its RTT without one), 10 times at most, none
-//!   for packets before a frame that was decoded; a decoder that shows a frame when it and the
+//!   gap's packets at once, again every 100 ms (its RTT without one), for as long as it lacks
+//!   them (item 50: 100 times at most), none for packets before a frame that was decoded; a decoder that shows a frame when it and the
 //!   chain before it are whole, freezes on a frame it lacks until that frame completes or a
 //!   later IDR is whole, and asks for a keyframe (PLI) after 3 s without a frame to show (200
 //!   ms before its first keyframe; not while keyframe packets are arriving).
@@ -115,9 +115,24 @@
 //! 23-34, 7.4-11.5 fps, 6-10 PLI/min, 25-37 s of stalls; C never quite at the ceiling in 7 of
 //! 10 seeds (a last step under 5%, which that applier never makes).
 //!
-//! Known gap: A's picture is milder here (13-19 fps, 2-6 PLI/min, 10-23 s of stalls; recorded
-//! 11.8, 10.4 and 26): the real browser lost more packets for good (5.7% of the packets NACKed
-//! against 2.6% here with seed 1) and asked ~25 times for each, where this one asks 5-6.
+//! Known gap then: A's picture was milder here (13-19 fps, 2-6 PLI/min, 10-23 s of stalls;
+//! recorded 11.8, 10.4 and 26): the real browser lost more packets for good (5.7% of the packets
+//! NACKed against 2.6% here with seed 1) and asked ~25 times for each, where this one asked 5-6
+//! (10 at most, until item 50).
+//!
+//! The first overflow (item 50), against the four netem runs of E2 of 2026-12-17 (stalls of 0,
+//! 4.0 and 4.0 s with 8e4407c, 1.0 s with 0dc4d80). The model already stalled for either
+//! nothing or 3.5-4.5 s; two things it had wrong, corrected:
+//! - the controller's first tick came 0.7 s after the join in every seed; the serve loop's
+//!   ticks run since before it, and the recorded ones came 0.12 to 0.95 s after: anywhere in
+//!   the second now, by the seed (`first_tick_anywhere`);
+//! - the browser gave a packet up after 10 NACKs; the recorded one asked 32-34 times for each
+//!   packet it lost, without a pause until the next keyframe (2573 and 2804 for 81 and 82): no
+//!   limit that matters now (`nack_retries`). "Too old" refusals in a run that stalls: ~440 ->
+//!   ~2300 (recorded 2078 and 2239).
+//!
+//! The study of what would shorten that stall ([`StartRamp`], [`ProactiveIdr`]; nothing of it in
+//! the streamer) is the example `first-overflow`, with its table.
 //!
 //! The start (item 46), against the netem runs of 2026-12-17 (0dc4d80, C A E2 H I1 J G): the
 //! first encode takes ~100 ms (recorded: the first IDR 107-109 ms after the join, the later
@@ -134,7 +149,7 @@
 //! and decoded none for ~0.73 s); here the drop costs a freeze of 0.2-0.4 s.
 
 use crate::rate_adapt::{
-    Action, FLOOR_1080P30_BPS, ProbeEvent, RateApplier, RateController, Sample, Tuning,
+    Action, Decision, FLOOR_1080P30_BPS, ProbeEvent, RateApplier, RateController, Sample, Tuning,
 };
 use crate::resend_rules::{Budget, MAX_AGE, MIN_RESEND_INTERVAL};
 use crate::send_pacer::{Pacing, TokenBucket, queue_limit};
@@ -162,6 +177,39 @@ pub enum ResendHold {
     Age(Duration),
     /// This much later, whatever happened meanwhile
     Delay(Duration),
+}
+
+/// Item 50's option C, evaluated here only: an IDR without waiting for the browser's PLI. Armed
+/// by a receiver report losing `loss` or more with a resend refused as too old since the report
+/// before (or, with `reports` over 1, both within that many report intervals, in any order); the
+/// IDR is asked for once the longest wait in the session's queue is under
+/// `queue_below` and the least time between forced IDRs has passed, and goes out at the next
+/// frame. Any IDR encoded meanwhile disarms it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProactiveIdr {
+    pub loss: f64,
+    pub queue_below: Duration,
+    pub reports: u32,
+}
+
+/// Item 50's options A and B, evaluated here only: the first climb (up to the first decrease),
+/// held back over a rate.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct StartRamp {
+    /// A: over this rate (bit/s) the climb is this share of the ceiling per second
+    pub slow: Option<(f64, f64)>,
+    /// B: the climb stops at `at_bps` until the reports say the link is clear there
+    pub gate: Option<RampGate>,
+}
+
+/// Where the climb stops (option B), and until when: `reports` reports with an RTT in a row,
+/// counted from when the target got there, each within `rise` of the lowest RTT so far. (A
+/// report that echoes the same sender report as the one before has no RTT: not counted.)
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RampGate {
+    pub at_bps: f64,
+    pub reports: u32,
+    pub rise: Duration,
 }
 
 /// The world around the streamer's code.
@@ -203,6 +251,8 @@ pub struct Model {
     pub no_boost_before_rtt: bool,
     /// When a NACK is answered: an item 48 evaluation, not in the streamer
     pub resend_hold: ResendHold,
+    /// An IDR without waiting for the PLI: item 50's option C, not in the streamer
+    pub proactive_idr: Option<ProactiveIdr>,
     /// The same for the first frame (the netem runs of 2026-12-17: the first IDR 107-109 ms
     /// after the join request, every later one ~6-11 ms); the encoder takes nothing else
     /// meanwhile (the capture thread waits for it)
@@ -214,7 +264,8 @@ pub struct Model {
     pub channel_capacity: usize,
     /// The `--bitrate`
     pub ceiling_bps: u32,
-    /// The receiver's NACK retry interval (libwebrtc's RTT without one) and retries
+    /// The receiver's NACK retry interval (libwebrtc's RTT without one) and retries (the
+    /// recorded browser shows no limit up to ~34: item 50)
     pub nack_retry: Duration,
     pub nack_retries: u32,
     pub nack_process: Duration,
@@ -227,9 +278,12 @@ pub struct Model {
     /// The receiver report interval (each one 0.5-1.5 times it)
     pub rr_interval: Duration,
     pub sr_interval: Duration,
-    /// The controller's tick, and the first one after the viewer joined
+    /// The controller's tick, and the first one after the viewer joined (if not
+    /// `first_tick_anywhere`)
     pub tick: Duration,
     pub first_tick: Duration,
+    /// The first tick anywhere in the first `tick` instead, by the seed
+    pub first_tick_anywhere: bool,
     /// Each tick this early or late at most, uniform (tokio's interval: 1 s on average, not
     /// between any two ticks)
     pub tick_jitter: Duration,
@@ -272,12 +326,13 @@ impl Default for Model {
             early_pli_as_join: Duration::ZERO,
             no_boost_before_rtt: false,
             resend_hold: ResendHold::None,
+            proactive_idr: None,
             gop_frames: 120,
             min_forced_idr: Duration::from_secs(1),
             channel_capacity: 30,
             ceiling_bps: 4_000_000,
             nack_retry: 100 * MS,
-            nack_retries: 10,
+            nack_retries: 100,
             nack_process: 20 * MS,
             pli_after: Duration::from_secs(3),
             pli_after_no_keyframe: 200 * MS,
@@ -286,6 +341,7 @@ impl Default for Model {
             sr_interval: Duration::from_secs(1),
             tick: Duration::from_secs(1),
             first_tick: 700 * MS,
+            first_tick_anywhere: true,
             tick_jitter: 20 * MS,
             wake_lateness: 2 * MS,
         }
@@ -498,7 +554,59 @@ pub struct Current {
     controller: RateController,
     applier: RateApplier,
     applied: u32,
+    ramp: Option<Ramp>,
 }
+
+/// [`StartRamp`] under way (gone at the first decrease).
+struct Ramp {
+    limits: StartRamp,
+    /// What the controller climbs per second at the start, bit/s, and the ceiling
+    climb_bps: f64,
+    ceiling_bps: f64,
+    last_tick: Option<Duration>,
+    /// The lowest RTT, the clear reports in a row at the gate (None: not there yet), and
+    /// whether the gate opened
+    rtt_base: Option<Duration>,
+    clear: Option<u32>,
+    open: bool,
+}
+
+impl Ramp {
+    fn observe(&mut self, sample: &Sample) {
+        let (Some(gate), Some(rtt)) = (self.limits.gate, sample.rtt) else {
+            return;
+        };
+        let base = self.rtt_base.map_or(rtt, |b| b.min(rtt));
+        self.rtt_base = Some(base);
+        if let Some(clear) = self.clear.as_mut() {
+            *clear = if rtt <= base + gate.rise {
+                *clear + 1
+            } else {
+                0
+            };
+            self.open |= *clear >= gate.reports;
+        }
+    }
+
+    /// Where the climb from `from` may get in `elapsed` seconds, at most.
+    fn limit(&self, from: f64, elapsed: f64) -> f64 {
+        let mut to = from + self.climb_bps * elapsed;
+        if let Some((above, per_second)) = self.limits.slow
+            && to > above
+        {
+            let start = from.max(above);
+            let left = elapsed - (start - from) / self.climb_bps;
+            to = start + self.ceiling_bps * per_second * left;
+        }
+        match self.limits.gate {
+            Some(gate) if !self.open => to.min(gate.at_bps.max(from)),
+            _ => to,
+        }
+    }
+}
+
+/// The viewer that stands in front of the real one to hold a climb ([`Current::ramp_tick`]).
+const HOLDING_VIEWER: u32 = u32::MAX;
 
 impl Current {
     pub fn new(ceiling_bps: u32, tuning: Tuning) -> Self {
@@ -508,6 +616,92 @@ impl Current {
             controller,
             applier: RateApplier::new(applied),
             applied,
+            ramp: None,
+        }
+    }
+
+    /// The same with the first climb held back (item 50's options A and B).
+    pub fn with_start_ramp(ceiling_bps: u32, tuning: Tuning, limits: StartRamp) -> Self {
+        let ceiling = f64::from(ceiling_bps);
+        Self {
+            ramp: (limits != StartRamp::default()).then_some(Ramp {
+                limits,
+                climb_bps: ceiling * tuning.first_increase_per_second,
+                ceiling_bps: ceiling,
+                last_tick: None,
+                rtt_base: None,
+                clear: None,
+                open: false,
+            }),
+            ..Self::new(ceiling_bps, tuning)
+        }
+    }
+
+    /// The controller's tick; during the first climb, no further than the ramp allows.
+    ///
+    /// The controller itself has no such limit and is not changed for this study: a copy ticks
+    /// first, and if it climbs too far the real one is given a tick it must hold (another viewer
+    /// with no RTT yet, gone right after) just long enough before this one, as a climb is as
+    /// long as the time since the last tick. Everything else it keeps is as in any run.
+    fn controller_tick(&mut self, now: Duration) -> Decision {
+        let Some(ramp) = self.ramp.as_mut() else {
+            return self.controller.tick(now);
+        };
+        let elapsed = ramp
+            .last_tick
+            .map_or(Duration::ZERO, |last| now.saturating_sub(last))
+            .min(Duration::from_secs(1));
+        ramp.last_tick = Some(now);
+        let from = f64::from(self.controller.target_bps());
+        let mut free = self.controller.clone();
+        let decision = free.tick(now);
+        match decision.action {
+            Action::Increase => {}
+            _ => {
+                if matches!(decision.action, Action::Decrease { .. }) {
+                    self.ramp = None;
+                }
+                self.controller = free;
+                return decision;
+            }
+        }
+        let to = ramp.limit(from, elapsed.as_secs_f64());
+        if let Some(gate) = ramp.limits.gate
+            && to >= gate.at_bps - 1.0
+        {
+            ramp.clear.get_or_insert(0);
+        }
+        // (the targets are whole bit/s)
+        if to + 1.0 >= f64::from(decision.target_bps) {
+            self.controller = free;
+            return decision;
+        }
+        let climb = Duration::from_secs_f64((to - from) / ramp.climb_bps).min(elapsed);
+        let hold_at = now - climb;
+        self.controller.observe(
+            HOLDING_VIEWER,
+            Sample {
+                at: hold_at,
+                packets_sent: 0,
+                bytes_sent: 0,
+                packets_asked: 0,
+                new_report: false,
+                keyframe: false,
+                keyframe_bytes: 0,
+                rtt: None,
+                jitter: None,
+                report_loss: None,
+                received: None,
+                expected: None,
+            },
+        );
+        let held = self.controller.tick(hold_at);
+        self.controller.forget(HOLDING_VIEWER);
+        debug_assert!((f64::from(held.target_bps) - from).abs() < 2.0);
+        if climb.is_zero() {
+            held
+        } else {
+            self.controller.tick(now)
         }
     }
 }
@@ -518,6 +712,9 @@ impl Control for Current {
     }
 
     fn observe(&mut self, viewer: u32, sample: Sample) {
+        if let Some(ramp) = self.ramp.as_mut() {
+            ramp.observe(&sample);
+        }
         self.controller.observe(viewer, sample);
     }
 
@@ -526,7 +723,7 @@ impl Control for Current {
     }
 
     fn tick(&mut self, now: Duration) -> TickOutcome {
-        let decision = self.controller.tick(now);
+        let decision = self.controller_tick(now);
         let change = self.applier.update(now, &decision).map(|c| c.to_bps);
         if let Some(bps) = change {
             self.applied = bps;
@@ -926,6 +1123,13 @@ pub struct Outcome {
     /// IDRs the full buffer dropped packets of, and IDRs the browser showed
     pub idrs_hit: u32,
     pub idrs_shown: u32,
+    /// Each IDR: when it was encoded, whether the full buffer dropped packets of it
+    pub idr_log: Vec<(Duration, bool)>,
+    /// When the browser asked for a keyframe, and when [`ProactiveIdr`] did
+    pub pli_log: Vec<Duration>,
+    pub proactive_idrs: Vec<Duration>,
+    /// The highest loss a receiver report said (0..1)
+    pub report_loss_max: f64,
     pub frames_decoded: u32,
     /// (sample time, frames decoded so far) every 0.5 s, as the harness samples the browser
     pub decoded_windows: Vec<(Duration, u32)>,
@@ -1041,6 +1245,14 @@ struct Sim<'a> {
 
     /// IDR units that lost a packet in the buffer
     idr_units_hit: std::collections::HashSet<u64>,
+    /// The IDRs' units, as `Outcome::idr_log`
+    idr_units: Vec<u64>,
+
+    /// Item 50's option C: armed, and the resends refused as too old at the last report
+    proactive_armed: bool,
+    too_old_mark: u64,
+    /// Reports since the last lossy one, and since the last interval with a refusal
+    reports_since: (u32, u32),
 
     /// Each resent packet: how many times, its bytes; packets whose original arrived
     resent: HashMap<u64, (u64, u64)>,
@@ -1184,6 +1396,10 @@ impl<'a> Sim<'a> {
             backlog: 0,
             generation: 0,
             idr_units_hit: std::collections::HashSet::new(),
+            idr_units: Vec::new(),
+            proactive_armed: false,
+            too_old_mark: 0,
+            reports_since: (u32::MAX, u32::MAX),
             resent: HashMap::new(),
             nacked_once: std::collections::HashSet::new(),
             originals_arrived: std::collections::HashSet::new(),
@@ -1224,6 +1440,10 @@ impl<'a> Sim<'a> {
                 idrs: 0,
                 idrs_hit: 0,
                 idrs_shown: 0,
+                idr_log: Vec::new(),
+                pli_log: Vec::new(),
+                proactive_idrs: Vec::new(),
+                report_loss_max: 0.0,
                 frames_decoded: 0,
                 decoded_windows: Vec::new(),
                 rtts: Vec::new(),
@@ -1260,6 +1480,9 @@ impl<'a> Sim<'a> {
         let first_rr = m.rr_interval.mul_f64(self.rng_rtcp.around_one(0.5));
         self.push(first_rr, Ev::ReceiverReport);
         self.push(m.nack_process, Ev::NackProcess);
+        if m.first_tick_anywhere {
+            self.model.first_tick = m.tick.mul_f64(self.rng_tick.unit());
+        }
         let first = self.tick_time(0);
         self.push(first, Ev::Tick);
         for &(at, bps) in &scenario.link[1..] {
@@ -1279,6 +1502,9 @@ impl<'a> Sim<'a> {
     }
 
     fn finish(mut self) -> Outcome {
+        for (unit, (_, hit)) in self.idr_units.iter().zip(&mut self.out.idr_log) {
+            *hit = self.idr_units_hit.contains(unit);
+        }
         self.out.packets_sent = self.counters.packets_sent;
         self.out.useless_resent_bytes = self
             .resent
@@ -1421,6 +1647,9 @@ impl<'a> Sim<'a> {
         self.encoded_second += 1;
         let nals: Vec<(NalKind, usize)> = if idr {
             self.out.idrs += 1;
+            self.out.idr_log.push((self.now, false));
+            self.idr_units.push(unit);
+            self.proactive_armed = false;
             if let Some(at) = self.idr_requested.take() {
                 self.out.idr_waits.push((at, self.now));
             }
@@ -1455,6 +1684,33 @@ impl<'a> Sim<'a> {
             })
             .collect();
         self.push(published, Ev::Publish(nals));
+    }
+
+    /// Item 50's option C: the IDR, once armed and the queue and the last IDR allow it.
+    fn proactive_idr(&mut self) {
+        let Some(rule) = self.model.proactive_idr.filter(|_| self.proactive_armed) else {
+            return;
+        };
+        let t = self.now;
+        let last = self
+            .out
+            .idr_log
+            .last()
+            .map_or(Duration::ZERO, |&(at, _)| at);
+        if t.saturating_sub(last) < self.model.min_forced_idr
+            || self.pressure_wait() >= rule.queue_below
+        {
+            return;
+        }
+        self.proactive_armed = false;
+        self.out.proactive_idrs.push(t);
+        self.idr_requested.get_or_insert(t);
+        // Already out of the patience the encoder's pacer would hold it for (its own limit is
+        // 33 ms of queue): out at the next frame
+        let patience = vaapi_encoder::pacer::idr_patience(IdrReason::Viewer);
+        self.pacer
+            .request_keyframe_for(IdrReason::Viewer, t.saturating_sub(patience));
+        self.encoder_poll();
     }
 
     fn request_keyframe(&mut self, reason: IdrReason) {
@@ -1713,6 +1969,7 @@ impl<'a> Sim<'a> {
                         .get(id)
                         .map(|&sent| t.saturating_sub(sent).saturating_sub(since))
                 });
+                self.out.report_loss_max = self.out.report_loss_max.max(report.fraction_lost);
                 let c = &mut self.counters;
                 c.reports += 1;
                 c.rtt = rtt;
@@ -1725,6 +1982,21 @@ impl<'a> Sim<'a> {
                 if let Some(rtt) = rtt {
                     self.out.rtts.push((t, rtt));
                     self.rtt_seen = true;
+                }
+                let too_old = self.out.denied[0] > self.too_old_mark;
+                self.too_old_mark = self.out.denied[0];
+                if let Some(rule) = self.model.proactive_idr {
+                    let since = |now: bool, n: u32| if now { 0 } else { n.saturating_add(1) };
+                    let (lossy, refused) = self.reports_since;
+                    let lossy = since(report.fraction_lost >= rule.loss, lossy);
+                    let refused = since(too_old, refused);
+                    self.reports_since = (lossy, refused);
+                    if lossy.max(refused) < rule.reports {
+                        // Both spent: the next IDR needs both again
+                        self.reports_since = (u32::MAX, u32::MAX);
+                        self.proactive_armed = true;
+                        self.proactive_idr();
+                    }
                 }
             }
         }
@@ -1934,9 +2206,7 @@ impl<'a> Sim<'a> {
                     .last_pli
                     .is_none_or(|at| t.saturating_sub(at) >= self.model.pli_after_no_keyframe)
                 {
-                    self.last_pli = Some(t);
-                    self.out.plis += 1;
-                    self.send_back(Feedback::Pli);
+                    self.send_pli();
                 }
                 return;
             }
@@ -2012,6 +2282,13 @@ impl<'a> Sim<'a> {
         }
     }
 
+    fn send_pli(&mut self) {
+        self.last_pli = Some(self.now);
+        self.out.plis += 1;
+        self.out.pli_log.push(self.now);
+        self.send_back(Feedback::Pli);
+    }
+
     fn receiver_report(&mut self) {
         let t = self.now;
         if let Some(newest) = self.newest {
@@ -2071,10 +2348,9 @@ impl<'a> Sim<'a> {
             m.pli_after
         };
         if self.newest.is_some() && t.saturating_sub(since) >= after && !arriving {
-            self.last_pli = Some(t);
-            self.out.plis += 1;
-            self.send_back(Feedback::Pli);
+            self.send_pli();
         }
+        self.proactive_idr();
         // The harness samples the browser every 0.5 s
         if t.as_millis().is_multiple_of(500) {
             self.out.decoded_windows.push((t, self.out.frames_decoded));
@@ -2959,6 +3235,127 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn ramped(sc: &Scenario, limits: StartRamp, seed: u64) -> Outcome {
+        let model = Model::default();
+        let mut control = Current::with_start_ramp(model.ceiling_bps, Tuning::default(), limits);
+        run(sc, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
+    }
+
+    /// Item 50, the model: E2's first overflow costs either nothing (the first decrease comes
+    /// before the buffer drops) or ~3.5-4 s (the netem runs of 2026-12-17: 0, 4.0 and 4.0 s),
+    /// and in these seeds every run that drops in the first 12 s stalls (of 200, 131 of 137).
+    #[test]
+    fn test_item_50_e2_stalls_for_nothing_or_for_the_browsers_3_s() {
+        let sc = scenario("E2", 15);
+        let (mut none, mut long) = (0, 0);
+        for seed in 1..=20 {
+            let o = current(&sc, seed);
+            let stall: Duration = o
+                .summary(4_000_000, None)
+                .stall_list
+                .iter()
+                .filter(|(at, _)| *at < 12 * S)
+                .map(|&(_, l)| l)
+                .sum();
+            assert_eq!(
+                o.drops.iter().any(|&at| at < 12 * S),
+                stall > Duration::ZERO,
+                "{seed}: {stall:?}"
+            );
+            none += u32::from(stall.is_zero());
+            long += u32::from(stall >= 3 * S && stall <= 5 * S);
+        }
+        assert!(none >= 5 && long >= 8 && none + long >= 17, "{none} {long}");
+    }
+
+    /// Item 50's climb held back through the controller's own ticks: at the controller's pace
+    /// it changes nothing; at half of it over 1.8 Mbit/s the target takes twice as long there;
+    /// with a gate it waits at 1.8 Mbit/s and then climbs as before.
+    #[test]
+    fn test_item_50_the_start_ramp_only_slows_the_first_climb() {
+        for name in ["C", "E2", "J"] {
+            for seed in 1..=3 {
+                let sc = scenario(name, 40);
+                let same = StartRamp {
+                    slow: Some((1_800_000.0, Tuning::default().first_increase_per_second)),
+                    gate: None,
+                };
+                let (a, b) = (current(&sc, seed), ramped(&sc, same, seed));
+                assert_eq!(a.changes, b.changes, "{name} {seed}");
+                assert_eq!(a.decoded_windows, b.decoded_windows, "{name} {seed}");
+            }
+        }
+        let sc = scenario("C", 40);
+        for seed in 1..=3 {
+            let ceiling = |o: &Outcome| o.summary(4_000_000, None).ceiling_at.unwrap();
+            let free = ceiling(&current(&sc, seed));
+            let slow = StartRamp {
+                slow: Some((1_800_000.0, 0.03)),
+                gate: None,
+            };
+            // 2.2 Mbit/s at 120 kbit/s a second instead of 240: ~9.2 s more
+            let later = ceiling(&ramped(&sc, slow, seed)) - free;
+            assert!(later >= 8 * S && later <= 11 * S, "{seed}: {later:?}");
+            let gate = StartRamp {
+                slow: None,
+                gate: Some(RampGate {
+                    at_bps: 1_800_000.0,
+                    reports: 2,
+                    rise: 30 * MS,
+                }),
+            };
+            let o = ramped(&sc, gate, seed);
+            let later = ceiling(&o) - free;
+            assert!(later >= S && later <= 5 * S, "{seed}: {later:?}");
+            // Never over the gate before two reports with an RTT since it got there
+            let passed = o.changes.iter().find(|c| c.2 > 1_800_001).unwrap().0;
+            let reports = o.rtts.iter().filter(|r| r.0 < passed).count();
+            assert!(reports >= 3, "{seed}: {reports}");
+        }
+    }
+
+    /// Item 50's IDR without a PLI: in E2 some seeds get one, never within 1 s of the IDR before;
+    /// on links without a queue (C, G, I1) there is none and nothing changes.
+    #[test]
+    fn test_item_50_the_proactive_idr_needs_loss_and_refused_resends() {
+        let model = Model {
+            proactive_idr: Some(ProactiveIdr {
+                loss: 0.10,
+                queue_below: 100 * MS,
+                reports: 1,
+            }),
+            ..Model::default()
+        };
+        let go = |name: &str, seed| {
+            let mut control = Current::new(model.ceiling_bps, Tuning::default());
+            run(
+                &scenario(name, 20),
+                &mut control,
+                &model,
+                DEFAULT_PACER_FACTOR,
+                seed,
+            )
+        };
+        let mut asked = 0;
+        for seed in 1..=10 {
+            let o = go("E2", seed);
+            asked += o.proactive_idrs.len();
+            for &at in &o.proactive_idrs {
+                let before = o.idr_log.iter().rfind(|(t, _)| *t < at).unwrap().0;
+                let served = o.idr_log.iter().find(|(t, _)| *t >= at).unwrap().0;
+                assert!(at - before >= S, "{seed}: {at:?} after {before:?}");
+                assert!(served - at <= 50 * MS, "{seed}: {at:?} at {served:?}");
+            }
+            for name in ["C", "G", "I1"] {
+                let o = go(name, seed);
+                assert!(o.proactive_idrs.is_empty(), "{name} {seed}");
+                let d = current(&scenario(name, 20), seed);
+                assert_eq!(o.decoded_windows, d.decoded_windows, "{name} {seed}");
+            }
+        }
+        assert!(asked >= 3, "{asked}");
     }
 
     /// E (1.5 Mbit/s) stays over: the floor's 1.5 Mbit/s through the pacer's 1.3 x is more than
