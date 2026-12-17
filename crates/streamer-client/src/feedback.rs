@@ -105,8 +105,14 @@ pub struct LinkCounters {
 const EARLIER_REPORTS: usize = 3;
 
 impl LinkCounters {
+    /// The latest receiver reports, the newest first.
+    pub fn latest_reports(&self) -> impl Iterator<Item = ReportSample> {
+        let earlier = self.earlier_reports.into_iter().flatten();
+        self.last_report.into_iter().chain(earlier)
+    }
+
     /// A new receiver report came.
-    fn add_report(&mut self, report: ReportSample) {
+    pub fn add_report(&mut self, report: ReportSample) {
         self.reports += 1;
         self.earlier_reports.rotate_right(1);
         self.earlier_reports[0] = self.last_report.replace(report);
@@ -384,9 +390,7 @@ pub fn sample_between(
     };
     let count = now.reports.saturating_sub(previous.reports);
     let mut reports: Vec<_> = now
-        .last_report
-        .into_iter()
-        .chain(now.earlier_reports.into_iter().flatten())
+        .latest_reports()
         .take(usize::try_from(count).unwrap_or(usize::MAX))
         .map(point)
         .collect();

@@ -9,8 +9,8 @@
 //!   be shown;
 //! - it is not before the start of the latest keyframe: the decoder restarts there, so nothing
 //!   before it is needed any more;
-//! - it was not resent within max(RTT of the latest receiver report, [`MIN_RESEND_INTERVAL`]):
-//!   the browser repeats a NACK until the packet arrives, about every RTT, so a repeat sooner
+//! - it was not resent within max(the newest RTT of the receiver reports, [`MIN_RESEND_INTERVAL`])
+//!   ([`resend_interval`]): the browser repeats a NACK until the packet arrives, about every RTT, so a repeat sooner
 //!   than that asks for a resend still on its way;
 //! - the budget allows it: [`BUDGET_SHARE`] of the target (the rate sent over the last second
 //!   without one), with [`BUDGET_DEPTH`] of it as the burst.
@@ -38,7 +38,7 @@ use std::{
 
 // The age limit, the resend interval and the budget live in the library (`resend_rules`), which
 // the rate simulator shares
-use streamer_client::resend_rules::{Budget, MAX_AGE, MIN_RESEND_INTERVAL};
+use streamer_client::resend_rules::{Budget, MAX_AGE, resend_interval};
 /// Counted with the payload for the budget and the sent rate.
 const RTP_HEADER_BYTES: usize = 12;
 
@@ -49,7 +49,7 @@ pub enum Denial {
     Age,
     /// Before the start of the latest keyframe
     Keyframe,
-    /// Resent within max(RTT, [`MIN_RESEND_INTERVAL`])
+    /// Resent within the [`resend_interval`]
     Interval,
     /// Over the resend budget
     Budget,
@@ -165,13 +165,13 @@ impl NackResponder {
         }
     }
 
-    /// Decides on each packet `nack` asks for at `now`, with the latest RTT `rtt`: the packets
-    /// to resend, and why the others are not.
+    /// Decides on each packet `nack` asks for at `now`, the same one not again within `interval`:
+    /// the packets to resend, and why the others are not.
     fn answer(
         &mut self,
         nack: &TransportLayerNack,
         now: Instant,
-        rtt: Option<Duration>,
+        interval: Duration,
     ) -> (Vec<rtp::Packet>, Vec<Denial>) {
         let mut resend = Vec::new();
         let mut denied = Vec::new();
@@ -186,7 +186,6 @@ impl NackResponder {
             .target
             .get()
             .map_or_else(|| stream.sent_bps(), f64::from);
-        let interval = rtt.unwrap_or_default().max(MIN_RESEND_INTERVAL);
         for seq in nack.nacks.iter().flat_map(|pair| pair.packet_list()) {
             let Some(held) = stream.held.get_mut(&seq) else {
                 // Never sent (a number ahead of the newest) is ignored; sent but gone is age
@@ -218,10 +217,11 @@ impl NackResponder {
     }
 
     fn handle_nack(&mut self, nack: &TransportLayerNack, now: Instant) {
-        let rtt = feedback::snapshot(&self.link)
-            .last_report
-            .and_then(|r| r.rtt);
-        let (resend, denied) = self.answer(nack, now, rtt);
+        let link = feedback::snapshot(&self.link);
+        let reports = link.latest_reports();
+        let interval =
+            resend_interval(reports.map(|r| (now.saturating_duration_since(r.at), r.rtt)));
+        let (resend, denied) = self.answer(nack, now, interval);
         if !denied.is_empty() {
             feedback::update(&self.link, |c| {
                 for denial in &denied {
@@ -408,13 +408,14 @@ mod tests {
         )
     }
 
-    fn with_rtt(link: &SharedLink, rtt: Duration) {
+    /// A receiver report came at `at`, with this RTT or none.
+    fn report(link: &SharedLink, at: Instant, rtt: Option<Duration>) {
         feedback::update(link, |c| {
-            c.last_report = Some(ReportSample {
-                at: Instant::now(),
+            c.add_report(ReportSample {
+                at,
                 fraction_lost: 0.0,
                 jitter: Duration::ZERO,
-                rtt: Some(rtt),
+                rtt,
                 highest_seq: 0,
                 total_lost: 0,
                 sender_report: 0,
@@ -424,12 +425,38 @@ mod tests {
     }
 
     #[test]
+    fn test_a_report_without_an_rtt_keeps_the_interval_of_the_one_before() {
+        let ms = Duration::from_millis;
+        let (mut r, link) = responder(Some(4_000_000));
+        let t0 = Instant::now();
+        report(&link, t0, Some(ms(500)));
+        report(&link, t0 + ms(600), None);
+        let sent = t0 + ms(700);
+        send(&mut r, p_slice(1, 0), sent);
+        assert_eq!(ask(&mut r, nack_for(&[1]), sent), [1]);
+        for after in [100, 200, 499] {
+            assert!(
+                ask(&mut r, nack_for(&[1]), sent + ms(after)).is_empty(),
+                "{after} ms"
+            );
+        }
+        assert_eq!(ask(&mut r, nack_for(&[1]), sent + ms(500)), [1]);
+        assert_eq!(denials(&link), (0, 0, 3, 0));
+        // Over 3 s old, the RTT says nothing any more: 100 ms
+        report(&link, t0 + ms(2_900), None);
+        let sent = t0 + ms(3_001);
+        send(&mut r, p_slice(2, 3_000), sent);
+        assert_eq!(ask(&mut r, nack_for(&[2]), sent), [2]);
+        assert_eq!(ask(&mut r, nack_for(&[2]), sent + ms(100)), [2]);
+    }
+
+    #[test]
     fn test_a_nack_repeated_every_100_ms_is_answered_once_per_rtt() {
         // RTT 500 ms; the browser repeats its NACK for packets 10 and 11 every 100 ms for
         // 900 ms (all within a second of sending): one resend each per RTT, 2 each, not 10
         let (mut r, link) = responder(Some(4_000_000));
-        with_rtt(&link, Duration::from_millis(500));
         let t0 = Instant::now();
+        report(&link, t0, Some(Duration::from_millis(500)));
         for seq in 0..20 {
             send(&mut r, p_slice(seq, u32::from(seq / 4) * 3000), t0);
         }

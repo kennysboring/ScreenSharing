@@ -181,7 +181,7 @@ use crate::rate_adapt::{
     Action, Decision, FLOOR_1080P30_BPS, ProbeEvent, RateApplier, RateController, ReportPoint,
     Sample, Tuning,
 };
-use crate::resend_rules::{Budget, MAX_AGE, MIN_RESEND_INTERVAL};
+use crate::resend_rules::{Budget, MAX_AGE, resend_interval};
 use crate::send_pacer::{Pacing, TokenBucket, queue_limit};
 use std::{
     cmp::Ordering,
@@ -1069,9 +1069,6 @@ struct Counters {
     keyframe_bytes_sent: u64,
     packets_asked_unique: u64,
     reports: u64,
-    rtt: Option<Duration>,
-    jitter: Duration,
-    fraction_lost: f64,
     /// The latest report: when it came, its highest sequence number and loss in all
     report_at: Option<Duration>,
     highest: u64,
@@ -1982,11 +1979,17 @@ impl<'a> Sim<'a> {
         }
     }
 
+    /// The NACK responder's, from the reports the streamer has now.
+    fn resend_interval(&self) -> Duration {
+        let reports = self.counters.recent.iter().flatten();
+        resend_interval(reports.map(|r| (self.now.saturating_sub(r.at), r.rtt)))
+    }
+
     /// The NACK responder's answer (`nack_responder::NackResponder::answer`).
     /// The NACKed sequence numbers, through the item 48 hold being evaluated.
     fn answer(&mut self, seqs: &[u64]) {
         let t = self.now;
-        let rtt = self.counters.rtt.unwrap_or(MIN_RESEND_INTERVAL);
+        let rtt = self.resend_interval();
         let mut now = Vec::new();
         for &seq in seqs {
             let first = self.nacked_once.insert(seq);
@@ -2010,11 +2013,7 @@ impl<'a> Sim<'a> {
         let t = self.now;
         self.expire_held();
         let reference = f64::from(self.target_bps);
-        let interval = self
-            .counters
-            .rtt
-            .unwrap_or_default()
-            .max(MIN_RESEND_INTERVAL);
+        let interval = self.resend_interval();
         let now = self.instant(t);
         for &seq in seqs {
             let Some(held) = self.held.get_mut(&seq) else {
@@ -2087,9 +2086,6 @@ impl<'a> Sim<'a> {
                 self.out.report_loss_max = self.out.report_loss_max.max(report.fraction_lost);
                 let c = &mut self.counters;
                 c.reports += 1;
-                c.rtt = rtt;
-                c.jitter = report.jitter;
-                c.fraction_lost = report.fraction_lost;
                 c.report_at = Some(t);
                 c.highest = report.highest;
                 c.total_lost = report.total_lost;

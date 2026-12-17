@@ -164,6 +164,11 @@ pub const FREEZE_EXPIRY_BPS: u32 = 2_000_000;
 /// The climb cap (1.5 times the peak sent) is never lower than this (nor than the floor).
 pub const MIN_INCREASE_CAP_BPS: u32 = 1_000_000;
 
+/// An RTT says something about the link for this long after its report came, unless a newer one
+/// comes: for the controller ([`Tuning::rtt_unclean_for`]) and for the NACK responder
+/// ([`resend_interval`](crate::resend_rules::resend_interval)).
+pub const RTT_VALID_FOR: Duration = Duration::from_secs(3);
+
 /// What the controller reacts to, and how much.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tuning {
@@ -298,7 +303,7 @@ impl Default for Tuning {
             rtt_rise_congested: Duration::from_millis(100),
             rtt_step_congested: Duration::from_millis(80),
             rtt_rise_clean: Duration::from_millis(50),
-            rtt_unclean_for: Some(Duration::from_secs(3)),
+            rtt_unclean_for: Some(RTT_VALID_FOR),
             rtt_baseline_window: Duration::from_secs(30),
             jitter_factor: 4.0,
             jitter_rise: Duration::from_millis(15),
