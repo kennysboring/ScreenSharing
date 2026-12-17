@@ -1,8 +1,9 @@
 //! Closed-loop simulator of the rate adaptation: no GPU, no network, no clock.
 //!
 //! The streamer's own decisions run as they are: the rate controller and its applier (this
-//! build's [`rate_adapt`](crate::rate_adapt) through [`Current`], or the frozen copy of
-//! 7490a6f's through [`Baseline7490a6f`], the "before"), the session's pacer and queue limit
+//! build's [`rate_adapt`](crate::rate_adapt) through [`Current`]; the frozen copy of 7490a6f's,
+//! the "before" of items 39-48, left in item 49: what it did is recorded below and in
+//! [`RECORDED_7490A6F_STALLS`]), the session's pacer and queue limit
 //! ([`send_pacer`](crate::send_pacer)), the encoder's backpressure and IDR scheduling
 //! (`vaapi_encoder::pacer::FramePacer`, `vaapi_encoder::schedule::IdrScheduler`) and the NACK
 //! responder's rules and budget ([`resend_rules`](crate::resend_rules)). Around them, a model:
@@ -95,8 +96,9 @@
 //!   gemodel line gives is confirmed only by the receiver reports' loss in a real J run.
 //!
 //! Calibration (2026-12-16) against the netem runs of 2026-12-15 with commit 7490a6f, A at
-//! 01:54 and E2 at 01:56 (the example's `--compare --before`), the controller of 7490a6f,
-//! seeds 1-5 (recorded in brackets):
+//! 01:54 and E2 at 01:56, the controller of 7490a6f, seeds 1-5 (recorded in brackets). That
+//! controller left in item 49: this check no longer runs (the model's calibration that still
+//! runs is item 46's, this build's controller against the netem runs of 2026-12-17):
 //! - A: 11-15 decreases (12), in groups every ~9-13 s; the target from 12 s on between
 //!   1.50-1.55 and 2.48-2.74 Mbit/s (1.59 and 2.79); 19-23 RTT reports within 50 ms of the
 //!   lowest and 11-23 at 300 ms or more over it (18 and 20);
@@ -134,7 +136,6 @@
 use crate::rate_adapt::{
     Action, FLOOR_1080P30_BPS, ProbeEvent, RateApplier, RateController, Sample, Tuning,
 };
-use crate::rate_adapt_7490a6f as old;
 use crate::resend_rules::{Budget, MAX_AGE, MIN_RESEND_INTERVAL};
 use crate::send_pacer::{Pacing, TokenBucket, queue_limit};
 use std::{
@@ -438,6 +439,39 @@ pub struct TickOutcome {
     pub note: String,
 }
 
+/// The stall time (stalls of 1 s or more) of the controller of 7490a6f, the one the netem
+/// runs of 2026-12-15 recorded, seeds 1-10, recorded with the model of item 48 (c85e609)
+/// before that controller left (item 49): item 44's criterion is this build's stalls at most
+/// these + 1 s. The model changes these with it: a later model change leaves them as they were.
+pub const RECORDED_7490A6F_STALLS: [(&str, [f64; 10]); 8] = [
+    (
+        "A",
+        [16.5, 23.5, 14.0, 19.0, 21.5, 18.0, 22.5, 17.5, 23.5, 26.5],
+    ),
+    (
+        "E2",
+        [24.0, 26.0, 25.0, 33.5, 29.5, 26.5, 27.0, 28.5, 30.0, 26.0],
+    ),
+    ("C", [0.0; 10]),
+    ("F", [0.0; 10]),
+    (
+        "H",
+        [19.5, 21.5, 19.5, 23.0, 21.0, 22.5, 25.5, 22.5, 22.5, 25.5],
+    ),
+    ("I1", [1.0; 10]),
+    ("I2", [0.0; 10]),
+    ("J", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+];
+
+/// [`RECORDED_7490A6F_STALLS`] for a scenario and seed (1-10), if recorded.
+pub fn recorded_7490a6f_stall(scenario: &str, seed: u64) -> Option<Duration> {
+    let (_, stalls) = RECORDED_7490A6F_STALLS
+        .iter()
+        .find(|(name, _)| *name == scenario)?;
+    let index = usize::try_from(seed.checked_sub(1)?).ok()?;
+    stalls.get(index).map(|&s| Duration::from_secs_f64(s))
+}
+
 /// The controller and its applier, as the serve loop drives them.
 pub trait Control {
     /// The rate the encoder opens with.
@@ -445,8 +479,7 @@ pub trait Control {
     fn observe(&mut self, viewer: u32, sample: Sample);
     fn encoder_skipped(&mut self);
     fn tick(&mut self, now: Duration) -> TickOutcome;
-    /// When a change the applier held back may go (`RateApplier::due_at`; the applier of
-    /// 7490a6f has none: a change waits for a tick).
+    /// When a change the applier held back may go (`RateApplier::due_at`).
     fn due_at(&self) -> Option<Duration> {
         None
     }
@@ -457,13 +490,6 @@ pub trait Control {
     /// Whether keyframes pass at the pacer's boost now.
     fn keyframe_boost(&self) -> bool {
         true
-    }
-
-    /// Whether the streamer around it is 7490a6f's: every receiver report's RTT counts (even
-    /// one echoing the same sender report again), and the NACK budget is 15% of max(target,
-    /// rate sent over the last second). Item 40 changed both.
-    fn streamer_7490a6f(&self) -> bool {
-        false
     }
 }
 
@@ -546,114 +572,6 @@ impl Control for Current {
 
     fn keyframe_boost(&self) -> bool {
         self.controller.keyframe_boost()
-    }
-}
-
-/// The controller of commit 7490a6f ([`rate_adapt_7490a6f`](crate::rate_adapt_7490a6f)), the
-/// one the netem runs of 2026-12-15 recorded, with its applier: the "before".
-pub struct Baseline7490a6f {
-    controller: old::RateController,
-    applier: old::RateApplier,
-    applied: u32,
-    /// Item 40 d on top, to see it alone: keyframes at the boost only while the latest RTT is
-    /// within 50 ms of the lowest of the last 30 s (the RTTs seen, when)
-    boost_gate: Option<VecDeque<(Duration, Duration)>>,
-}
-
-impl Baseline7490a6f {
-    pub fn new(ceiling_bps: u32) -> Self {
-        let controller =
-            old::RateController::new(old::FLOOR_1080P30_BPS, ceiling_bps, old::Tuning::default());
-        let applied = controller.target_bps();
-        Self {
-            controller,
-            applier: old::RateApplier::new(applied),
-            applied,
-            boost_gate: None,
-        }
-    }
-
-    /// With item 40 d's keyframe gate (see the field).
-    pub fn with_boost_gate(mut self) -> Self {
-        self.boost_gate = Some(VecDeque::new());
-        self
-    }
-}
-
-impl Control for Baseline7490a6f {
-    fn start_bps(&self) -> u32 {
-        self.controller.target_bps()
-    }
-
-    fn observe(&mut self, viewer: u32, s: Sample) {
-        let sample = old::Sample {
-            at: s.at,
-            packets_sent: s.packets_sent,
-            bytes_sent: s.bytes_sent,
-            packets_asked: s.packets_asked,
-            new_report: s.new_report,
-            keyframe: s.keyframe,
-            keyframe_bytes: s.keyframe_bytes,
-            rtt: s.rtt,
-            jitter: s.jitter,
-            report_loss: s.report_loss,
-        };
-        if let (Some(rtts), Some(rtt)) = (self.boost_gate.as_mut(), s.rtt) {
-            rtts.push_back((s.at, rtt));
-            while rtts
-                .front()
-                .is_some_and(|&(at, _)| s.at.saturating_sub(at) > Duration::from_secs(30))
-            {
-                rtts.pop_front();
-            }
-        }
-        self.controller.observe(viewer, sample);
-    }
-
-    fn encoder_skipped(&mut self) {
-        self.controller.encoder_skipped();
-    }
-
-    fn tick(&mut self, now: Duration) -> TickOutcome {
-        let decision = self.controller.tick(now);
-        let change = self.applier.update(now, &decision).map(|c| c.to_bps);
-        if let Some(bps) = change {
-            self.applied = bps;
-        }
-        TickOutcome {
-            applied_bps: self.applied,
-            change,
-            decreased: matches!(decision.action, old::Action::Decrease { .. }),
-            signal: match decision.action {
-                old::Action::Decrease { signal, .. } => Some(match signal {
-                    old::Signal::Nacks(_) => "nacks",
-                    old::Signal::Rtt { .. } => "rtt",
-                    old::Signal::Jitter { .. } => "jitter",
-                    old::Signal::ReportLoss(_) => "report-loss",
-                    old::Signal::Silent(_) => "silent",
-                }),
-                _ => None,
-            },
-            probe: None,
-            note: match decision.action {
-                old::Action::Decrease { signal, .. } => format!("decrease: {signal}"),
-                old::Action::Increase => "increase".to_owned(),
-                _ => decision.hold.map_or_else(String::new, |h| h.to_string()),
-            },
-        }
-    }
-
-    fn streamer_7490a6f(&self) -> bool {
-        true
-    }
-
-    fn keyframe_boost(&self) -> bool {
-        self.boost_gate.as_ref().is_none_or(|rtts| {
-            let lowest = rtts.iter().map(|&(_, r)| r).min();
-            rtts.back()
-                .zip(lowest)
-                .is_none_or(|(&(_, last), lowest)| last <= lowest + Duration::from_millis(50))
-        })
     }
 }
 
@@ -1050,8 +968,6 @@ pub struct Outcome {
 struct Sim<'a> {
     model: Model,
     control: &'a mut dyn Control,
-    /// The streamer of 7490a6f around the controller (see [`Control::streamer_7490a6f`])
-    old_streamer: bool,
     pacer_factor: f64,
     base: Instant,
     now: Duration,
@@ -1099,7 +1015,6 @@ struct Sim<'a> {
     // The NACK responder
     held: HashMap<u64, Held>,
     held_order: VecDeque<u64>,
-    held_bytes: usize,
     newest_sent: Option<u64>,
     keyframe_start: Option<u64>,
     budget: Budget,
@@ -1211,7 +1126,6 @@ impl<'a> Sim<'a> {
         pacer.request_keyframe_for(IdrReason::Join, Duration::ZERO);
         Sim {
             model: *model,
-            old_streamer: control.streamer_7490a6f(),
             control,
             pacer_factor,
             base: Instant::now(),
@@ -1253,7 +1167,6 @@ impl<'a> Sim<'a> {
             last_report_at: None,
             held: HashMap::new(),
             held_order: VecDeque::new(),
-            held_bytes: 0,
             newest_sent: None,
             keyframe_start: None,
             budget: Budget::default(),
@@ -1682,7 +1595,6 @@ impl<'a> Sim<'a> {
                     },
                 );
                 self.held_order.push_back(rtp.seq);
-                self.held_bytes += rtp.payload + RTP_HEADER;
                 self.expire_held();
             }
         }
@@ -1693,8 +1605,7 @@ impl<'a> Sim<'a> {
         while let Some(&seq) = self.held_order.front() {
             match self.held.get(&seq) {
                 Some(h) if self.now.saturating_sub(h.at) <= MAX_AGE => break,
-                Some(h) => {
-                    self.held_bytes -= h.bytes;
+                Some(_) => {
                     self.held.remove(&seq);
                 }
                 None => {}
@@ -1730,11 +1641,7 @@ impl<'a> Sim<'a> {
     fn answer_now(&mut self, seqs: &[u64]) {
         let t = self.now;
         self.expire_held();
-        let reference = if self.old_streamer {
-            f64::from(self.target_bps).max(self.held_bytes as f64 * 8.0)
-        } else {
-            f64::from(self.target_bps)
-        };
+        let reference = f64::from(self.target_bps);
         let interval = self
             .counters
             .rtt
@@ -1799,9 +1706,7 @@ impl<'a> Sim<'a> {
             Feedback::Report(report) => {
                 // `feedback::record_rtcp`: a report echoing the same sender report as the one
                 // before carries no new RTT
-                let repeat = !self.old_streamer
-                    && report.sr.is_some()
-                    && report.sr.map(|(id, _)| id) == self.last_echoed;
+                let repeat = report.sr.is_some() && report.sr.map(|(id, _)| id) == self.last_echoed;
                 self.last_echoed = report.sr.map(|(id, _)| id);
                 let rtt = report.sr.filter(|_| !repeat).and_then(|(id, since)| {
                     self.sr_sent
@@ -2893,15 +2798,10 @@ mod tests {
         assert_eq!(a.frames_decoded, b.frames_decoded);
     }
 
-    fn baseline(scenario: &Scenario, seed: u64) -> Outcome {
-        let model = Model::default();
-        let mut control = Baseline7490a6f::new(model.ceiling_bps);
-        run(scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
-    }
-
     /// Item 44's criteria (by the harm done, not the reversals; they replace item 40's), seeds
     /// 1-5 (the example runs 10): from 20 s on the queue over 80% at most 2% of the time and
-    /// under 1% of the bytes dropped; stalls at most 7490a6f's + 1 s; at most one failed probe
+    /// under 1% of the bytes dropped; stalls at most 7490a6f's + 1 s (recorded:
+    /// [`RECORDED_7490A6F_STALLS`]); at most one failed probe
     /// in 15 s; H back to 3.5 Mbit/s within 60 s of the link's return; J never at the floor
     /// 20 s after a decrease. Not met, as at item 42 already: H's queue and drops when the link
     /// falls from 6 to 2.5 Mbit/s (the queue fills before a report can show it: ~3 s over 80%,
@@ -2918,7 +2818,7 @@ mod tests {
             for name in ["A", "E2", "C", "F", "H", "I1", "I2", "J"] {
                 let sc = scenario(name, Scenario::by_name(name).unwrap().duration.as_secs());
                 let s = current(&sc, seed).summary(4_000_000, link_drop(&sc));
-                let frozen = baseline(&sc, seed).summary(4_000_000, link_drop(&sc));
+                let frozen = recorded_7490a6f_stall(name, seed).expect("recorded");
                 let after_20 = sc.duration - 20 * S;
                 assert!(s.probe_failures_in_15_s <= 1, "{s:?}");
                 if name != "H" {
@@ -2928,7 +2828,7 @@ mod tests {
                     }
                 }
                 if (name, seed) != ("J", 2) {
-                    assert!(s.stall_time <= frozen.stall_time + S, "{s:?}\n{frozen:?}");
+                    assert!(s.stall_time <= frozen + S, "{s:?}\n{frozen:?}");
                 }
                 match name {
                     "C" => {
@@ -2947,24 +2847,18 @@ mod tests {
     }
 
     /// Item 42: with the ticks up to 20 ms off, this build's applier climbs C one step a second
-    /// (the wakeup at the end of its interval) and never makes two changes within a second;
-    /// 7490a6f's leaves steps to the tick after, 2 s apart, as the recorded C did.
+    /// (the wakeup at the end of its interval) and never makes two changes within a second.
+    /// 7490a6f's left steps to the tick after, 2 s apart, as the recorded C did (its longest
+    /// climb gap in seeds 1-5: 1.98-2.02 s, recorded before it left in item 49).
     #[test]
     fn test_the_applier_keeps_its_second_on_jittered_ticks() {
         let c = scenario("C", 30);
-        let mut late_steps = 0;
         for seed in 1..=5 {
             let s = current(&c, seed).summary(4_000_000, None);
             assert!(s.shortest_gap.is_some_and(|g| g >= S), "{s:?}");
             assert!(s.climb_gap.is_some_and(|g| g <= 1100 * MS), "{s:?}");
             assert!(s.ceiling_at.is_some_and(|t| t <= 13 * S), "{s:?}");
-            let before = baseline(&c, seed).summary(4_000_000, None);
-            assert!(before.shortest_gap.is_some_and(|g| g >= S), "{before:?}");
-            if before.climb_gap.is_some_and(|g| g >= 1900 * MS) {
-                late_steps += 1;
-            }
         }
-        assert!(late_steps >= 4, "{late_steps}");
     }
 
     #[test]
@@ -3025,33 +2919,25 @@ mod tests {
         );
     }
 
-    /// Item 43: neither controller lowers the rate for the RTT or the jitter on I1 or I2 (the
-    /// RTT stays within 100 ms of its lowest), and on J only for NACKs at 2% or more at the
-    /// last two reports. I1's NACKs (every packet a later one overtakes) held both at the floor
-    /// then; this build's no longer (item 45): see the module doc.
+    /// Item 43: the controller does not lower the rate for the RTT or the jitter on I1 or I2
+    /// (the RTT stays within 100 ms of its lowest), and on J only for NACKs at 2% or more at
+    /// the last two reports. 7490a6f's did the same (seeds 1-10, recorded before it left in item
+    /// 49: I1 2 decreases each, all for NACKs, at the floor, ~2.0 Mbit/s of goodput from 20 s;
+    /// I2 none; J 1 decrease for NACKs in seeds 3, 8 and 9); this build's no longer stays at the
+    /// floor on I1 (item 45): see the module doc.
     #[test]
     fn test_item_43_jitter_alone_never_lowers_the_rate_and_j_only_with_nacks() {
         for seed in 1..=10 {
-            for before in [false, true] {
-                let run = |name: &str| {
-                    let s = scenario(name, 60);
-                    if before {
-                        baseline(&s, seed)
-                    } else {
-                        current(&s, seed)
-                    }
-                    .summary(4_000_000, None)
-                };
-                let i1 = run("I1");
-                assert!(i1.rtt_spread < 100 * MS, "{i1:?}");
-                assert!(i1.decrease_signals.keys().all(|&k| k == "nacks"), "{i1:?}");
-                let i2 = run("I2");
-                assert!(i2.rtt_spread < 100 * MS, "{i2:?}");
-                assert_eq!((i2.decreases, i2.reversals), (0, 0), "{i2:?}");
-                assert!(i2.decrease_signals.is_empty(), "{i2:?}");
-                let j = run("J");
-                assert_eq!(j.decreases_without_nacks, 0, "{j:?}");
-            }
+            let run = |name: &str| current(&scenario(name, 60), seed).summary(4_000_000, None);
+            let i1 = run("I1");
+            assert!(i1.rtt_spread < 100 * MS, "{i1:?}");
+            assert!(i1.decrease_signals.keys().all(|&k| k == "nacks"), "{i1:?}");
+            let i2 = run("I2");
+            assert!(i2.rtt_spread < 100 * MS, "{i2:?}");
+            assert_eq!((i2.decreases, i2.reversals), (0, 0), "{i2:?}");
+            assert!(i2.decrease_signals.is_empty(), "{i2:?}");
+            let j = run("J");
+            assert_eq!(j.decreases_without_nacks, 0, "{j:?}");
         }
     }
 
@@ -3083,29 +2969,5 @@ mod tests {
         let s = current(&scenario("E", 60), 1).summary(4_000_000, None);
         assert!(s.queue_over_80_after_20 > 30 * S, "{s:?}");
         assert_eq!(s.target_after_20, (1_500_000, 1_500_000));
-    }
-
-    /// The calibration against the netem runs of 2026-12-15 01:54 (A) and 01:56 (E2), commit
-    /// 7490a6f: 12 and 10 decreases in ~58 s, in groups of 2-3 every ~10-15 s, the target
-    /// sawing between ~1.6 and ~2.7 Mbit/s (A) and ~1.5 and ~2.5 (E2), the RTT either ~100 ms
-    /// or ~505 ms (18 and 20 reports in A, 10 and 24 in E2). The model must keep doing the
-    /// same with that controller, whatever the seed. (The saw's top over 2.05 Mbit/s: E2 seed 1
-    /// reached 2.0995 once the SPS and PPS went in one packet, item 48.)
-    #[test]
-    fn test_calibration_the_controller_of_7490a6f_saws_on_a_and_e2() {
-        for name in ["A", "E2"] {
-            for seed in 1..=5 {
-                let o = baseline(&scenario(name, 60), seed);
-                let s = o.summary(4_000_000, None);
-                assert!((9..=16).contains(&s.decreases), "{name} {seed}: {s:?}");
-                assert!(s.rtt_low >= 5 && s.rtt_high >= 5, "{name} {seed}: {s:?}");
-                let (low, high) = s.target_after_20;
-                assert!(
-                    low <= 1_650_000 && high >= 2_050_000,
-                    "{name} {seed}: {s:?}"
-                );
-                assert!(s.stall_time > 5 * S, "{name} {seed}: {s:?}");
-            }
-        }
     }
 }

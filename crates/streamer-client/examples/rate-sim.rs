@@ -1,20 +1,20 @@
-//! The rate simulator (`streamer_client::rate_sim`) as a table: every scenario, before (the
-//! controller of 7490a6f, the one the netem runs of 2026-12-15 recorded) and after (this
-//! build's), no GPU and no network.
+//! The rate simulator (`streamer_client::rate_sim`) as a table: every scenario, this build's
+//! controller as at the previous item and now, no GPU and no network.
 //!
 //!   cargo run --release -p streamer-client --example rate-sim                 # the table
 //!   cargo run --release -p streamer-client --example rate-sim -- --seeds 5    # 5 seeds each
 //!   cargo run --release -p streamer-client --example rate-sim -- --trace A    # second by second
 //!   cargo run --release -p streamer-client --example rate-sim -- --compare A <results dir>
 //!
-//! The table puts three controllers side by side: 7490a6f's (the "before" of the netem runs),
-//! `prev` (this build's as at the previous item: the start as at item 45,
-//! `Model::item_45_start`) and `now` (this build's); then the links without a rate limit,
-//! items 44's and 45's criteria, and every scenario and seed where `now` is worse than `prev`.
+//! The table puts `prev` (this build's as at the previous item: the start as at item 45,
+//! `Model::item_45_start`) and `now` (this build's) side by side; then the links without a
+//! rate limit, items 44's criteria (the stalls against 7490a6f's, recorded:
+//! `rate_sim::RECORDED_7490A6F_STALLS`; that controller left in item 49) and 45's, and every
+//! scenario and seed where `now` is worse than `prev`.
 //! `--per-seed` adds a row per seed. `--startup` compares item 46's candidates for the start.
 //!
-//! `--trace` and `--compare` run this build's controller, `prev` with `--prev`, or 7490a6f's
-//! with `--before`.
+//! `--trace` and `--compare` run this build's controller, or `prev` with `--prev`.
+//! `--resend-hold` evaluates holding a NACK's answer (item 48).
 //! `--ideal-ticks` puts the controller's ticks exactly 1 s apart (items 39-40); by default
 //! they are 20 ms early or late at most, as the serve loop's are on average. `--j-bad X`
 //! runs J with X (0..1) lost in the Gilbert-Elliott bad state instead of 0.7. With more than
@@ -22,15 +22,13 @@
 //! signal, those without NACKs for 2% at the last two reports, the RTT's spread, the NACKs,
 //! and the goodput (each packet once).
 //! `--boost-always` lets keyframes pass at the pacer's boost whatever the RTT (this build's
-//! controller without its item 40 d); `--boost-gate` puts item 40 d alone on 7490a6f's.
+//! controller without its item 40 d).
 //! `--compare` puts a recorded netem run (its streamer.log, with the per-second "rate: signals:"
 //! lines) beside the simulated one: target and RTT second by second, then the counts.
 
 use std::time::Duration;
 use streamer_client::rate_adapt::Tuning;
-use streamer_client::rate_sim::{
-    self, Baseline7490a6f, Control, Current, Model, Outcome, ResendHold, Scenario, Summary,
-};
+use streamer_client::rate_sim::{self, Current, Model, Outcome, ResendHold, Scenario, Summary};
 use streamer_client::send_pacer::DEFAULT_PACER_FACTOR;
 
 fn main() {
@@ -62,9 +60,7 @@ fn main() {
         first_idr_exempt: model.first_idr_exempt || args.iter().any(|a| a == "--first-exempt"),
         ..model
     };
-    let ctl = if args.iter().any(|a| a == "--before") {
-        Ctl::Frozen
-    } else if args.iter().any(|a| a == "--prev") {
+    let ctl = if args.iter().any(|a| a == "--prev") {
         Ctl::Prev
     } else {
         Ctl::Now
@@ -166,7 +162,7 @@ fn main() {
             Some(bad) if scenario.name == "J" => Scenario::j(bad),
             _ => scenario,
         };
-        for ctl in [Ctl::Frozen, Ctl::Prev, Ctl::Now] {
+        for ctl in [Ctl::Prev, Ctl::Now] {
             for seed in 1..=seeds {
                 let outcome = simulate(&scenario, &model, seed, ctl);
                 rows.push((summary(&scenario, &outcome, &model), seed, ctl.label()));
@@ -188,11 +184,9 @@ fn main() {
     print_worse(&rows);
 }
 
-/// Which controller: 7490a6f's (frozen), or this build's as at the previous item (the start
-/// as at item 45) or now.
+/// Which controller: this build's as at the previous item (the start as at item 45) or now.
 #[derive(Debug, Clone, Copy)]
 enum Ctl {
-    Frozen,
     Prev,
     Now,
 }
@@ -200,7 +194,6 @@ enum Ctl {
 impl Ctl {
     fn label(self) -> &'static str {
         match self {
-            Ctl::Frozen => "7490a6f",
             Ctl::Prev => "prev",
             Ctl::Now => "now",
         }
@@ -208,19 +201,15 @@ impl Ctl {
 
     /// This build's tuning for it (`--boost-always`: keyframes at the boost whatever the RTT).
     fn tuning(self) -> Tuning {
-        let tuning = match self {
-            Ctl::Prev => Tuning::default(),
-            _ => Tuning::default(),
-        };
         Tuning {
             boost_needs_clean_rtt: !std::env::args().any(|a| a == "--boost-always"),
-            ..tuning
+            ..Tuning::default()
         }
     }
 }
 
 /// Item 44's criteria, over every seed, `prev` and `now` (the stall one against 7490a6f's
-/// seed by seed): from 20 s on the queue over 80% at most 2% of the time; under 1% of the
+/// seed by seed, recorded: `rate_sim::RECORDED_7490A6F_STALLS`, seeds 1-10): from 20 s on the queue over 80% at most 2% of the time; under 1% of the
 /// bytes dropped; stalls at most 7490a6f's + 1 s; at most one failed probe in 15 s; H back to
 /// 3.5 Mbit/s within 60 s of the link's return; J never at the floor 20 s after a decrease.
 fn print_criteria(rows: &[(Summary, u64, &str)]) {
@@ -249,10 +238,8 @@ fn print_criteria(rows: &[(Summary, u64, &str)]) {
         let stall_over: Vec<String> = mine
             .iter()
             .filter_map(|(s, seed, _)| {
-                let frozen = rows.iter().find(|(f, fs, fl)| {
-                    *fl == "7490a6f" && f.scenario == s.scenario && fs == seed
-                })?;
-                let excess = s.stall_time.as_secs_f64() - frozen.0.stall_time.as_secs_f64();
+                let frozen = rate_sim::recorded_7490a6f_stall(s.scenario, *seed)?;
+                let excess = s.stall_time.as_secs_f64() - frozen.as_secs_f64();
                 (excess > 1.0).then(|| format!("{} {seed} +{excess:.1}", s.scenario))
             })
             .collect();
@@ -545,7 +532,6 @@ fn scenario(name: &str) -> Scenario {
     })
 }
 
-/// `before`: the controller of 7490a6f; else this build's, with `tuning`.
 /// Item 46's candidates for the start, alone and together, against the start as at item 45:
 /// (1) a session counts in the backpressure for its first 5 s without a receiver report;
 /// (2) no keyframe boost before the first RTT; (3) the first IDR does not start the 1 s between
@@ -698,24 +684,13 @@ fn resend_holds(model: &Model, seeds: u64) {
 }
 
 fn simulate(scenario: &Scenario, model: &Model, seed: u64, ctl: Ctl) -> Outcome {
-    let gate = std::env::args().any(|a| a == "--boost-gate");
-    let mut control: Box<dyn Control> = match ctl {
-        Ctl::Frozen if gate => Box::new(Baseline7490a6f::new(model.ceiling_bps).with_boost_gate()),
-        Ctl::Frozen => Box::new(Baseline7490a6f::new(model.ceiling_bps)),
-        Ctl::Prev | Ctl::Now => Box::new(Current::new(model.ceiling_bps, ctl.tuning())),
-    };
-    // `prev` and 7490a6f's: the start before item 46
+    let mut control = Current::new(model.ceiling_bps, ctl.tuning());
+    // `prev`: the start before item 46
     let model = match ctl {
         Ctl::Now => *model,
-        Ctl::Prev | Ctl::Frozen => model.item_45_start(),
+        Ctl::Prev => model.item_45_start(),
     };
-    rate_sim::run(
-        scenario,
-        control.as_mut(),
-        &model,
-        DEFAULT_PACER_FACTOR,
-        seed,
-    )
+    rate_sim::run(scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
 }
 
 fn summary(scenario: &Scenario, outcome: &Outcome, model: &Model) -> Summary {
