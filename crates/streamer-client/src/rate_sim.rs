@@ -149,6 +149,33 @@
 //! one (recorded 0.19 s, +844 ms, 4 PLIs, the first picture at ~1.35 s; here 1.22-1.29 s).
 //! Not reproduced: G's 1.0 s freeze right after the drop (the browser received frames 16 to 23
 //! and decoded none for ~0.73 s); here the drop costs a freeze of 0.2-0.4 s.
+//!
+//! Items 44's and 45's criteria again (item 52; `rate-sim --criteria`), seeds 1-20 of A, E2, C,
+//! F, H, I1, I2, J and E, the model as above. What fails, and whose it is:
+//! - H, the queue over 80% for more than 2% of the time from 20 s on: 20 of 20 (2.1-3.8%). The
+//!   controller's, and the criterion's: a rate that goes to the right target 1.0 s after the link
+//!   drops still gives 2.1%, 1.3 s after 2.4%; this one decreases 1.4 s after the first drop (a
+//!   report every 0.5-1.5 s, a tick every 1 s). The netem run: 1.3 s, ~3 s over 80%.
+//! - H, 1% dropped: 7 of 20 (1.2-1.4%). Mostly the model's: 3 of 20 with its corrections below;
+//!   the rest is the same late decrease.
+//! - A, 1% dropped: 5 of 20 (1.1-1.7%). Item 51's: 1 of 20 without its IDR, which goes into the
+//!   link's full buffer in the other 4. With the corrections 1 of 20 either way.
+//! - E2, 1% dropped: 2 of 20 (seed 7 2.13%, 1.88 before item 51; seed 9 1.51%). The
+//!   controller's: at seed 7 the last RTT before the overflow is 38 ms over its baseline, clean,
+//!   the next report carries none, and the target climbs once more into a full buffer (2.45 ->
+//!   2.69 Mbit/s); at seed 9 the RTT is 81 ms over, under the 100 that count. With the corrections
+//!   2 of 20 too (other seeds). Recorded, never received: 0-0.61%; here 0-1.7, mean 0.39.
+//! - J, stalls over 7490a6f's + 1 s: seed 2 (1.5 s). The streamer's resend budget, neither the
+//!   controller nor the model: the first IDR loses packets in a burst, and 15% of 1.5 Mbit/s with
+//!   100 ms of depth resends two at a time; with 1 s of depth no seed stalls.
+//! - E, queue and drop: 20 of 20 (100%, 38%). The controller's floor: 1.5 Mbit/s through the
+//!   pacer's 1.3 x is 2.0 on the wire. At a fixed 1.1 Mbit/s both pass, at 1.2 neither does.
+//!
+//! The rest passes. What to correct in the model ([`Model::item_52`], an option: the table was
+//! asked for with the model as it was): the encoder fills ~0.9 of the 4 Mbit/s target, not all of
+//! it; its IDRs are 78 KB up to 2.7 Mbit/s and 107 KB at 4, not 87 at any; the sender reports
+//! have a phase of their own (they did not explain H). The reports themselves are right: ticks
+//! without one 12-13% (recorded 7-18), reports without an RTT 11-13% (recorded 4-14).
 
 use crate::proactive_idr::{self, ProactiveIdr, ReportTotals, Totals};
 use crate::rate_adapt::{
@@ -272,6 +299,16 @@ pub struct Model {
     pub first_tick: Duration,
     /// The first tick anywhere in the first `tick` instead, by the seed
     pub first_tick_anywhere: bool,
+    /// The sender reports start anywhere in their first interval, by the seed, instead of at the
+    /// join (item 52, off by default: H's link drops at 30.0 s, with a report just sent in every
+    /// seed, and the next one that can show the queue leaves 1 s later)
+    pub sender_reports_anywhere: bool,
+    /// The share of the target the P frames fill, where that is over the QP ceiling's (item 52;
+    /// 1 by default)
+    pub target_filled: f64,
+    /// The mean IDR at 2.5 Mbit/s and under, and at 4 Mbit/s, in between by the target (item 52;
+    /// None by default: `idr_bytes` at any target)
+    pub idr_bytes_by_target: Option<(f64, f64)>,
     /// Each tick this early or late at most, uniform (tokio's interval: 1 s on average, not
     /// between any two ticks)
     pub tick_jitter: Duration,
@@ -287,6 +324,20 @@ impl Model {
         Self {
             pressure_grace: Duration::ZERO,
             first_idr_exempt: false,
+            ..self
+        }
+    }
+
+    /// Item 52's corrections, not in the default model yet (the criteria's table was asked for
+    /// with the model of items 48 and 50): the sender reports at their own phase, and what the
+    /// encoder made in the netem runs of 2026-12-17: P frames of 14.4-14.8 KB at the 4 Mbit/s
+    /// target in C, G and I1, 16.1 in H (3.5-3.9 Mbit/s at 30 fps, not 4.0), IDRs of 78-79 KB
+    /// up to 2.7 Mbit/s and 107 at 4.
+    pub fn item_52(self) -> Self {
+        Self {
+            sender_reports_anywhere: true,
+            target_filled: 0.9,
+            idr_bytes_by_target: Some((78_500.0, 107_000.0)),
             ..self
         }
     }
@@ -329,6 +380,9 @@ impl Default for Model {
             tick: Duration::from_secs(1),
             first_tick: 700 * MS,
             first_tick_anywhere: true,
+            sender_reports_anywhere: false,
+            target_filled: 1.0,
+            idr_bytes_by_target: None,
             tick_jitter: 20 * MS,
             wake_lateness: 2 * MS,
         }
@@ -483,30 +537,60 @@ pub struct TickOutcome {
 }
 
 /// The stall time (stalls of 1 s or more) of the controller of 7490a6f, the one the netem
-/// runs of 2026-12-15 recorded, seeds 1-10, recorded with the model of item 48 (c85e609)
-/// before that controller left (item 49): item 44's criterion is this build's stalls at most
-/// these + 1 s. The model changes these with it: a later model change leaves them as they were.
-pub const RECORDED_7490A6F_STALLS: [(&str, [f64; 10]); 8] = [
+/// runs of 2026-12-15 recorded, seeds 1-20: item 44's criterion is this build's stalls at most
+/// these + 1 s. That controller left in item 49; these were recorded for item 52 with the source
+/// of c85e609, the last with it, and the two corrections of item 50's model put into it (as it
+/// was, it gives the table recorded at item 49 to the digit). The model changes these with it: a
+/// later model change leaves them as they were.
+pub const RECORDED_7490A6F_STALLS: [(&str, [f64; 20]); 9] = [
     (
         "A",
-        [16.5, 23.5, 14.0, 19.0, 21.5, 18.0, 22.5, 17.5, 23.5, 26.5],
+        [
+            18.5, 18.0, 21.0, 20.5, 22.0, 23.0, 22.5, 18.5, 15.5, 22.0, 21.5, 22.5, 19.5, 21.5,
+            18.0, 24.5, 22.5, 23.5, 21.5, 23.0,
+        ],
     ),
     (
         "E2",
-        [24.0, 26.0, 25.0, 33.5, 29.5, 26.5, 27.0, 28.5, 30.0, 26.0],
+        [
+            21.0, 21.5, 29.0, 27.5, 27.0, 29.0, 28.0, 33.0, 21.5, 26.5, 28.0, 31.0, 28.5, 29.5,
+            27.0, 30.5, 30.5, 29.0, 29.5, 28.5,
+        ],
     ),
-    ("C", [0.0; 10]),
-    ("F", [0.0; 10]),
+    ("C", [0.0; 20]),
+    ("F", [0.0; 20]),
     (
         "H",
-        [19.5, 21.5, 19.5, 23.0, 21.0, 22.5, 25.5, 22.5, 22.5, 25.5],
+        [
+            18.5, 16.5, 23.0, 20.0, 20.0, 23.0, 22.5, 23.0, 22.5, 22.5, 21.5, 16.5, 22.5, 19.5,
+            20.0, 17.0, 22.0, 16.0, 20.0, 19.5,
+        ],
     ),
-    ("I1", [1.0; 10]),
-    ("I2", [0.0; 10]),
-    ("J", [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    (
+        "I1",
+        [
+            1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+            1.0, 1.0, 1.0,
+        ],
+    ),
+    ("I2", [0.0; 20]),
+    (
+        "J",
+        [
+            0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0,
+            0.0, 0.0, 0.0,
+        ],
+    ),
+    (
+        "E",
+        [
+            60.0, 60.0, 60.0, 60.0, 60.0, 59.5, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 60.0, 59.5,
+            60.0, 59.5, 60.0, 60.0, 59.5, 60.0,
+        ],
+    ),
 ];
 
-/// [`RECORDED_7490A6F_STALLS`] for a scenario and seed (1-10), if recorded.
+/// [`RECORDED_7490A6F_STALLS`] for a scenario and seed (1-20), if recorded.
 pub fn recorded_7490a6f_stall(scenario: &str, seed: u64) -> Option<Duration> {
     let (_, stalls) = RECORDED_7490A6F_STALLS
         .iter()
@@ -1197,6 +1281,7 @@ struct Sim<'a> {
     rng_size: Rng,
     rng_rtcp: Rng,
     rng_tick: Rng,
+    rng_sr: Rng,
     /// Ticks so far, the last one's time, the applier's wakeup set
     ticks: u32,
     last_tick: Duration,
@@ -1361,6 +1446,7 @@ impl<'a> Sim<'a> {
             rng_size: Rng::new(seed ^ 0x5157),
             rng_rtcp: Rng::new(seed ^ 0xA11CE),
             rng_tick: Rng::new(seed ^ 0x71C4),
+            rng_sr: Rng::new(seed ^ 0x5E4D),
             ticks: 0,
             last_tick: Duration::ZERO,
             applier_wake: None,
@@ -1488,7 +1574,13 @@ impl<'a> Sim<'a> {
         let m = self.model;
         self.push(Duration::ZERO, Ev::Screen);
         self.push(Duration::ZERO, Ev::Measure);
-        self.push(Duration::ZERO, Ev::SenderReport);
+        // Its own random numbers: the rest of the run is as without it
+        let first_sr = if m.sender_reports_anywhere {
+            m.sr_interval.mul_f64(self.rng_sr.unit())
+        } else {
+            Duration::ZERO
+        };
+        self.push(first_sr, Ev::SenderReport);
         let first_rr = m.rr_interval.mul_f64(self.rng_rtcp.around_one(0.5));
         self.push(first_rr, Ev::ReceiverReport);
         self.push(m.nack_process, Ev::NackProcess);
@@ -1669,11 +1761,15 @@ impl<'a> Sim<'a> {
             if let Some(at) = self.idr_requested.take() {
                 self.out.idr_waits.push((at, self.now));
             }
-            let bytes = m.idr_bytes * self.rng_size.around_one(m.idr_spread);
+            let mean = m.idr_bytes_by_target.map_or(m.idr_bytes, |(low, high)| {
+                let over = (f64::from(self.target_bps) - 2_500_000.0) / 1_500_000.0;
+                low + (high - low) * over.clamp(0.0, 1.0)
+            });
+            let bytes = mean * self.rng_size.around_one(m.idr_spread);
             // The STAP-A with the SPS (20 bytes) and the PPS (8), with its header and lengths
             vec![(NalKind::Sps, 33), (NalKind::Idr, bytes as usize)]
         } else {
-            let rate = f64::from(self.target_bps).max(m.qp_ceiling_bps);
+            let rate = (f64::from(self.target_bps) * m.target_filled).max(m.qp_ceiling_bps);
             let bytes = rate / f64::from(m.fps) / 8.0 * self.rng_size.around_one(m.p_spread);
             vec![(NalKind::P, bytes as usize)]
         };
@@ -3115,7 +3211,8 @@ mod tests {
     /// ~1.1% dropped), and J seed 10's two 1 s stalls (outside these seeds; the start at the floor,
     /// item 40). Since item 48, J seed 2: the first IDR loses packets in a burst and the picture
     /// first shows at 1.2 s (a PLI at 0.94 s, its IDR at once), 1.5 s of stall where 7490a6f's
-    /// controller shows it at 0.46 s: a different loss draw, reported, not judged here. And A
+    /// controller shows it at 0.46 s: the resend budget is too small for the burst (item 52, see
+    /// the module doc), reported, not judged here. And A
     /// seeds 2 and 3 drop 1.09 and 1.13% since item 51 (0.89 and 0.91 without it): the IDR before
     /// the PLI goes into the link's still full buffer, also reported, not judged here.
     /// Kept from item 40: C at the ceiling by 14 s with no decrease, H's overflow under 3 s.
@@ -3453,6 +3550,37 @@ mod tests {
             let without = share(&with_rule(&sc, None));
             assert!(with - without <= 0.06, "{name}: {without} -> {with}");
         }
+    }
+
+    /// Item 52's corrections: at the 4 Mbit/s target the encoder sends what the recorded one did
+    /// (3.4-3.9 Mbit/s without the IDRs) with ~107 KB IDRs, ~78 KB at the floor; by default as
+    /// before.
+    #[test]
+    fn test_item_52_the_encoder_makes_what_was_recorded() {
+        let sent = |model: &Model, bps: u32| {
+            let sc = scenario("C", 20);
+            let o = run(&sc, &mut Fixed(bps), model, DEFAULT_PACER_FACTOR, 1);
+            let mut late: Vec<f64> = o.seconds[8..].iter().map(|s| s.sent_bps).collect();
+            late.sort_by(f64::total_cmp);
+            // The median second has no IDR
+            late[late.len() / 2]
+        };
+        let corrected = Model::default().item_52();
+        assert!((3_400_000.0..3_900_000.0).contains(&sent(&corrected, 4_000_000)));
+        assert!(sent(&Model::default(), 4_000_000) > 4_000_000.0);
+        let idr = |bps: u32| {
+            let sc = scenario("C", 10);
+            let mut control = Fixed(bps);
+            let mut sim = Sim::new(&sc, &mut control, &corrected, DEFAULT_PACER_FACTOR, 1);
+            sim.produce(true, Duration::ZERO);
+            let nals = sim.events.iter().find_map(|q| match &q.ev {
+                Ev::Publish(nals) => Some(nals.iter().map(|n| n.bytes).sum::<usize>()),
+                _ => None,
+            });
+            nals.expect("an IDR")
+        };
+        assert!((70_000..87_000).contains(&idr(1_500_000)));
+        assert!((96_000..118_000).contains(&idr(4_000_000)));
     }
 
     /// E (1.5 Mbit/s) stays over: the floor's 1.5 Mbit/s through the pacer's 1.3 x is more than

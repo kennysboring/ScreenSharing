@@ -14,6 +14,7 @@
 //! `--per-seed` adds a row per seed. `--startup` compares item 46's candidates for the start.
 //!
 //! `--trace` and `--compare` run this build's controller, or `prev` with `--prev`.
+//! `--criteria` has every criterion of items 44 and 45 over 20 seeds (E too) and what fails.
 //! `--item-51` checks the IDR before the browser's PLI (item 51): its criteria, every IDR it
 //! asked for with what the browser was at, and A with and without it.
 //! `--resend-hold` evaluates holding a NACK's answer (item 48).
@@ -31,7 +32,9 @@
 use std::time::Duration;
 use streamer_client::proactive_idr::Rule;
 use streamer_client::rate_adapt::Tuning;
-use streamer_client::rate_sim::{self, Current, Model, Outcome, ResendHold, Scenario, Summary};
+use streamer_client::rate_sim::{
+    self, Control, Current, Model, Outcome, ResendHold, Scenario, Summary, TickOutcome,
+};
 use streamer_client::send_pacer::DEFAULT_PACER_FACTOR;
 
 fn main() {
@@ -137,6 +140,12 @@ fn main() {
         print_table(&[(s, seed, ctl.label())]);
         return;
     }
+    if args.iter().any(|a| a == "--criteria") {
+        let seeds = if seeds == 1 { 20 } else { seeds };
+        criteria(&model, seeds);
+        failures(&model, seeds);
+        return;
+    }
     if args.iter().any(|a| a == "--item-51") {
         item_51(&model, if seeds == 1 { 20 } else { seeds });
         return;
@@ -219,7 +228,7 @@ impl Ctl {
 }
 
 /// Item 44's criteria, over every seed, `prev` and `now` (the stall one against 7490a6f's
-/// seed by seed, recorded: `rate_sim::RECORDED_7490A6F_STALLS`, seeds 1-10): from 20 s on the queue over 80% at most 2% of the time; under 1% of the
+/// seed by seed, recorded: `rate_sim::RECORDED_7490A6F_STALLS`, seeds 1-20): from 20 s on the queue over 80% at most 2% of the time; under 1% of the
 /// bytes dropped; stalls at most 7490a6f's + 1 s; at most one failed probe in 15 s; H back to
 /// 3.5 Mbit/s within 60 s of the link's return; J never at the floor 20 s after a decrease.
 fn print_criteria(rows: &[(Summary, u64, &str)]) {
@@ -637,6 +646,335 @@ fn quantile(values: &[f64], q: f64) -> f64 {
     v.get(((q * n as f64).ceil() as usize).clamp(1, n.max(1)) - 1)
         .copied()
         .unwrap_or(f64::NAN)
+}
+
+/// One criterion: where it applies, the value that must not pass the limit (None: not met at
+/// all, e.g. never recovered), and how to print it.
+struct Criterion {
+    name: &'static str,
+    scenarios: &'static [&'static str],
+    limit: f64,
+    value: fn(&Summary, u64) -> Option<f64>,
+}
+
+const EVERY: &[&str] = &["A", "E2", "C", "F", "H", "I1", "I2", "J", "E"];
+
+/// Items 44's and 45's criteria, and the two the test keeps from item 40. Lower is better in
+/// every one (a floor is written as its shortfall).
+const CRITERIA: [Criterion; 10] = [
+    Criterion {
+        name: "44 queue over 80% from 20 s on, % of the time (2)",
+        scenarios: EVERY,
+        limit: 2.0,
+        value: |s, _| {
+            let rest = s.duration.saturating_sub(Duration::from_secs(20));
+            Some(s.queue_over_80_after_20.as_secs_f64() * 100.0 / rest.as_secs_f64())
+        },
+    },
+    Criterion {
+        name: "44 dropped, % of the bytes (under 1)",
+        scenarios: EVERY,
+        limit: 1.0,
+        value: |s, _| Some(s.dropped_share * 100.0),
+    },
+    Criterion {
+        name: "44 stalls over 7490a6f's, s (1)",
+        scenarios: EVERY,
+        limit: 1.0,
+        value: |s, seed| {
+            let frozen = rate_sim::recorded_7490a6f_stall(s.scenario, seed)?;
+            Some(s.stall_time.as_secs_f64() - frozen.as_secs_f64())
+        },
+    },
+    Criterion {
+        name: "44 failed probes within 15 s (1)",
+        scenarios: EVERY,
+        limit: 1.0,
+        value: |s, _| Some(s.probe_failures_in_15_s as f64),
+    },
+    Criterion {
+        name: "44 H back at 3.5 Mbit/s, s after the link (60)",
+        scenarios: &["H"],
+        limit: 60.0,
+        value: |s, _| s.recovery.map(|d| d.as_secs_f64()),
+    },
+    Criterion {
+        name: "44 J at the floor after a decrease, s (20)",
+        scenarios: &["J"],
+        limit: 20.0,
+        value: |s, _| Some(s.floor_after_decrease.as_secs_f64()),
+    },
+    Criterion {
+        name: "45 I1 decreases (0)",
+        scenarios: &["I1"],
+        limit: 0.0,
+        value: |s, _| Some(s.decreases as f64),
+    },
+    Criterion {
+        name: "45 I1 goodput from 20 s on under 3500 kbit/s by (0)",
+        scenarios: &["I1"],
+        limit: 0.0,
+        value: |s, _| Some((3_500.0 - s.goodput_after_20 / 1000.0).max(0.0)),
+    },
+    Criterion {
+        name: "45 A, E2 first drop to decrease, s (3)",
+        scenarios: &["A", "E2"],
+        limit: 3.0,
+        value: |s, _| Some(s.overflow_reaction.map_or(0.0, |d| d.as_secs_f64())),
+    },
+    Criterion {
+        name: "40 C at the ceiling, s (14)",
+        scenarios: &["C"],
+        limit: 14.0,
+        value: |s, _| s.ceiling_at.map(|d| d.as_secs_f64()),
+    },
+];
+
+/// Every criterion over the seeds, without (item 50) and with the IDR before the PLI: the worst,
+/// and each scenario and seed over the limit.
+fn criteria(model: &Model, seeds: u64) {
+    let corrected = model.item_52();
+    let tables = [
+        ("as at item 50", *model, Ctl::Prev),
+        ("now (item 51)", *model, Ctl::Now),
+        (
+            "as at item 50, the model with item 52's corrections",
+            corrected,
+            Ctl::Prev,
+        ),
+        (
+            "now, the model with item 52's corrections",
+            corrected,
+            Ctl::Now,
+        ),
+    ];
+    let rows: Vec<(Summary, u64, &str)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = EVERY
+            .iter()
+            .flat_map(|name| tables.iter().map(move |table| (name, table)))
+            .map(|(name, (what, model, ctl))| {
+                scope.spawn(move || {
+                    let scenario = scenario(name);
+                    (1..=seeds)
+                        .map(|seed| {
+                            let o = simulate(&scenario, model, seed, *ctl);
+                            (summary(&scenario, &o, model), seed, *what)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("a run"))
+            .collect()
+    });
+    println!(
+        "criteria of items 44 and 45 (the limit in brackets), {seeds} seeds each of {}",
+        EVERY.join(" ")
+    );
+    for (what, _, _) in &tables {
+        println!("\n{what}:");
+        for c in &CRITERIA {
+            let values: Vec<(&str, u64, Option<f64>)> = rows
+                .iter()
+                .filter(|(s, _, l)| l == what && c.scenarios.contains(&s.scenario))
+                .map(|(s, seed, _)| (s.scenario, *seed, (c.value)(s, *seed)))
+                .collect();
+            let failed = |v: &Option<f64>| v.is_none_or(|v| v > c.limit);
+            let fails = values.iter().filter(|(_, _, v)| failed(v)).count();
+            println!(
+                "  {:<55} {}",
+                c.name,
+                if fails == 0 {
+                    "PASS".to_owned()
+                } else {
+                    format!("FAIL in {fails} of {}", values.len())
+                }
+            );
+            for name in c.scenarios {
+                let of: Vec<_> = values.iter().filter(|(n, _, _)| n == name).collect();
+                let bad: Vec<String> = of
+                    .iter()
+                    .filter(|(_, _, v)| failed(v))
+                    .map(|(_, seed, v)| match v {
+                        Some(v) => format!("{seed}: {v:.2}"),
+                        None => format!("{seed}: never"),
+                    })
+                    .collect();
+                if !bad.is_empty() {
+                    println!(
+                        "      {name:<2} {} of {}: {}",
+                        bad.len(),
+                        of.len(),
+                        bad.join(", ")
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// A rate that does not depend on what comes back: 4 Mbit/s up to `until`, then `after`.
+struct Set {
+    until: Duration,
+    after: u32,
+    now: u32,
+}
+
+impl Set {
+    fn new(until: f64, after: u32) -> Self {
+        let until = Duration::from_secs_f64(until);
+        Self {
+            until,
+            after,
+            now: if until.is_zero() { after } else { 4_000_000 },
+        }
+    }
+}
+
+impl Control for Set {
+    fn start_bps(&self) -> u32 {
+        self.now
+    }
+    fn observe(&mut self, _viewer: u32, _sample: streamer_client::rate_adapt::Sample) {}
+    fn encoder_skipped(&mut self) {}
+    fn tick(&mut self, _now: Duration) -> TickOutcome {
+        TickOutcome {
+            applied_bps: self.now,
+            change: None,
+            decreased: false,
+            signal: None,
+            probe: None,
+            note: String::new(),
+        }
+    }
+    fn due_at(&self) -> Option<Duration> {
+        (self.now != self.after).then_some(self.until)
+    }
+    fn retry(&mut self, now: Duration) -> Option<u32> {
+        (now >= self.until && self.now != self.after).then(|| {
+            self.now = self.after;
+            self.after
+        })
+    }
+    /// No boost, as after a congestion
+    fn keyframe_boost(&self) -> bool {
+        false
+    }
+}
+
+/// Where item 52's failures come from: what no controller could pass, and what this one did
+/// between the overflow and its decrease.
+fn failures(model: &Model, seeds: u64) {
+    let corrected = model.item_52();
+    let mean_of = |name: &str, model: &Model, make: &dyn Fn() -> Set| {
+        let scenario = scenario(name);
+        let (mut over, mut drop) = (0.0, 0.0);
+        for seed in 1..=seeds {
+            let o = rate_sim::run(&scenario, &mut make(), model, DEFAULT_PACER_FACTOR, seed);
+            let s = summary(&scenario, &o, model);
+            let rest = s.duration.saturating_sub(Duration::from_secs(20));
+            over += s.queue_over_80_after_20.as_secs_f64() * 100.0 / rest.as_secs_f64();
+            drop += s.dropped_share * 100.0;
+        }
+        (over / seeds as f64, drop / seeds as f64)
+    };
+    println!(
+        "\nH, a rate that knows the link: 4 Mbit/s until it drops at 30 s and this long after, \
+         then 1.63 (the capacity cap's)\n  s after | q>80% % of the time, drop % (model as it \
+         is) | (corrected)"
+    );
+    for late in [0.5, 1.0, 1.3, 1.5, 2.0, 2.6] {
+        let make = || Set::new(30.0 + late, 1_630_000);
+        let (a, b) = (mean_of("H", model, &make), mean_of("H", &corrected, &make));
+        println!(
+            "  {late:>7.1} | {:>5.2} {:>5.2} | {:>5.2} {:>5.2}",
+            a.0, a.1, b.0, b.1
+        );
+    }
+    println!("\nE, a fixed rate: kbit/s | q>80% % of the time, drop %");
+    for bps in [1_500_000, 1_200_000, 1_100_000, 1_000_000, 900_000] {
+        let (over, drop) = mean_of("E", model, &|| Set::new(0.0, bps));
+        println!("  {:>7} | {over:>6.2} {drop:>5.2}", bps / 1000);
+    }
+    for (what, model) in [("as it is", *model), ("corrected", corrected)] {
+        println!(
+            "\nthe overflow, model {what}: first drop to the first decrease, mean s (max); ticks \
+             in between that raised the rate, that had no RTT; never received, % of the packets, \
+             mean (max); over all ticks: no report, a report without an RTT, %"
+        );
+        for name in ["A", "E2", "H"] {
+            let scenario = scenario(name);
+            let (mut gaps, mut raised, mut blind, mut lost) = (Vec::new(), 0, 0, Vec::new());
+            let (mut ticks, mut no_report, mut no_rtt) = (0usize, 0usize, 0usize);
+            for seed in 1..=seeds {
+                let o = simulate(&scenario, &model, seed, Ctl::Now);
+                lost.push(o.packets_never_received as f64 * 100.0 / o.packets_sent as f64);
+                ticks += o.seconds.len();
+                no_report += o.seconds.iter().filter(|s| !s.new_report).count();
+                let blind_report = |s: &&rate_sim::Second| s.new_report && s.rtt.is_none();
+                no_rtt += o.seconds.iter().filter(blind_report).count();
+                // H's overflow is the one after its link drops
+                let from = rate_sim::link_drop(&scenario).unwrap_or_default();
+                let Some(&first) = o.drops.iter().find(|&&at| at >= from) else {
+                    continue;
+                };
+                let after = o.seconds.iter().filter(|s| s.at >= first);
+                let before: Vec<_> = after.take_while(|s| !s.decreased).collect();
+                raised += before.iter().filter(|s| s.note == "increase").count();
+                blind += before.iter().filter(|s| s.rtt.is_none()).count();
+                if let Some(d) = o.seconds.iter().find(|s| s.at >= first && s.decreased) {
+                    gaps.push((d.at - first).as_secs_f64());
+                }
+            }
+            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+            let share = |n: usize| n as f64 * 100.0 / ticks as f64;
+            println!(
+                "  {name:<2} {:.2} ({:.2}) in {} runs; {raised}, {blind}; {:.2} ({:.2}); {:.0}, \
+                 {:.0}",
+                mean(&gaps),
+                quantile(&gaps, 1.0),
+                gaps.len(),
+                mean(&lost),
+                quantile(&lost, 1.0),
+                share(no_report),
+                share(no_rtt),
+            );
+        }
+    }
+    println!(
+        "  recorded 2026-12-17: never received A 0.05, 0.03; E2 0.38, 0.59, 0, 0.61; H 0.32; \
+         no report 7-18% of the ticks, a report without an RTT 4-14%"
+    );
+    println!(
+        "\nJ, the start: seed: first picture s, stall s (7490a6f's); refused over budget by then"
+    );
+    let mut line = Vec::new();
+    for seed in 1..=seeds {
+        let whole = scenario("J");
+        let s = summary(&whole, &simulate(&whole, model, seed, Ctl::Now), model);
+        let Some(first) = s.first_picture else {
+            continue;
+        };
+        if first < Duration::from_millis(600) && s.stall_time.is_zero() {
+            continue;
+        }
+        let start = Scenario {
+            duration: first,
+            ..whole
+        };
+        let o = simulate(&start, model, seed, Ctl::Now);
+        line.push(format!(
+            "{seed}: {:.2}, {:.1} ({:.1}); {} of {} asked",
+            first.as_secs_f64(),
+            s.stall_time.as_secs_f64(),
+            rate_sim::recorded_7490a6f_stall("J", seed).map_or(f64::NAN, |d| d.as_secs_f64()),
+            o.denied[3],
+            o.asked
+        ));
+    }
+    println!("  {}", line.join("\n  "));
 }
 
 /// Item 51: the IDR before the browser's PLI, without it (`prev`) and with it (`now`). Its
