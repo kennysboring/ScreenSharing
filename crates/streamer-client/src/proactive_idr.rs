@@ -3,7 +3,7 @@
 //!
 //! When a tight link's buffer overflows, the picture freezes at the first packet that never
 //! comes; the browser asks for a keyframe only 3 s later. The streamer knows sooner: a receiver
-//! report says the browser lost a tenth of the packets, and the NACK responder refuses to resend
+//! report says the browser lost one in twenty of the packets, and the NACK responder refuses to resend
 //! what it asks for because it left over a second ago ("too old": nothing will complete the
 //! frame any more). Both in the same report interval, or in neighbouring ones in any order, ask
 //! for ONE IDR ([`Rule`]):
@@ -16,12 +16,16 @@
 //! - at most one every 5 s: evidence that completes sooner is not kept for later (it can only
 //!   count again with a new report).
 //!
-//! In the simulator (item 51, seeds 1-20, `rate-sim --item-51`): E2's first stall 3.5 -> 1.8 s in
-//! the median, 4.0 -> 3.5 s at the 90th percentile (3.0 with a cooldown of 1 s: the IDR may lose
-//! packets in the link's buffer, which the sessions' queue does not show, and only another one
-//! or the PLI mends that); never on a link with room. It cannot tell a broken picture from one a
-//! periodic IDR just mended: 14 of 115 triggers on E2 over 200 seeds were for nothing. On a link
-//! under the floor's rate (E) it triggers every 5-6 s and helps nothing: drop 36.5 -> 37.8%.
+//! The loss was 10% at item 51. A netem run of E2 (2026-12-17, 12:58) lost 8.65% in the one
+//! report, with 36 resends refused before it, and froze for 4.0 s until the PLI. In the simulator
+//! (200 seeds, `rate-sim --loss-threshold`) 10, 7 and 5% give E2's first stall 1.5, 1.5 and 1.0 s
+//! in the median (3.5 without the rule), 3.5, 2.5 and 2.5 s at the 90th percentile (4.0), and
+//! none ever asks on a link with room (C, G, I1, J, F, I2).
+//!
+//! The IDR may lose packets in the link's buffer, which the sessions' queue does not show, and
+//! only another one or the PLI mends that. The rule cannot tell a broken picture from one a
+//! periodic IDR just mended: 38 of 140 triggers on E2 were for nothing (22 of 114 at 10%). On a
+//! link under the floor's rate (E) it triggers every 5-6 s and helps nothing: drop 35.7 -> 36.8%.
 //!
 //! The encoder is shared, so the pending IDR and the 5 s are too; the evidence is each viewer's.
 //! Pure logic: times are on one clock of the caller's. The rate simulator runs this same code.
@@ -36,7 +40,7 @@ pub const MIN_FORCED_IDR_INTERVAL: Duration = Duration::from_secs(1);
 /// How often the counters are read and the pending IDR looked at.
 pub const POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// A report losing this much by the browser's own count is in the signals line, rule or not.
-const LOSSY_REPORT: f64 = 0.10;
+const LOSSY_REPORT: f64 = 0.05;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rule {
@@ -96,7 +100,7 @@ pub struct Marks {
     /// Resends refused as too old: how many, the first and the last
     pub too_old: u64,
     pub too_old_span: Option<(Duration, Duration)>,
-    /// Reports losing 10% or more by the browser's own count: when, the share
+    /// Reports losing 5% or more by the browser's own count: when, the share
     pub lossy_reports: Vec<(Duration, f64)>,
 }
 
@@ -364,7 +368,11 @@ mod tests {
         assert!(fires(&[(0, 5), (12, 0)]).is_some(), "the loss next");
         assert_eq!(fires(&[(12, 0), (0, 0), (0, 5)]), None, "two apart");
         assert_eq!(fires(&[(0, 5), (0, 0), (12, 0)]), None, "two apart");
-        assert_eq!(fires(&[(9, 5)]), None, "under 10%");
+        assert!(
+            fires(&[(5, 5)]).is_some(),
+            "5% (the netem run of E2: 8.65%)"
+        );
+        assert_eq!(fires(&[(4, 5)]), None, "under 5%");
         assert_eq!(fires(&[(30, 0)]), None, "nothing refused");
     }
 

@@ -6,8 +6,7 @@
 //!   cargo run --release -p streamer-client --example rate-sim -- --trace A    # second by second
 //!   cargo run --release -p streamer-client --example rate-sim -- --compare A <results dir>
 //!
-//! The table puts `prev` (this build's as at the previous item: no IDR before the browser's PLI,
-//! `Tuning::item_50`) and `now` (this build's) side by side; then the links without a
+//! The table puts `prev` (this build's as at item 52, `Tuning::item_52`) and `now` (this build's) side by side; then the links without a
 //! rate limit, items 44's criteria (the stalls against 7490a6f's, recorded:
 //! `rate_sim::RECORDED_7490A6F_STALLS`; that controller left in item 49) and 45's, and every
 //! scenario and seed where `now` is worse than `prev`.
@@ -17,6 +16,7 @@
 //! `--criteria` has every criterion of items 44 and 45 over 20 seeds (E too) and what fails.
 //! `--item-51` checks the IDR before the browser's PLI (item 51): its criteria, every IDR it
 //! asked for with what the browser was at, and A with and without it.
+//! `--loss-threshold` sweeps that rule's loss (5, 7 and 10%) over 200 seeds of every scenario.
 //! `--resend-hold` evaluates holding a NACK's answer (item 48).
 //! `--ideal-ticks` puts the controller's ticks exactly 1 s apart (items 39-40); by default
 //! they are 20 ms early or late at most, as the serve loop's are on average. `--j-bad X`
@@ -150,6 +150,10 @@ fn main() {
         item_51(&model, if seeds == 1 { 20 } else { seeds });
         return;
     }
+    if args.iter().any(|a| a == "--loss-threshold") {
+        loss_thresholds(&model, if seeds == 1 { 200 } else { seeds });
+        return;
+    }
     if args.iter().any(|a| a == "--resend-hold") {
         resend_holds(&model, seeds.max(10));
         return;
@@ -200,9 +204,11 @@ fn main() {
     print_worse(&rows);
 }
 
-/// Which controller: this build's as at the previous item (item 50) or now.
+/// Which controller: this build's without the IDR before the PLI (item 50), as it was at item 52
+/// (the IDR only at a loss of 10%), or now.
 #[derive(Debug, Clone, Copy)]
 enum Ctl {
+    Without,
     Prev,
     Now,
 }
@@ -210,6 +216,7 @@ enum Ctl {
 impl Ctl {
     fn label(self) -> &'static str {
         match self {
+            Ctl::Without => "w/o",
             Ctl::Prev => "prev",
             Ctl::Now => "now",
         }
@@ -220,7 +227,8 @@ impl Ctl {
         Tuning {
             boost_needs_clean_rtt: !std::env::args().any(|a| a == "--boost-always"),
             ..match self {
-                Ctl::Prev => Tuning::item_50(),
+                Ctl::Without => Tuning::item_50(),
+                Ctl::Prev => Tuning::item_52(),
                 Ctl::Now => Tuning::default(),
             }
         }
@@ -752,10 +760,14 @@ const CRITERIA: [Criterion; 10] = [
     },
 ];
 
-/// Every criterion over the seeds, without (item 50) and with the IDR before the PLI: the worst,
+/// Every criterion over the seeds, as at items 50 and 52 and now: the worst,
 /// and each scenario and seed over the limit.
 fn criteria(model: &Model, seeds: u64) {
-    let tables = [("as at item 50", Ctl::Prev), ("now (item 51)", Ctl::Now)];
+    let tables = [
+        ("as at item 50", Ctl::Without),
+        ("as at item 52", Ctl::Prev),
+        ("now", Ctl::Now),
+    ];
     let rows: Vec<(Summary, u64, &str)> = std::thread::scope(|scope| {
         let handles: Vec<_> = EVERY
             .iter()
@@ -977,14 +989,14 @@ fn failures(model: &Model, seeds: u64) {
     println!("  {}", line.join("\n  "));
 }
 
-/// Item 51: the IDR before the browser's PLI, without it (`prev`) and with it (`now`). Its
+/// Item 51: the IDR before the browser's PLI, without it (`w/o`) and with it (`now`). Its
 /// criteria (20 seeds): E2's stall in the first 12 s at most 2.0 s (median) and 3.0 s (p90); no
 /// trigger on C, G, I1, J and F; A's and H's drop no more than 0.06 points worse (mean). Every
 /// trigger, with what was wrong with it if anything; A with and without.
 fn item_51(model: &Model, seeds: u64) {
     let names = ["E2", "A", "H", "C", "G", "I1", "J", "F", "I2", "E"];
     println!(
-        "item 51, {seeds} seeds: without (prev) and with (now) the IDR before the PLI\n\
+        "item 51, {seeds} seeds: without (w/o) and with (now) the IDR before the PLI\n\
          scen ctl  | stall<12 s med  p90  max | H 30-42 s med p90 max | stall run s | PLIs | \
          IDRs | triggers (seeds) | drop% mean  max | fps  | goodput>20"
     );
@@ -992,7 +1004,7 @@ fn item_51(model: &Model, seeds: u64) {
     let mut triggers = Vec::new();
     for name in names {
         let scenario = scenario(name);
-        for ctl in [Ctl::Prev, Ctl::Now] {
+        for ctl in [Ctl::Without, Ctl::Now] {
             let runs: Vec<(u64, Outcome, Summary)> = each_seed(seeds, |seed| {
                 let o = simulate(&scenario, model, seed, ctl);
                 let s = summary(&scenario, &o, model);
@@ -1043,12 +1055,7 @@ fn item_51(model: &Model, seeds: u64) {
             for (seed, o, _) in &runs {
                 for asked in &o.proactive_idrs {
                     let at = asked.at.as_secs_f64();
-                    // Sent by the browser before the IDR showed, and still on its way or later
-                    // when the streamer asked: it brings a second IDR
-                    let in_flight = asked.at.saturating_sub(model.one_way);
-                    let pli = asked
-                        .shown
-                        .and_then(|shown| o.pli_log.iter().find(|&&p| p >= in_flight && p < shown));
+                    let pli = pli_on_top(o, asked, model);
                     let mut wrong = Vec::new();
                     if asked.missing == 0 {
                         wrong.push("nothing missing at the browser".to_owned());
@@ -1098,6 +1105,15 @@ fn item_51(model: &Model, seeds: u64) {
             println!("  {line}");
         }
     }
+}
+
+/// The PLI the browser sent before `asked`'s IDR showed, still on its way or later when the
+/// streamer asked: it brings a second IDR.
+fn pli_on_top(o: &Outcome, asked: &rate_sim::ProactiveAsked, model: &Model) -> Option<Duration> {
+    let in_flight = asked.at.saturating_sub(model.one_way);
+    let shown = asked.shown?;
+    let mut plis = o.pli_log.iter().copied();
+    plis.find(|&p| p >= in_flight && p < shown)
 }
 
 /// Item 51's rule with other cooldowns than its 5 s, on the links where it triggers: the stall
@@ -1155,6 +1171,104 @@ fn cooldowns(model: &Model, seeds: u64) {
                 quantile(&drops, 1.0),
             );
         }
+    }
+}
+
+/// The IDR before the browser's PLI with other losses than the streamer's (the refusals as they
+/// are): per scenario the stall of the first overflow (H's from 30 s), the triggers, those for
+/// nothing (no packet missing at the browser), those with a PLI on top (sent before their IDR
+/// showed: two IDRs), PLIs and drop. Then the criteria each loss meets: no trigger on C, G, I1,
+/// J, F and I2; H's PLIs on top no more than at 10%; E2's stall at most 2.0 s (median) and 3.0 s
+/// (p90); E's drop at most 38%.
+fn loss_thresholds(model: &Model, seeds: u64) {
+    println!(
+        "the loss that triggers the IDR before the PLI, {seeds} seeds\n\
+         scen loss    | overflow stall s med  p90  max | stall run s | triggers (seeds) | nothing \
+         missing | PLI on top | PLIs | drop% mean  max"
+    );
+    let losses = [None, Some(0.10), Some(0.07), Some(0.05)];
+    let label =
+        |loss: Option<f64>| loss.map_or("no rule".to_owned(), |l| format!("{:.0}%", l * 100.0));
+    // Per loss: triggers where there should be none, H's PLIs on top, E2's stalls, E's drop
+    let mut verdicts = vec![(0, 0, 0.0, 0.0, 0.0); losses.len()];
+    for name in ["E2", "A", "H", "E", "C", "G", "I1", "J", "F", "I2"] {
+        let scenario = scenario(name);
+        let from = Duration::from_secs(if name == "H" { 30 } else { 0 });
+        for (loss, verdict) in losses.into_iter().zip(&mut verdicts) {
+            let tuning = Tuning {
+                proactive_idr: loss.map(|loss| Rule {
+                    loss,
+                    ..Rule::default()
+                }),
+                ..Tuning::default()
+            };
+            let runs = each_seed(seeds, |seed| {
+                let mut control = Current::new(model.ceiling_bps, tuning);
+                let o = rate_sim::run(&scenario, &mut control, model, DEFAULT_PACER_FACTOR, seed);
+                let s = summary(&scenario, &o, model);
+                (o, s)
+            });
+            let first = |s: &Summary| {
+                let within = |at: Duration| at >= from && at < from + Duration::from_secs(12);
+                let of = s.stall_list.iter().filter(|&&(at, _)| within(at));
+                of.map(|(_, l)| l.as_secs_f64()).fold(0.0, |a, b| a + b)
+            };
+            let stalls: Vec<f64> = runs.iter().map(|(_, s)| first(s)).collect();
+            let drops: Vec<f64> = runs.iter().map(|(_, s)| s.dropped_share * 100.0).collect();
+            let n = seeds as f64;
+            let asked = || {
+                runs.iter()
+                    .flat_map(|(o, _)| o.proactive_idrs.iter().map(move |a| (o, a)))
+            };
+            let triggers = asked().count();
+            let nothing = asked().filter(|(_, a)| a.missing == 0).count();
+            let on_top = asked()
+                .filter(|(o, a)| pli_on_top(o, a, model).is_some())
+                .count();
+            let drop = drops.iter().sum::<f64>() / n;
+            println!(
+                "{name:<4} {:<7} |              {:>4.1} {:>4.1} {:>4.1} | {:>11.2} | {:>8} \
+                 ({:>3})   | {:>15} | {:>10} | {:>4.2} | {:>10.3} {:>5.2}",
+                label(loss),
+                quantile(&stalls, 0.5),
+                quantile(&stalls, 0.9),
+                quantile(&stalls, 1.0),
+                runs.iter()
+                    .map(|(_, s)| s.stall_time.as_secs_f64())
+                    .sum::<f64>()
+                    / n,
+                triggers,
+                runs.iter()
+                    .filter(|(o, _)| !o.proactive_idrs.is_empty())
+                    .count(),
+                nothing,
+                on_top,
+                runs.iter().map(|(o, _)| f64::from(o.plis)).sum::<f64>() / n,
+                drop,
+                quantile(&drops, 1.0),
+            );
+            match name {
+                "E2" => (verdict.2, verdict.3) = (quantile(&stalls, 0.5), quantile(&stalls, 0.9)),
+                "H" => verdict.1 = on_top,
+                "E" => verdict.4 = drop,
+                "A" => {}
+                _ => verdict.0 += triggers,
+            }
+        }
+    }
+    println!(
+        "\nloss | triggers on C G I1 J F I2 (0) | H's PLIs on top (as at 10%) | E2 median (2.0), \
+         p90 (3.0) | E drop% (38)"
+    );
+    let today = verdicts[1].1;
+    for (loss, &(spurious, on_top, median, p90, drop)) in losses.into_iter().zip(&verdicts).skip(1)
+    {
+        let pass = spurious == 0 && on_top <= today && median <= 2.0 && p90 <= 3.0 && drop <= 38.0;
+        println!(
+            "{:<4} | {spurious:>28} | {on_top:>27} | {median:>15.1} {p90:>10.1} | {drop:>11.2} | {}",
+            label(loss),
+            if pass { "PASS" } else { "FAIL" }
+        );
     }
 }
 

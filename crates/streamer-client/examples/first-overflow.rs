@@ -17,7 +17,7 @@
 //! - D: the streamer as at item 50, none of them;
 //! - C2, not one of the item's: C with the loss and the refusal up to one report interval apart,
 //!   in any order (C misses the runs where the refusals come after the lossy report);
-//! - 51: C2 as the streamer does it, waiting 1 s at most and at most once every 5 s.
+//! - 51: C2 as the streamer did it at item 51, waiting 1 s at most and at most once every 5 s.
 //!
 //! The stalls are analyze.py's (0.5 s samples; 1 s or more), whole if they start in the window;
 //! the p90 is the 18th of 20.
@@ -92,13 +92,17 @@ fn candidates() -> Vec<Candidate> {
         reports: 2,
         rise: Duration::from_millis(30),
     });
-    // As studied: no limit to the wait and no cooldown
+    // As studied: a loss of 10% (the streamer's is 5% now), no limit to the wait, no cooldown
+    let as_at_51 = Rule {
+        loss: 0.10,
+        ..Rule::default()
+    };
     let idr_apart = |apart| {
         Some(Rule {
             apart,
             max_wait: Duration::MAX,
             cooldown: Duration::ZERO,
-            ..Rule::default()
+            ..as_at_51
         })
     };
     let idr = idr_apart(0);
@@ -117,7 +121,7 @@ fn candidates() -> Vec<Candidate> {
         make("B+C", None, gate, idr),
         make("A+B+C", slow, gate, idr),
         make("C2", None, None, idr_apart(1)),
-        make("51", None, None, Some(Rule::default())),
+        make("51", None, None, Some(as_at_51)),
     ]
 }
 

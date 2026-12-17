@@ -255,7 +255,7 @@ pub struct Tuning {
     /// baseline by more than `rtt_rise_clean` (otherwise as much as it lost): reordering makes
     /// the browser NACK packets that then arrive
     pub nack_needs_corroboration: bool,
-    /// Item 51: an IDR before the browser's PLI when a report loses 10% and resends are refused
+    /// Item 51: an IDR before the browser's PLI when a report loses 5% and resends are refused
     /// as too old (`proactive_idr`; None: only on a PLI, as before). Not the controller's: the
     /// serve loop runs it beside it
     pub proactive_idr: Option<crate::proactive_idr::Rule>,
@@ -318,12 +318,24 @@ impl Default for Tuning {
 }
 
 impl Tuning {
+    /// As at item 52 (49082ba): the IDR before the browser's PLI only at a loss of 10%. For the
+    /// rate simulator's comparisons.
+    pub fn item_52() -> Self {
+        Self {
+            proactive_idr: Some(crate::proactive_idr::Rule {
+                loss: 0.10,
+                ..crate::proactive_idr::Rule::default()
+            }),
+            ..Self::default()
+        }
+    }
+
     /// As at item 50 (cddcc06): no IDR before the browser's PLI. For the rate simulator's
     /// comparisons.
     pub fn item_50() -> Self {
         Self {
             proactive_idr: None,
-            ..Self::default()
+            ..Self::item_52()
         }
     }
 
@@ -1769,7 +1781,7 @@ impl RateController {
     /// report's RTT, jitter and loss, the packets received since the report before and over
     /// how long) with what the controller makes of it (the NACKed share over its window, the
     /// RTT and jitter baselines), and when in the session resends were refused as too old and
-    /// reports lost 10% or more ([`Marks`](crate::proactive_idr::Marks)). `key=value` fields,
+    /// reports lost 5% or more ([`Marks`](crate::proactive_idr::Marks)). `key=value` fields,
     /// viewers apart by ` | `, `-` for no value: the replay reads it back into samples.
     pub fn signals_line(
         &self,
