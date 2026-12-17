@@ -446,11 +446,13 @@ mod tests {
     async fn test_a_viewer_that_stops_answering_is_closed_and_the_host_told() {
         let (addr, limit, mut host_rx, handle) = keepalive_server().await;
         let ip = addr.ip();
+        // From before the connection: the server counts from when it accepts the WebSocket, which
+        // is a little before this side knows (from after it, the 300 ms came out as 299.85)
+        let started = std::time::Instant::now();
         // Connected, then never read again: no pong goes back (the client answers pings only
         // while it reads), and the TCP connection stays open on this side
         let socket = viewer_socket(addr).await;
         assert_eq!(limit.open(ip), 1);
-        let started = std::time::Instant::now();
         let heard = host_hears(&mut host_rx, std::time::Duration::from_secs(3)).await;
         assert_eq!(
             heard,
@@ -458,7 +460,8 @@ mod tests {
                 viewer_id: ViewerId(0)
             })
         );
-        // At the first tick past 300 ms without a pong: 400 ms (and some slack)
+        // At the first tick with 300 ms or more without a pong, the third (and some slack); that
+        // it is neither sooner nor later is keepalive's test, in virtual time
         let after = started.elapsed();
         assert!(
             after >= std::time::Duration::from_millis(300)

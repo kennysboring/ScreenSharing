@@ -97,6 +97,28 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn test_dead_exactly_at_the_limit_from_the_last_pong() {
+        // A tick that falls on the limit (the WebSocket test's timing in `viewer`)
+        let mut k = Keepalive::new(KeepaliveTiming {
+            ping_every: 100 * MS,
+            pong_within: 300 * MS,
+        });
+        let start = Instant::now();
+        assert_eq!(k.tick().await, Tick::Ping);
+        assert_eq!(k.tick().await, Tick::Ping);
+        assert_eq!(k.tick().await, Tick::Dead);
+        assert_eq!(start.elapsed(), 300 * MS);
+        // 1 ms after that tick, a pong: the next ones are at 99, 199 and 299 ms from it
+        tokio::time::advance(MS).await;
+        k.pong();
+        for _ in 0..3 {
+            assert_eq!(k.tick().await, Tick::Ping);
+        }
+        assert_eq!(start.elapsed(), 600 * MS);
+        assert_eq!(k.tick().await, Tick::Dead);
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn test_pongs_keep_it_alive() {
         let mut k = Keepalive::new(timing());
         for _ in 0..50 {
