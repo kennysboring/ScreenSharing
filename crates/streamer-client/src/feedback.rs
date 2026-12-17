@@ -349,10 +349,11 @@ pub fn sample_between(
     let new_report = now.reports != previous.reports;
     let report = now.last_report.filter(|_| new_report);
     // The packets the browser got between the previous snapshot's report and this one
-    let received = previous
-        .last_report
-        .zip(report)
-        .and_then(|(a, b)| received_between(&a, &b));
+    let between = previous.last_report.zip(report);
+    let received = between.and_then(|(a, b)| received_between(&a, &b));
+    let expected = between
+        .filter(|(a, b)| b.at > a.at)
+        .map(|(a, b)| u64::from(b.highest_seq.wrapping_sub(a.highest_seq)));
     crate::rate_adapt::Sample {
         at,
         packets_sent: now.packets_sent.saturating_sub(previous.packets_sent),
@@ -369,6 +370,7 @@ pub fn sample_between(
         jitter: report.map(|r| r.jitter),
         report_loss: report.map(|r| r.fraction_lost),
         received,
+        expected,
     }
 }
 

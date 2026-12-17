@@ -53,15 +53,22 @@
 //! 10 seeds, this build's controller and 7490a6f's:
 //! - I1 (50 ms ± 20 ms, reordering): the RTT spreads 39 ms at most, no decrease for the RTT
 //!   or the jitter; but a packet late by more than the next 20 ms NACK pass is NACKed, ~39%
-//!   of the packets, and the NACKs (5% or more) keep both controllers at the floor the whole
-//!   run (the goodput the same: ~2.0 Mbit/s);
+//!   of the packets, and the NACKs (5% or more) kept both controllers at the floor the whole
+//!   run (the goodput the same: ~2.0 Mbit/s). Item 45: NACKs count only as far as the browser
+//!   loses by its own count (or with the RTT over its baseline by more than 50 ms), and I1
+//!   holds the ceiling with no decrease, ~4.2 Mbit/s of goodput from 20 s on. Every resend
+//!   there is of a packet that arrived anyway: ~555 kbit/s, most of the resend budget (15% of
+//!   the 4 Mbit/s target, 600 kbit/s);
 //! - I2 (slots 20 ± 10 ms, in order): RTT spread 43 ms at most, no NACK, no decrease;
 //! - J (gemodel 1% 30% 70% 0.1%, ~2.4% NACKed): every decrease came from NACKs at 2% or more
 //!   at the last two reports. The capacity memory takes such a decrease (bursts on a link
 //!   with room) for the link's capacity and holds the target under it for 60 s: 3.75 Mbit/s
 //!   of goodput from 20 s on against 4.05 with 7490a6f's, 2.0 at worst (a seed held at the
 //!   floor). Read with 30% lost in the bad state (if netem takes the third number as `h`),
-//!   J loses ~1.1% and nothing decreases.
+//!   J loses ~1.1% and nothing decreases. Item 44 records no capacity without a queue, and
+//!   with item 45 no seed decreases at 70% either (goodput 4.17 Mbit/s mean, 4.19 at 30%).
+//!   The scenario keeps 70% (`--j-bad X` for the other reading): which reading netem's
+//!   gemodel line gives is confirmed only by the receiver reports' loss in a real J run.
 //!
 //! Calibration (2026-12-16) against the netem runs of 2026-12-15 with commit 7490a6f, A at
 //! 01:54 and E2 at 01:56 (the example's `--compare --before`), the controller of 7490a6f,
@@ -811,6 +818,11 @@ fn sample_between(previous: &Counters, now: &Counters, at: Duration) -> Sample {
                 let lost = now.total_lost - previous.total_lost;
                 (u64::try_from(advance - lost).unwrap_or(0), b - a)
             }),
+        expected: previous
+            .report_at
+            .zip(now.report_at)
+            .filter(|&(a, b)| new_report && b > a)
+            .map(|_| now.highest - previous.highest),
     }
 }
 
@@ -919,6 +931,10 @@ pub struct Outcome {
     /// Packets sent (new), and those the browser never got
     pub packets_sent: u64,
     pub packets_never_received: u64,
+    /// Bytes resent (RTP), and those of packets whose original reached the browser anyway
+    /// (reordered, not lost: the resend was of no use)
+    pub resent_bytes: u64,
+    pub useless_resent_bytes: u64,
 }
 
 /// The run: the streamer's parts, the link and the browser, on one event queue.
@@ -1001,6 +1017,10 @@ struct Sim<'a> {
 
     /// IDR units that lost a packet in the buffer
     idr_units_hit: std::collections::HashSet<u64>,
+
+    /// Each resent packet: how many times, its bytes; packets whose original arrived
+    resent: HashMap<u64, (u64, u64)>,
+    originals_arrived: std::collections::HashSet<u64>,
 
     // The browser
     newest: Option<u64>,
@@ -1123,6 +1143,8 @@ impl<'a> Sim<'a> {
             backlog: 0,
             generation: 0,
             idr_units_hit: std::collections::HashSet::new(),
+            resent: HashMap::new(),
+            originals_arrived: std::collections::HashSet::new(),
             newest: None,
             received: std::collections::HashSet::new(),
             nacks: BTreeMap::new(),
@@ -1166,6 +1188,8 @@ impl<'a> Sim<'a> {
                 denied: [0; 4],
                 packets_sent: 0,
                 packets_never_received: 0,
+                resent_bytes: 0,
+                useless_resent_bytes: 0,
             },
             sec_sent: 0,
             sec_delivered: 0,
@@ -1204,6 +1228,12 @@ impl<'a> Sim<'a> {
 
     fn finish(mut self) -> Outcome {
         self.out.packets_sent = self.counters.packets_sent;
+        self.out.useless_resent_bytes = self
+            .resent
+            .iter()
+            .filter(|(seq, _)| self.originals_arrived.contains(seq))
+            .map(|(_, &(count, bytes))| count * bytes)
+            .sum();
         self.out.packets_never_received = (0..self.newest.map_or(0, |n| n + 1))
             .filter(|seq| !self.received.contains(seq))
             .count() as u64;
@@ -1467,6 +1497,9 @@ impl<'a> Sim<'a> {
             self.sec_sent += bytes;
             if rtp.resend {
                 self.out.resends += 1;
+                self.out.resent_bytes += bytes;
+                let entry = self.resent.entry(rtp.seq).or_insert((0, bytes));
+                entry.0 += 1;
             } else {
                 let c = &mut self.counters;
                 c.packets_sent += 1;
@@ -1742,6 +1775,9 @@ impl<'a> Sim<'a> {
             Packet::Rtp(rtp) => rtp,
         };
         self.sec_delivered += (rtp.payload + RTP_HEADER) as u64;
+        if !rtp.resend {
+            self.originals_arrived.insert(rtp.seq);
+        }
         if rtp.keyframe {
             self.last_keyframe_packet = Some(t);
         }
@@ -2105,6 +2141,12 @@ pub struct Summary {
     /// The longest time at the floor after a decrease (the start, before the first climb,
     /// left out)
     pub floor_after_decrease: Duration,
+    /// From the buffer's first drop to the controller's first decrease at or after it (to the
+    /// end if none); None without a drop
+    pub overflow_reaction: Option<Duration>,
+    /// Resent, and resent for nothing (the original arrived), bit/s over the run
+    pub resent_bps: f64,
+    pub useless_resent_bps: f64,
 }
 
 impl Outcome {
@@ -2313,6 +2355,16 @@ impl Outcome {
             probe_failures_in_15_s,
             recovery,
             floor_after_decrease,
+            overflow_reaction: self.drops.first().map(|&first| {
+                self.seconds
+                    .iter()
+                    .find(|s| s.decreased && s.at >= first)
+                    .map_or(self.duration, |s| s.at)
+                    .saturating_sub(first)
+            }),
+            resent_bps: self.resent_bytes as f64 * 8.0 / self.duration.as_secs_f64(),
+            useless_resent_bps: self.useless_resent_bytes as f64 * 8.0
+                / self.duration.as_secs_f64(),
         }
     }
 }
@@ -2656,6 +2708,26 @@ mod tests {
                 assert!(i2.decrease_signals.is_empty(), "{i2:?}");
                 let j = run("J");
                 assert_eq!(j.decreases_without_nacks, 0, "{j:?}");
+            }
+        }
+    }
+
+    /// Item 45, seeds 1-5: I1's NACKs (reordering) lower nothing, and it delivers 3.5 Mbit/s
+    /// or more from 20 s on; A and E2 still decrease within 3 s of the buffer's first drop
+    /// (their NACKs come with the browser losing, 8-10%, and the RTT up).
+    #[test]
+    fn test_item_45_nacks_count_only_corroborated() {
+        for seed in 1..=5 {
+            let s = current(&scenario("I1", 60), seed).summary(4_000_000, None);
+            assert_eq!(s.decreases, 0, "{s:?}");
+            assert!(s.decrease_signals.is_empty(), "{s:?}");
+            assert!(s.goodput_after_20 >= 3_500_000.0, "{s:?}");
+            for name in ["A", "E2"] {
+                let s = current(&scenario(name, 60), seed).summary(4_000_000, None);
+                assert!(
+                    s.overflow_reaction.is_none_or(|d| d <= 3 * S),
+                    "{name}: {s:?}"
+                );
             }
         }
     }

@@ -9,10 +9,11 @@
 //! reports (the highest sequence number's advance less the losses). The RTT is the main delay
 //! signal: 100 ms in every clean netem run of 2026-12-15, ~505 ms in A and E2 when they
 //! collapsed. A viewer is:
-//! - congested: NACKs ask for 5% or more of the packets (over 2 s); or a new report's RTT is
-//!   100 ms over its baseline, or 80 ms over the report before; or the jitter is 4 times its
-//!   baseline and 15 ms over it *and* the RTT is 50 ms over its baseline or NACKs ask for 2% or
-//!   more, for 2 new reports in a row; or the report loses 10% while NACKs ask for 2% or more;
+//! - congested: NACKs ask for 5% or more of the packets (over 2 s), corroborated (below); or a
+//!   new report's RTT is 100 ms over its baseline, or 80 ms over the report before; or the
+//!   jitter is 4 times its baseline and 15 ms over it *and* the RTT is 50 ms over its baseline
+//!   or NACKs ask for 2% or more, for 2 new reports in a row; or the report loses 10% while
+//!   NACKs ask for 2% or more;
 //!   or nothing (no report, no NACK) has come for 5 s (once per silence: see below);
 //! - uncertain: nothing has come for 3 s; the rate cannot climb;
 //! - unmeasured: no report with an RTT yet; the rate cannot climb (E2, 2026-12-15, climbed at
@@ -47,6 +48,20 @@
 //! baseline is the median over the last 30 s of the jitters of clean reports (RTT clean, NACKs
 //! under 2%) from 10 s after the viewer joined: a minimum would keep the start's near-idle
 //! value.
+//!
+//! NACKs need corroboration (item 45): a packet reordered past the browser's 20 ms NACK pass is
+//! asked for and then arrives (I1, netem `delay 50ms 20ms`: ~39% of the packets NACKed in the
+//! rate simulator's libwebrtc model, nothing lost; both controllers sat at the floor). NACKs
+//! count in full only with the browser losing 2% or more by its own cumulative count (the
+//! highest sequence number's advance less the packets received) over each of its last two
+//! report intervals, or the RTT over its baseline by more than 50 ms; otherwise they count
+//! only as much as the browser lost. Two intervals because a packet still late at one report
+//! counts lost in it and found in the next; not the reports' loss fraction, which a late
+//! packet raises (~2.5% at 4 Mbit/s on I1); not the RTT 30 ms over its baseline, which I1's
+//! jitter alone reaches (39 ms of spread). In the rate simulator (10 seeds) I1 then holds the
+//! ceiling with no decrease (goodput from 20 s 2.0 -> 4.2 Mbit/s) and J no longer leaves it;
+//! the cost is the NACKs of an early overflow without a queue yet seen (A seed 3: the first
+//! decrease 0.5 s later, drops 0.33 -> 0.83%; H 1.09 -> 1.25%).
 //!
 //! Congested: the target drops to 0.85 of the lower of itself and the peak rate actually sent
 //! (1 s windows over the last 5 s), so a target far above what the screen needs comes down to
@@ -234,6 +249,11 @@ pub struct Tuning {
     pub probe_reports: usize,
     pub probe_min: Duration,
     pub probe_timeout: Duration,
+    /// Item 45: NACKs count only with the browser losing `nack_clean` or more by its
+    /// cumulative count over each of its last two report intervals, or the RTT over its
+    /// baseline by more than `rtt_rise_clean` (otherwise as much as it lost): reordering makes
+    /// the browser NACK packets that then arrive
+    pub nack_needs_corroboration: bool,
 }
 
 impl Default for Tuning {
@@ -286,6 +306,7 @@ impl Default for Tuning {
             probe_reports: 2,
             probe_min: Duration::from_secs(2),
             probe_timeout: Duration::from_secs(5),
+            nack_needs_corroboration: true,
         }
     }
 }
@@ -298,6 +319,14 @@ impl Tuning {
         Self {
             capacity_needs_queue: false,
             probe: false,
+            ..Self::item_44()
+        }
+    }
+
+    /// The controller as it was at item 44 (2036b8e): every NACK counts, corroborated or not.
+    pub fn item_44() -> Self {
+        Self {
+            nack_needs_corroboration: false,
             ..Self::default()
         }
     }
@@ -326,6 +355,11 @@ pub struct Sample {
     /// Packets the browser got between the previous sample's report and this one's (the
     /// highest sequence number's advance less the losses), and the time between the reports
     pub received: Option<(u64, Duration)>,
+    /// Packets the browser expected over the same reports (the highest sequence number's
+    /// advance): with `received`, what it lost by its own count, which a packet reordered and
+    /// late at one report does not raise once it came by the next (the report's loss fraction
+    /// does)
+    pub expected: Option<u64>,
 }
 
 /// How a viewer's link looks now, from best to worst.
@@ -457,6 +491,9 @@ struct Viewer {
     last_report_loss: Option<f64>,
     /// The reports of the last 10 s: when, their RTT, the NACKed share then
     reports: VecDeque<(Duration, Option<Duration>, f64)>,
+    /// What the browser lost over each of its last two report intervals, by its cumulative
+    /// count
+    interval_losses: VecDeque<f64>,
     /// This silence already cost its one decrease
     silence_decreased: bool,
     /// Silent long enough to be left out of the calculation; whether that was reported; and
@@ -488,6 +525,7 @@ impl Viewer {
             last_jitter: None,
             last_report_loss: None,
             reports: VecDeque::new(),
+            interval_losses: VecDeque::new(),
             silence_decreased: false,
             ignored: false,
             ignore_reported: false,
@@ -522,6 +560,15 @@ impl Viewer {
             self.recent.pop_front();
             self.intervals.pop_front();
         }
+        if let Some(((received, _), expected)) = sample.received.zip(sample.expected)
+            && expected > 0
+        {
+            if self.interval_losses.len() == 2 {
+                self.interval_losses.pop_front();
+            }
+            self.interval_losses
+                .push_back((1.0 - received as f64 / expected as f64).max(0.0));
+        }
         if sample.new_report {
             self.rtt_base.expire(sample.at, tuning.rtt_baseline_window);
             self.jitter_base
@@ -531,7 +578,7 @@ impl Viewer {
             let rtt_clean = sample
                 .rtt
                 .is_none_or(|rtt| clean_rtt(rtt, self.rtt_base.min(), tuning));
-            let clean_report = rtt_clean && self.nack_share() < tuning.nack_clean;
+            let clean_report = rtt_clean && self.nacks(tuning) < tuning.nack_clean;
             // The RTT baseline is the lowest of every report's RTT over its window: a report
             // without an RTT says nothing
             if let Some(rtt) = sample.rtt {
@@ -580,7 +627,7 @@ impl Viewer {
             self.last_jitter = sample.jitter;
             self.last_report_loss = sample.report_loss;
             self.reports
-                .push_back((sample.at, sample.rtt, self.nack_share()));
+                .push_back((sample.at, sample.rtt, self.nacks(tuning)));
             while self
                 .reports
                 .front()
@@ -598,13 +645,32 @@ impl Viewer {
             .map(|(rtt, base)| rtt.saturating_sub(base))
     }
 
-    /// The highest loss of the receiver reports in the NACK window: the browser's own count,
-    /// which a packet that came late (reordered) does not raise.
+    /// The highest loss of the receiver reports in the NACK window (each report's fraction).
     fn window_report_loss(&self) -> f64 {
         self.recent
             .iter()
             .filter_map(|s| s.report_loss)
             .fold(0.0, f64::max)
+    }
+
+    /// What the browser lost by its cumulative count (the expected packets less those
+    /// received) over each of its last two report intervals, the lower of the two; the
+    /// reports' highest fraction over the NACK window without the counts. A packet reordered
+    /// past one report counts lost in that interval and found in the next: one interval alone
+    /// says nothing (I1 at 4 Mbit/s: ~10 packets late at a report, up to 4% of a short
+    /// interval).
+    fn settled_loss(&self) -> f64 {
+        if self.interval_losses.len() < 2 {
+            return if self.interval_losses.is_empty() {
+                self.window_report_loss()
+            } else {
+                0.0
+            };
+        }
+        self.interval_losses
+            .iter()
+            .copied()
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Whether a queue stands behind the latest signals: the RTT over its baseline by more than
@@ -618,11 +684,36 @@ impl Viewer {
         })
     }
 
+    /// The NACKed share as the rules read it. With `nack_needs_corroboration`, NACKs count
+    /// only with the browser losing `nack_clean` or more by its cumulative count over each of
+    /// its last two report intervals ([`Self::settled_loss`]), or the RTT over its baseline by
+    /// more than `rtt_rise_clean`; otherwise only as much as the browser lost: a packet
+    /// reordered past the browser's 20 ms NACK pass is asked for, then arrives (I1, delay 50 ms
+    /// ± 20 ms: ~39% of the packets NACKed, nothing lost).
+    /// Not the reports' loss fraction: a packet still late at a report counts lost in it, ~2.5%
+    /// at 4 Mbit/s on I1. Not the RTT 30 ms over its baseline: I1's jitter alone spreads it 39
+    /// ms (base+30 made 85 decreases in 10 runs in the rate simulator).
+    fn nacks(&self, tuning: &Tuning) -> f64 {
+        let share = self.nack_share();
+        if !tuning.nack_needs_corroboration {
+            return share;
+        }
+        let loss = self.settled_loss();
+        let delay = self
+            .rtt_over_base()
+            .is_some_and(|over| over > tuning.rtt_rise_clean);
+        if loss >= tuning.nack_clean || delay {
+            share
+        } else {
+            share.min(loss)
+        }
+    }
+
     /// Quiet: the RTT within `rtt_quiet` of its baseline and NACKs under the clean share.
     fn quiet(&self, tuning: &Tuning) -> bool {
         self.rtt_over_base()
             .is_some_and(|over| over <= tuning.rtt_quiet)
-            && self.nack_share() < tuning.nack_clean
+            && self.nacks(tuning) < tuning.nack_clean
     }
 
     /// Whether the stream without its keyframes sends 5% or more over what got through (the
@@ -726,7 +817,7 @@ impl Viewer {
     fn jitter_signal(&self, sample: &Sample, tuning: &Tuning) -> Option<Signal> {
         let rtt = sample.rtt.zip(self.rtt_base.min());
         let backed = rtt.is_some_and(|(now, baseline)| now >= baseline + tuning.rtt_rise_clean)
-            || self.nack_share() >= tuning.nack_clean;
+            || self.nacks(tuning) >= tuning.nack_clean;
         if let Some((now, baseline)) = sample.jitter.zip(self.jitter_base.median())
             && backed
             && now.as_secs_f64() >= baseline.as_secs_f64() * tuning.jitter_factor
@@ -759,7 +850,7 @@ impl Viewer {
             }
             return (Condition::Uncertain, None);
         }
-        let nacks = self.nack_share();
+        let nacks = self.nacks(tuning);
         if nacks >= tuning.nack_congested {
             return (Condition::Congested, Some(Signal::Nacks(nacks)));
         }
@@ -1571,7 +1662,7 @@ impl RateController {
                     };
                 }
             }
-            let nacks = v.nack_share();
+            let nacks = v.nacks(tuning);
             if nacks >= tuning.nack_congested {
                 return ProbeVerdict::Failed {
                     viewer: id,
@@ -1677,7 +1768,7 @@ impl RateController {
             line += &format!(
                 " | v={id} sent={} bytes={} kf={} kf_bytes={} asked={} nack_pct={} report={} \
                  rtt_ms={} rtt_base_ms={} jitter_ms={} jitter_base_ms={} loss_pct={} rcv={} \
-                 rcv_ms={}",
+                 rcv_ms={} exp={}",
                 s.packets_sent,
                 s.bytes_sent,
                 u8::from(s.keyframe),
@@ -1694,6 +1785,7 @@ impl RateController {
                     .map_or("-".to_owned(), |l| format!("{:.2}", l * 100.0)),
                 s.received.map_or("-".to_owned(), |(n, _)| n.to_string()),
                 ms(s.received.map(|(_, d)| d)),
+                s.expected.map_or("-".to_owned(), |n| n.to_string()),
             );
         }
         line
@@ -1956,6 +2048,7 @@ mod tests {
             jitter: Some(5 * MS),
             report_loss: Some(asked as f64 / 250.0),
             received: None,
+            expected: None,
         }
     }
 
@@ -2332,6 +2425,86 @@ mod tests {
             "{d:?}"
         );
         assert_eq!(d.target_bps, cap.round() as u32);
+    }
+
+    /// A second at the ceiling with `asked` of 250 packets NACKed, the browser receiving
+    /// `received` of the 250 it expected between its reports, the RTT `rtt_ms`.
+    fn nacked(asked: u64, received: u64, rtt_ms: u64) -> Sample {
+        Sample {
+            report_loss: Some(1.0 - received as f64 / 250.0),
+            received: Some((received, S)),
+            expected: Some(250),
+            rtt: Some(Duration::from_millis(rtt_ms)),
+            ..sample(asked)
+        }
+    }
+
+    #[test]
+    fn test_nacks_for_packets_the_browser_got_are_not_congestion() {
+        // I1: reordering, 30% NACKed, every packet there by the next report, RTT at baseline
+        let mut c = at_ceiling();
+        let d = run(&mut c, 0, (0..10).map(|_| nacked(75, 250, 100)));
+        assert!(d.iter().all(|d| d.target_bps == 4_000_000), "{d:?}");
+        assert!(
+            d.iter()
+                .all(|d| !matches!(d.action, Action::Decrease { .. }))
+        );
+        assert_eq!(d[9].hold, Some(HoldReason::Ceiling));
+        // As at item 44, every NACK counted
+        let mut c = RateController::new(FLOOR_1080P30_BPS, 4_000_000, Tuning::item_44());
+        c.target_bps = 4_000_000.0;
+        let d = run(&mut c, 0, (0..3).map(|_| nacked(75, 250, 100)));
+        assert!(matches!(d[0].action, Action::Decrease { .. }), "{d:?}");
+    }
+
+    #[test]
+    fn test_nacks_count_with_the_browser_losing_two_report_intervals_in_a_row() {
+        let mut c = at_ceiling();
+        // 10% NACKed and lost: the first interval alone could be packets late at the report
+        let d = run(&mut c, 0, [nacked(25, 225, 100)]);
+        assert!(!matches!(d[0].action, Action::Decrease { .. }), "{d:?}");
+        let d = run(&mut c, 1, [nacked(25, 225, 100)]);
+        assert!(
+            matches!(
+                d[0].action,
+                Action::Decrease {
+                    signal: Signal::Nacks(_),
+                    ..
+                }
+            ),
+            "{d:?}"
+        );
+        // Lost in one interval, found in the next (reordered past a report): no decrease
+        let mut c = at_ceiling();
+        let d = run(&mut c, 0, [nacked(25, 225, 100), nacked(25, 250, 100)]);
+        assert!(
+            d.iter()
+                .all(|d| !matches!(d.action, Action::Decrease { .. })),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn test_nacks_count_with_the_rtt_50_ms_over_its_baseline() {
+        let mut c = at_ceiling();
+        run(&mut c, 0, [nacked(0, 250, 100)]);
+        // Nothing lost, but a queue: 60 ms over (not 100, not a step of 80: the NACKs decide)
+        let d = run(&mut c, 1, [nacked(25, 250, 160)]);
+        assert!(
+            matches!(
+                d[0].action,
+                Action::Decrease {
+                    signal: Signal::Nacks(_),
+                    ..
+                }
+            ),
+            "{d:?}"
+        );
+        // 40 ms over: I1's jitter alone reaches that, no decrease
+        let mut c = at_ceiling();
+        run(&mut c, 0, [nacked(0, 250, 100)]);
+        let d = run(&mut c, 1, [nacked(25, 250, 140)]);
+        assert!(!matches!(d[0].action, Action::Decrease { .. }), "{d:?}");
     }
 
     #[test]
@@ -2974,7 +3147,12 @@ mod tests {
         // target (the 1.3 Mbit/s sent is under half of it, so it is not the anchor; it would
         // have given 1.1, the 1.5 Mbit/s floor)
         // One bad second (the 2 s NACK window keeps it one more tick, inside the 2 s wait)
-        let d = run(&mut c, 15, [still(14)]);
+        // (the report losing them too: NACKs alone count only as much as the browser lost)
+        let lossy = Sample {
+            report_loss: Some(0.1),
+            ..still(14)
+        };
+        let d = run(&mut c, 15, [lossy]);
         assert_eq!(d[0].freeze, Some(FreezeEvent::Congestion));
         assert!(matches!(d[0].action, Action::Decrease { .. }));
         assert_eq!(d[0].target_bps, 3_400_000);
@@ -3617,6 +3795,8 @@ mod tests {
                     .map(|p| p / 100.0),
                 // Absent before 2026-12-16
                 received: int("rcv").zip(fields.get("rcv_ms").and_then(|v| ms(v))),
+                // Absent before item 45
+                expected: int("exp"),
             };
             viewers.push((u32::try_from(int("v")?).ok()?, sample));
         }
@@ -3634,6 +3814,7 @@ mod tests {
             keyframe: true,
             keyframe_bytes: 87_000,
             received: Some((240, S)),
+            expected: Some(243),
             ..sample(7)
         };
         let unheard = Sample {
@@ -3648,10 +3829,10 @@ mod tests {
             line,
             "rate: signals: wait_ms=382.0 | v=1 sent=250 bytes=300000 kf=1 kf_bytes=87000 \
              asked=7 nack_pct=2.80 report=1 rtt_ms=100.4 rtt_base_ms=100.4 jitter_ms=5.3 \
-             jitter_base_ms=- loss_pct=1.25 rcv=240 rcv_ms=1000.0 | v=2 sent=156 bytes=187500 \
-             kf=0 kf_bytes=0 \
+             jitter_base_ms=- loss_pct=1.25 rcv=240 rcv_ms=1000.0 exp=243 | v=2 sent=156 \
+             bytes=187500 kf=0 kf_bytes=0 \
              asked=0 nack_pct=0.00 report=0 rtt_ms=- rtt_base_ms=- jitter_ms=- \
-             jitter_base_ms=- loss_pct=- rcv=- rcv_ms=-"
+             jitter_base_ms=- loss_pct=- rcv=- rcv_ms=- exp=-"
         );
         let (wait, viewers) = parse_signals_line(&line).expect("reads");
         assert_eq!(wait, 382 * MS);
@@ -3915,6 +4096,7 @@ mod tests {
                         jitter: Some(Duration::from_secs_f64(r[jitter])),
                         report_loss: Some((lost / (sent as f64 + lost).max(1.0)).min(1.0)),
                         received: None,
+                        expected: None,
                     };
                     c.observe(1, sample);
                     let d = c.tick(at);

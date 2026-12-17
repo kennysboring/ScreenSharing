@@ -8,9 +8,9 @@
 //!   cargo run --release -p streamer-client --example rate-sim -- --compare A <results dir>
 //!
 //! The table puts three controllers side by side: 7490a6f's (the "before" of the netem runs),
-//! `prev` (this build's as at the previous item, `Tuning::item_42`) and `now` (this build's);
-//! then the links without a rate limit, item 44's criteria, and every scenario and seed where
-//! `now` is worse than `prev`. `--per-seed` adds a row per seed.
+//! `prev` (this build's as at the previous item, `Tuning::item_44`) and `now` (this build's);
+//! then the links without a rate limit, items 44's and 45's criteria, and every scenario and
+//! seed where `now` is worse than `prev`. `--per-seed` adds a row per seed.
 //!
 //! `--trace` and `--compare` run this build's controller, `prev` with `--prev`, or 7490a6f's
 //! with `--before`.
@@ -116,11 +116,13 @@ fn main() {
     println!();
     print_criteria(&rows);
     println!();
+    print_item_45(&rows);
+    println!();
     print_worse(&rows);
 }
 
 /// Which controller: 7490a6f's (frozen), or this build's as at the previous item
-/// (`Tuning::item_42`) or now (the default tuning).
+/// (`Tuning::item_44`) or now (the default tuning).
 #[derive(Debug, Clone, Copy)]
 enum Ctl {
     Frozen,
@@ -140,7 +142,7 @@ impl Ctl {
     /// This build's tuning for it (`--boost-always`: keyframes at the boost whatever the RTT).
     fn tuning(self) -> Tuning {
         let tuning = match self {
-            Ctl::Prev => Tuning::item_42(),
+            Ctl::Prev => Tuning::item_44(),
             _ => Tuning::default(),
         };
         Tuning {
@@ -219,6 +221,49 @@ fn print_criteria(rows: &[(Summary, u64, &str)]) {
             failures,
             recovery,
             j_floor,
+        );
+    }
+}
+
+/// Item 45's criteria, `prev` and `now`, seed by seed: I1 with no decrease and 3.5 Mbit/s of
+/// goodput from 20 s on; A and E2 decreasing within 3 s of the buffer's first drop. And the
+/// resends: in all, and of packets whose original arrived anyway.
+fn print_item_45(rows: &[(Summary, u64, &str)]) {
+    println!(
+        "item 45 criteria, seed by seed\n\
+         ctl  | I1 decreases | I1 goodput>20 kbit/s (lowest) | A first drop -> decrease s | E2 \
+         first drop -> decrease s | I1 resent kbit/s (useless)"
+    );
+    let secs =
+        |d: Option<Duration>| d.map_or("-".to_owned(), |d| format!("{:.1}", d.as_secs_f64()));
+    for label in ["prev", "now"] {
+        let of = |name: &str| -> Vec<&Summary> {
+            rows.iter()
+                .filter(|(s, _, l)| *l == label && s.scenario == name)
+                .map(|(s, _, _)| s)
+                .collect()
+        };
+        let i1 = of("I1");
+        let reaction = |name: &str| {
+            of(name)
+                .iter()
+                .map(|s| secs(s.overflow_reaction))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        println!(
+            "{label:<4} | {:>12} | {:>29.0} | {} | {} | {:.0} ({:.0})",
+            i1.iter().map(|s| s.decreases).sum::<usize>(),
+            i1.iter()
+                .map(|s| s.goodput_after_20 / 1000.0)
+                .fold(f64::INFINITY, f64::min),
+            reaction("A"),
+            reaction("E2"),
+            i1.iter().map(|s| s.resent_bps / 1000.0).sum::<f64>() / i1.len().max(1) as f64,
+            i1.iter()
+                .map(|s| s.useless_resent_bps / 1000.0)
+                .sum::<f64>()
+                / i1.len().max(1) as f64,
         );
     }
 }
