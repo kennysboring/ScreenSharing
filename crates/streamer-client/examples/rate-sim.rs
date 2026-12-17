@@ -29,7 +29,7 @@
 use std::time::Duration;
 use streamer_client::rate_adapt::Tuning;
 use streamer_client::rate_sim::{
-    self, Baseline7490a6f, Control, Current, Model, Outcome, Scenario, Summary,
+    self, Baseline7490a6f, Control, Current, Model, Outcome, ResendHold, Scenario, Summary,
 };
 use streamer_client::send_pacer::DEFAULT_PACER_FACTOR;
 
@@ -136,6 +136,10 @@ fn main() {
             }
         );
         print_table(&[(s, seed, ctl.label())]);
+        return;
+    }
+    if args.iter().any(|a| a == "--resend-hold") {
+        resend_holds(&model, seeds.max(10));
         return;
     }
     if args.iter().any(|a| a == "--startup") {
@@ -620,6 +624,74 @@ fn startup_candidates(model: &Model, seeds: u64) {
                 max(&|s| s.dropped_share * 100.0),
                 max(&|s| s.stall_time.as_secs_f64()),
                 mean(&|s| s.goodput_after_20 / 1000.0),
+            );
+        }
+    }
+}
+
+/// Item 48, evaluated only: holding a NACK's answer. Per scenario, over the seeds: resent and
+/// resent for nothing (the original arrived), kbit/s; NACKs held for a repeat; the repairs (a
+/// lost original, a resend that arrived: from the original leaving to the resend arriving),
+/// median and 90th percentile; stalls (worst), PLIs, decreases (mean) and goodput from 20 s.
+fn resend_holds(model: &Model, seeds: u64) {
+    let ms = Duration::from_millis;
+    let holds = [
+        ("at once", ResendHold::None),
+        ("repeat", ResendHold::Repeat),
+        ("age 20", ResendHold::Age(ms(20))),
+        ("age 35", ResendHold::Age(ms(35))),
+        ("age 50", ResendHold::Age(ms(50))),
+        ("delay 20", ResendHold::Delay(ms(20))),
+        ("delay 35", ResendHold::Delay(ms(35))),
+        ("delay 50", ResendHold::Delay(ms(50))),
+    ];
+    println!(
+        "item 48: holding a NACK's answer, {seeds} seeds\n\
+         scen hold     | resent kbit/s (useless) | held  | repairs  median   p90 ms | stall s \
+         max | PLIs | decr | goodput>20"
+    );
+    for name in ["I1", "A", "G", "J", "E2", "H"] {
+        let scenario = scenario(name);
+        for (label, hold) in holds {
+            let model = Model {
+                resend_hold: hold,
+                ..*model
+            };
+            let (mut resent, mut useless, mut held, mut repairs) = (0.0, 0.0, 0u64, Vec::new());
+            let (mut stall, mut plis, mut decreases, mut goodput) = (0.0f64, 0.0, 0.0, 0.0);
+            for seed in 1..=seeds {
+                let mut control = Current::new(model.ceiling_bps, Tuning::default());
+                let o = rate_sim::run(&scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed);
+                let s = summary(&scenario, &o, &model);
+                resent += s.resent_bps / 1000.0;
+                useless += s.useless_resent_bps / 1000.0;
+                held += o.held_for_a_repeat;
+                repairs.extend(o.repairs.iter().map(|d| d.as_secs_f64() * 1000.0));
+                stall = stall.max(s.stall_time.as_secs_f64());
+                plis += s.plis_per_minute * s.duration.as_secs_f64() / 60.0;
+                decreases += s.decreases as f64;
+                goodput += s.goodput_after_20 / 1000.0;
+            }
+            repairs.sort_by(f64::total_cmp);
+            let q = |p: f64| {
+                repairs
+                    .get(((repairs.len().max(1) - 1) as f64 * p) as usize)
+                    .copied()
+                    .unwrap_or(f64::NAN)
+            };
+            let n = seeds as f64;
+            println!(
+                "{name:<4} {label:<8} | {:>9.0} ({:>9.0}) | {:>5} | {:>7} {:>7.0} {:>5.0} | {:>11.1} | {:>4.1} | {:>4.1} | {:>6.0}",
+                resent / n,
+                useless / n,
+                held / seeds,
+                repairs.len() as u64 / seeds,
+                q(0.5),
+                q(0.9),
+                stall,
+                plis / n,
+                decreases / n,
+                goodput / n,
             );
         }
     }

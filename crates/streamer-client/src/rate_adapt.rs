@@ -49,9 +49,10 @@
 //! under 2%) from 10 s after the viewer joined: a minimum would keep the start's near-idle
 //! value.
 //!
-//! NACKs need corroboration (item 45): a packet reordered past the browser's 20 ms NACK pass is
-//! asked for and then arrives (I1, netem `delay 50ms 20ms`: ~39% of the packets NACKed in the
-//! rate simulator's libwebrtc model, nothing lost; both controllers sat at the floor). NACKs
+//! NACKs need corroboration (item 45): a packet that a later one overtakes is asked for at once
+//! and then arrives (I1, netem `delay 50ms 20ms`: 74.6% of the packets NACKed in the netem run
+//! of 2026-12-17, nothing lost; ~39% in the rate simulator's model of item 43, and both
+//! controllers sat at the floor). NACKs
 //! count in full only with the browser losing 2% or more by its own cumulative count (the
 //! highest sequence number's advance less the packets received) over each of its last two
 //! report intervals, or the RTT over its baseline by more than 50 ms; otherwise they count
@@ -687,9 +688,9 @@ impl Viewer {
     /// The NACKed share as the rules read it. With `nack_needs_corroboration`, NACKs count
     /// only with the browser losing `nack_clean` or more by its cumulative count over each of
     /// its last two report intervals ([`Self::settled_loss`]), or the RTT over its baseline by
-    /// more than `rtt_rise_clean`; otherwise only as much as the browser lost: a packet
-    /// reordered past the browser's 20 ms NACK pass is asked for, then arrives (I1, delay 50 ms
-    /// ± 20 ms: ~39% of the packets NACKed, nothing lost).
+    /// more than `rtt_rise_clean`; otherwise only as much as the browser lost: a packet that a
+    /// later one overtakes is asked for, then arrives (I1, delay 50 ms ± 20 ms: 74.6% of the
+    /// packets NACKed in the netem run of 2026-12-17, nothing lost).
     /// Not the reports' loss fraction: a packet still late at a report counts lost in it, ~2.5%
     /// at 4 Mbit/s on I1. Not the RTT 30 ms over its baseline: I1's jitter alone spreads it 39
     /// ms (base+30 made 85 decreases in 10 runs in the rate simulator).
