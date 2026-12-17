@@ -20,11 +20,12 @@
 //! report, with 36 resends refused before it, and froze for 4.0 s until the PLI. In the simulator
 //! (200 seeds, `rate-sim --loss-threshold`) 10, 7 and 5% give E2's first stall 3.5, 3.5 and 2.5 s
 //! at the 90th percentile (4.0 without the rule), 1.0 in the median each, and none ever asks on a
-//! link with room (C, G, I1, J, F, I2).
+//! link with room (C, G, I1, J, F, I2). With every report in the controller's samples (the same
+//! day) the three give 2.5 s; the mean over the run is 1.07, 1.01 and 0.97 s.
 //!
 //! The IDR may lose packets in the link's buffer, which the sessions' queue does not show, and
 //! only another one or the PLI mends that. The rule cannot tell a broken picture from one a
-//! periodic IDR just mended: 35 of 127 triggers on E2 were for nothing (17 of 96 at 10%). On a
+//! periodic IDR just mended: 43 of 118 triggers on E2 are for nothing (16 of 78 at 10%). On a
 //! link under the floor's rate (E) it triggers every 5-6 s and helps nothing: drop 35.7 -> 36.8%.
 //!
 //! The encoder is shared, so the pending IDR and the 5 s are too; the evidence is each viewer's.

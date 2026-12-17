@@ -95,6 +95,22 @@ pub struct LinkCounters {
     /// and the IDR slices): the controller's climb cap leaves them out of the rate sent
     pub keyframe_bytes_sent: u64,
     pub last_report: Option<ReportSample>,
+    /// The ones before it, the newest first: two or more can come between two of the
+    /// controller's samples, and each says something of its own ([`sample_between`])
+    pub earlier_reports: [Option<ReportSample>; EARLIER_REPORTS],
+}
+
+/// With the last one, the reports a session keeps: the browser sends one every 0.5 s at most
+/// often, and the controller samples every second.
+const EARLIER_REPORTS: usize = 3;
+
+impl LinkCounters {
+    /// A new receiver report came.
+    fn add_report(&mut self, report: ReportSample) {
+        self.reports += 1;
+        self.earlier_reports.rotate_right(1);
+        self.earlier_reports[0] = self.last_report.replace(report);
+    }
 }
 
 /// Shared by the session's interceptors and the session. Locked only to copy or bump numbers.
@@ -185,8 +201,7 @@ pub fn record_rtcp(
                 let repeat = c
                     .last_report
                     .is_some_and(|r| r.sender_report == block.last_sender_report);
-                c.reports += 1;
-                c.last_report = Some(ReportSample {
+                c.add_report(ReportSample {
                     at: now,
                     fraction_lost: f64::from(block.fraction_lost) / 256.0,
                     jitter: jitter(block.jitter),
@@ -349,20 +364,33 @@ impl Interceptor for ResendCounter {
 }
 
 /// The rate controller's sample for the interval between two snapshots of a session's
-/// counters, at `at` on the controller's clock. The report fields only when a new report came.
+/// counters, at `at` on the controller's clock, which started at `clock`. The report fields only
+/// when a new report came, and from every report that did (`Sample::with_reports`): until
+/// 2026-12-17 only from the last, and a report that echoes the same sender report as the one
+/// before (no RTT) hid the RTT that one brought.
 pub fn sample_between(
     previous: &LinkCounters,
     now: &LinkCounters,
     at: Duration,
+    clock: Instant,
 ) -> crate::rate_adapt::Sample {
-    let new_report = now.reports != previous.reports;
-    let report = now.last_report.filter(|_| new_report);
-    // The packets the browser got between the previous snapshot's report and this one
-    let between = previous.last_report.zip(report);
-    let received = between.and_then(|(a, b)| received_between(&a, &b));
-    let expected = between
-        .filter(|(a, b)| b.at > a.at)
-        .map(|(a, b)| u64::from(b.highest_seq.wrapping_sub(a.highest_seq)));
+    let point = |r: ReportSample| crate::rate_adapt::ReportPoint {
+        at: r.at.saturating_duration_since(clock),
+        rtt: r.rtt,
+        jitter: r.jitter,
+        fraction_lost: r.fraction_lost,
+        highest: r.highest_seq,
+        total_lost: r.total_lost,
+    };
+    let count = now.reports.saturating_sub(previous.reports);
+    let mut reports: Vec<_> = now
+        .last_report
+        .into_iter()
+        .chain(now.earlier_reports.into_iter().flatten())
+        .take(usize::try_from(count).unwrap_or(usize::MAX))
+        .map(point)
+        .collect();
+    reports.reverse();
     crate::rate_adapt::Sample {
         at,
         packets_sent: now.packets_sent.saturating_sub(previous.packets_sent),
@@ -370,17 +398,13 @@ pub fn sample_between(
         packets_asked: now
             .packets_asked_unique
             .saturating_sub(previous.packets_asked_unique),
-        new_report,
         keyframe: now.keyframes_sent != previous.keyframes_sent,
         keyframe_bytes: now
             .keyframe_bytes_sent
             .saturating_sub(previous.keyframe_bytes_sent),
-        rtt: report.and_then(|r| r.rtt),
-        jitter: report.map(|r| r.jitter),
-        report_loss: report.map(|r| r.fraction_lost),
-        received,
-        expected,
+        ..Default::default()
     }
+    .with_reports(previous.last_report.map(point), &reports, count as u32)
 }
 
 /// The counters as the proactive IDR's rule reads them (see `proactive_idr`), on the clock that
@@ -405,16 +429,6 @@ pub fn proactive_totals(
                 too_old: r.denied_age,
             }),
     })
-}
-
-/// The packets that got through between reports `a` and `b` (the highest sequence number's
-/// advance less the losses counted in between: resends that arrived count, as they took the
-/// link too), and the time between the reports; `None` if `b` is not after `a`.
-pub fn received_between(a: &ReportSample, b: &ReportSample) -> Option<(u64, Duration)> {
-    let interval = b.at.checked_duration_since(a.at).filter(|d| !d.is_zero())?;
-    let advance = i64::from(b.highest_seq.wrapping_sub(a.highest_seq));
-    let lost = b.total_lost - a.total_lost;
-    Some((u64::try_from(advance - lost).unwrap_or(0), interval))
 }
 
 /// The session's link line: cumulative NACK and resend counts, and the latest receiver report.
@@ -635,7 +649,12 @@ mod tests {
             "SPS/PPS and the IDR, not the resend"
         );
         // The sample carries them
-        let sample = sample_between(&LinkCounters::default(), &c, Duration::from_secs(1));
+        let sample = sample_between(
+            &LinkCounters::default(),
+            &c,
+            Duration::from_secs(1),
+            Instant::now(),
+        );
         assert_eq!((sample.bytes_sent, sample.keyframe_bytes), (1920, 1520));
     }
 
@@ -753,6 +772,7 @@ mod tests {
             keyframes_sent: 0,
             keyframe_bytes_sent: 0,
             last_report: None,
+            earlier_reports: [None; EARLIER_REPORTS],
         };
         assert_eq!(
             link_line(&c),
@@ -818,40 +838,7 @@ mod tests {
     }
 
     #[test]
-    fn test_received_between_counts_what_got_through() {
-        let t0 = Instant::now();
-        let report = |at: Instant, highest_seq: u32, total_lost: i64| ReportSample {
-            at,
-            fraction_lost: 0.0,
-            jitter: Duration::ZERO,
-            rtt: None,
-            highest_seq,
-            total_lost,
-            sender_report: 0,
-            denied_age: 0,
-        };
-        let a = report(t0, 1_000, 10);
-        let b = report(t0 + Duration::from_secs(1), 1_300, 25);
-        // 300 further, 15 more lost: 285 in 1 s
-        assert_eq!(
-            received_between(&a, &b),
-            Some((285, Duration::from_secs(1)))
-        );
-        // Resends that arrived lower the count of the lost: they took the link too
-        let c = report(t0 + Duration::from_secs(2), 1_400, 20);
-        assert_eq!(
-            received_between(&b, &c),
-            Some((105, Duration::from_secs(1)))
-        );
-        // Across the wrap of the extended number; not backwards in time
-        let wrap = report(t0, u32::MAX - 5, 0);
-        let past = report(t0 + Duration::from_millis(500), 100, 0);
-        assert_eq!(
-            received_between(&wrap, &past),
-            Some((106, Duration::from_millis(500)))
-        );
-        assert_eq!(received_between(&b, &a), None);
-        // The report's 24-bit signed loss
+    fn test_the_reports_24_bit_signed_loss() {
         assert_eq!(total_lost(5), 5);
         assert_eq!(total_lost(0x00FF_FFFF), -1);
     }
@@ -884,7 +871,7 @@ mod tests {
             packets_asked_unique: 11,
             ..before
         };
-        let s = sample_between(&before, &after, Duration::from_secs(9));
+        let s = sample_between(&before, &after, Duration::from_secs(9), report.at);
         assert_eq!(
             (s.packets_sent, s.bytes_sent, s.packets_asked),
             (250, 300_000, 3)
@@ -895,7 +882,7 @@ mod tests {
             reports: 5,
             ..after
         };
-        let s = sample_between(&after, &later, Duration::from_secs(10));
+        let s = sample_between(&after, &later, Duration::from_secs(10), report.at);
         assert!(s.new_report);
         assert_eq!(s.rtt, Some(Duration::from_millis(100)));
         // What got through between the two reports
@@ -909,8 +896,60 @@ mod tests {
             }),
             ..later
         };
-        let s = sample_between(&later, &next, Duration::from_secs(11));
+        let s = sample_between(&later, &next, Duration::from_secs(11), report.at);
         assert_eq!(s.received, Some((236, Duration::from_secs(1))));
+    }
+
+    #[test]
+    fn test_sample_between_keeps_what_every_report_of_the_interval_said() {
+        let clock = Instant::now();
+        let ms = Duration::from_millis;
+        let report = |at: u64, rtt: Option<u64>, loss: f64, highest_seq: u32, total_lost: i64| {
+            ReportSample {
+                at: clock + ms(at),
+                fraction_lost: loss,
+                jitter: ms(at / 100),
+                rtt: rtt.map(ms),
+                highest_seq,
+                total_lost,
+                sender_report: 0,
+                denied_age: 0,
+            }
+        };
+        let mut before = LinkCounters::default();
+        before.add_report(report(4_079, Some(101), 0.0, 1_000, 0));
+        // E2 seed 63 in the rate simulator: 293 ms, then the same sender report echoed again
+        let mut now = before;
+        now.add_report(report(5_561, Some(293), 0.072, 1_400, 28));
+        now.add_report(report(6_368, None, 0.0, 1_600, 28));
+        let s = sample_between(&before, &now, ms(6_549), clock);
+        assert!(s.new_report);
+        assert_eq!((s.reports, s.rtt), (2, Some(ms(293))));
+        assert_eq!((s.rtt_age, s.rtt_from_earlier), (ms(988), true));
+        assert_eq!(s.report_loss, Some(0.072), "the worst, not the last");
+        assert_eq!(s.jitter, Some(ms(63)), "a running mean: the last");
+        // Cumulative: over both; and each interval's own loss
+        assert_eq!(
+            (s.received, s.expected),
+            (Some((572, ms(2_289))), Some(600))
+        );
+        assert!((s.interval_losses[0].unwrap() - 0.07).abs() < 1e-9);
+        assert_eq!(s.interval_losses[1], Some(0.0));
+        // The last one's RTT when it has one; the next sample none of these
+        let mut newer = now;
+        newer.add_report(report(7_100, Some(350), 0.0, 1_700, 28));
+        let s = sample_between(&before, &newer, ms(7_549), clock);
+        assert_eq!((s.reports, s.rtt), (3, Some(ms(350))));
+        assert_eq!((s.rtt_age, s.rtt_from_earlier), (ms(449), false));
+        let s = sample_between(&newer, &newer, ms(8_549), clock);
+        assert_eq!((s.reports, s.rtt, s.report_loss), (0, None, None));
+        // More than are kept: the latest of them, and the cumulative counts over all
+        let mut many = before;
+        for i in 1..=6 {
+            many.add_report(report(5_000 + i * 100, None, 0.0, 1_000 + 10 * i as u32, 0));
+        }
+        let s = sample_between(&before, &many, ms(6_000), clock);
+        assert_eq!((s.reports, s.expected), (6, Some(60)));
     }
 
     #[test]

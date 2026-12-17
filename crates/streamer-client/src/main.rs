@@ -719,6 +719,7 @@ impl Adaptation {
         // The counters up to now, for the marks in the signals line
         self.poll_proactive(sessions, source);
         let now = self.started.elapsed();
+        let clock = self.started.into_std();
         // This tick's samples, for the signals line
         let mut observed = Vec::new();
         for (id, session) in sessions {
@@ -731,7 +732,7 @@ impl Adaptation {
                 continue;
             }
             let previous = self.previous.insert(*id, current).unwrap_or(current);
-            let sample = feedback::sample_between(&previous, &current, now);
+            let sample = feedback::sample_between(&previous, &current, now, clock);
             observed.push((id.0, sample, self.proactive.take_marks(id.0)));
             self.controller.observe(id.0, sample);
         }

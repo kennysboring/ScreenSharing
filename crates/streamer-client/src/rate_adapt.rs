@@ -22,14 +22,23 @@
 //! - otherwise neither, and the rate holds.
 //!
 //! An RTT 30 ms or more over its baseline stops the climb until a report brings a lower one, for 3
-//! s at most: a report without an RTT (about one in ten: it echoes the same sender report as the
-//! one before) says nothing, and does not make the link clean. Until 2026-12-17 the climb stopped
-//! only at 50 ms over (100 within 3 s of a keyframe): in the rate simulator E2 seed 1 climbed at 47
-//! ms over, then once more at a report without an RTT, with the link's buffer full. 200 seeds: the
-//! drop on E2 0.52 -> 0.43% and on A 0.54 -> 0.47% in the mean, the raises into a full buffer 0.09
-//! -> 0.06 and 0.29 -> 0.17 a run; the cost is I1's climb, whose jitter alone passes 30 ms (the
-//! ceiling at 13.0 -> 15.5 s at the 90th percentile; F 12.9 -> 13.5, C the same). What it cannot see: a link whose
-//! reports bring no RTT at all while the buffer fills (E2 seed 10: none from 3.9 to 6.9 s).
+//! s from when it came at most: a report without an RTT (about one in eight: it echoes the same
+//! sender report as the one before) says nothing, and does not make the link clean. Until
+//! 2026-12-17 the climb stopped only at 50 ms over (100 within 3 s of a keyframe): in the rate
+//! simulator E2 seed 1 climbed at 47 ms over, and again at the next tick, with the link's buffer
+//! full. The cost is I1's climb, whose jitter alone passes 30 ms (the ceiling at 13.0 -> 15.5 s at
+//! the 90th percentile of 200 seeds).
+//!
+//! A sample takes what every report of its interval says ([`Sample::with_reports`]). The browser
+//! reports every 0.5-1.5 s and the controller ticks every second, so one sample in seven has two
+//! reports or more; until 2026-12-17 only the last one counted, and when that one echoed the
+//! sender report of the one before, the RTT was lost: about 4% of them in the rate simulator (9%
+//! more give way to a newer one of the same interval, then and now), and the longest time without
+//! one was 8 s at the ticks, 3 s in the reports. E2 seed 10 climbed into
+//! a full buffer with reports at 164 and 336 ms that no tick saw, and seed 63 with 293, 512 and 506
+//! (2a9a4f7's message says that no report brought seed 10 an RTT: wrong). 200 seeds, before and
+//! after: the drop on E2 0.43 -> 0.28%, on A 0.47 -> 0.36%, on H 0.87 -> 0.83% in the mean; the
+//! worst stall 7.0 -> 5.0, 5.5 and 6.0 s.
 //!
 //! One report, one decrease: once a report's delay has lowered the target it counts no more
 //! (the same report seen at the next tick, or a report echoing the same sender report, whose
@@ -377,7 +386,11 @@ impl Tuning {
 }
 
 /// One viewer's link over the last interval (about a second).
-#[derive(Debug, Clone, Copy, PartialEq)]
+///
+/// The browser reports every 0.5-1.5 s, so about one interval in seven has two reports or more.
+/// What a report says about its own interval or at its own time is taken from every one of them
+/// ([`Self::with_reports`]); what is cumulative, from the last.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Sample {
     pub at: Duration,
     /// Packets sent in the interval (new ones, not resends)
@@ -386,15 +399,23 @@ pub struct Sample {
     pub bytes_sent: u64,
     /// Distinct packets the browser's NACKs asked for in the interval
     pub packets_asked: u64,
-    /// A receiver report came in the interval: the fields below are its
+    /// A receiver report came in the interval...
     pub new_report: bool,
+    /// ...and how many: the fields after the keyframes' are theirs
+    pub reports: u32,
     /// An IDR started leaving in the interval
     pub keyframe: bool,
     /// Bytes of keyframe packets (SPS, PPS, IDR slices) among `bytes_sent`
     pub keyframe_bytes: u64,
+    /// The newest RTT the interval's reports brought (one that echoes the same sender report as
+    /// the one before brings none)
     pub rtt: Option<Duration>,
+    /// How long before `at` its report came, and whether that was not the last one
+    pub rtt_age: Duration,
+    pub rtt_from_earlier: bool,
+    /// The last report's (a running mean)
     pub jitter: Option<Duration>,
-    /// The report's loss fraction (0..=1)
+    /// The highest loss fraction of the reports (0..=1), each over its own interval
     pub report_loss: Option<f64>,
     /// Packets the browser got between the previous sample's report and this one's (the
     /// highest sequence number's advance less the losses), and the time between the reports
@@ -404,6 +425,77 @@ pub struct Sample {
     /// late at one report does not raise once it came by the next (the report's loss fraction
     /// does)
     pub expected: Option<u64>,
+    /// That loss by the browser's own count (0..=1) over each of the last two report intervals
+    /// that ended in this one, the older first (none: taken from `received` and `expected`, for
+    /// a sample read from an older log)
+    pub interval_losses: [Option<f64>; 2],
+}
+
+/// What a receiver report said, and when it came (on the controller's clock).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReportPoint {
+    pub at: Duration,
+    /// None if it echoes the same sender report as the one before
+    pub rtt: Option<Duration>,
+    pub jitter: Duration,
+    /// Over its own interval, 0..=1
+    pub fraction_lost: f64,
+    /// Cumulative: the extended highest sequence number received, the packets lost in all
+    pub highest: u32,
+    pub total_lost: i64,
+}
+
+impl ReportPoint {
+    /// The packets expected since report `a` (the highest sequence number's advance) and those
+    /// that got through (less the losses counted in between: resends that arrived count, as they
+    /// took the link too), and the time; None if this one is not after `a`.
+    fn since(&self, a: &Self) -> Option<(u64, u64, Duration)> {
+        let over = self.at.checked_sub(a.at).filter(|d| !d.is_zero())?;
+        let expected = u64::from(self.highest.wrapping_sub(a.highest));
+        let received = expected as i64 - (self.total_lost - a.total_lost);
+        Some((expected, u64::try_from(received).unwrap_or(0), over))
+    }
+}
+
+impl Sample {
+    /// With what the `count` reports of its interval say: `reports` are they, the oldest first (the
+    /// latest of them if not all were kept), `before` the last one before the interval.
+    pub fn with_reports(
+        self,
+        before: Option<ReportPoint>,
+        reports: &[ReportPoint],
+        count: u32,
+    ) -> Self {
+        let Some(last) = reports.last() else {
+            return self;
+        };
+        let newest_rtt = reports.iter().rposition(|r| r.rtt.is_some());
+        let whole = before.and_then(|before| last.since(&before));
+        let mut interval_losses = [None; 2];
+        let mut previous = before;
+        for report in reports {
+            if let Some((expected, received, _)) = previous.and_then(|p| report.since(&p))
+                && expected > 0
+            {
+                let lost = (1.0 - received as f64 / expected as f64).max(0.0);
+                interval_losses = [interval_losses[1], Some(lost)];
+            }
+            previous = Some(*report);
+        }
+        Self {
+            new_report: true,
+            reports: count,
+            rtt: newest_rtt.and_then(|i| reports[i].rtt),
+            rtt_age: newest_rtt.map_or(Duration::ZERO, |i| self.at.saturating_sub(reports[i].at)),
+            rtt_from_earlier: newest_rtt.is_some_and(|i| i + 1 < reports.len()),
+            jitter: Some(last.jitter),
+            report_loss: reports.iter().map(|r| r.fraction_lost).reduce(f64::max),
+            received: whole.map(|(_, received, over)| (received, over)),
+            expected: whole.map(|(expected, _, _)| expected),
+            interval_losses,
+            ..self
+        }
+    }
 }
 
 /// How a viewer's link looks now, from best to worst.
@@ -607,14 +699,21 @@ impl Viewer {
             self.recent.pop_front();
             self.intervals.pop_front();
         }
-        if let Some(((received, _), expected)) = sample.received.zip(sample.expected)
-            && expected > 0
-        {
+        // Every report interval that ended in the sample, not the sample as one: the NACKs'
+        // corroboration needs two in a row
+        let whole = || {
+            let ((received, _), expected) = sample.received.zip(sample.expected)?;
+            (expected > 0).then(|| (1.0 - received as f64 / expected as f64).max(0.0))
+        };
+        let mut losses = sample.interval_losses;
+        if losses == [None; 2] {
+            losses[1] = whole();
+        }
+        for loss in losses.into_iter().flatten() {
             if self.interval_losses.len() == 2 {
                 self.interval_losses.pop_front();
             }
-            self.interval_losses
-                .push_back((1.0 - received as f64 / expected as f64).max(0.0));
+            self.interval_losses.push_back(loss);
         }
         if sample.new_report {
             self.rtt_base.expire(sample.at, tuning.rtt_baseline_window);
@@ -670,7 +769,7 @@ impl Viewer {
             };
             if sample.rtt.is_some() {
                 self.last_rtt = sample.rtt;
-                self.last_rtt_at = sample.at;
+                self.last_rtt_at = sample.at.saturating_sub(sample.rtt_age);
             }
             self.last_jitter = sample.jitter;
             self.last_report_loss = sample.report_loss;
@@ -1813,7 +1912,9 @@ impl RateController {
     /// pacer's, as the encoder's backpressure reads it) and, per viewer, the sample it just
     /// took (packets and bytes sent, the keyframes' share, unique packets NACKed, the new
     /// report's RTT, jitter and loss, the packets received since the report before and over
-    /// how long) with what the controller makes of it (the NACKed share over its window, the
+    /// how long; how many reports, whether the RTT is an earlier one's than the last and how old,
+    /// the loss by the browser's own count in each of the last two report intervals) with what
+    /// the controller makes of it (the NACKed share over its window, the
     /// RTT and jitter baselines), and when in the session resends were refused as too old and
     /// reports lost 5% or more ([`Marks`](crate::proactive_idr::Marks)). `key=value` fields,
     /// viewers apart by ` | `, `-` for no value: the replay reads it back into samples.
@@ -1827,6 +1928,15 @@ impl RateController {
                 format!("{:.1}", d.as_secs_f64() * 1000.0)
             })
         };
+        let own_losses = |s: &Sample| {
+            let each = s.interval_losses.into_iter().flatten();
+            let each: Vec<String> = each.map(|l| format!("{:.2}", l * 100.0)).collect();
+            if each.is_empty() {
+                "-".to_owned()
+            } else {
+                each.join("/")
+            }
+        };
         let mut line = format!("rate: signals: wait_ms={}", ms(Some(queue_wait)));
         for (id, s, marks) in samples {
             let viewer = self.viewers.get(id);
@@ -1834,7 +1944,7 @@ impl RateController {
             line += &format!(
                 " | v={id} sent={} bytes={} kf={} kf_bytes={} asked={} nack_pct={} report={} \
                  rtt_ms={} rtt_base_ms={} jitter_ms={} jitter_base_ms={} loss_pct={} rcv={} \
-                 rcv_ms={} exp={} {marks}",
+                 rcv_ms={} exp={} rrs={} rtt_earlier_rr={} rtt_age_ms={} own_loss_pct={} {marks}",
                 s.packets_sent,
                 s.bytes_sent,
                 u8::from(s.keyframe),
@@ -1852,6 +1962,12 @@ impl RateController {
                 s.received.map_or("-".to_owned(), |(n, _)| n.to_string()),
                 ms(s.received.map(|(_, d)| d)),
                 s.expected.map_or("-".to_owned(), |n| n.to_string()),
+                s.reports,
+                s.rtt
+                    .filter(|_| s.new_report)
+                    .map_or("-".to_owned(), |_| u8::from(s.rtt_from_earlier).to_string()),
+                report(s.rtt.map(|_| s.rtt_age)),
+                own_losses(s),
             );
         }
         line
@@ -2113,8 +2229,7 @@ mod tests {
             rtt: Some(100 * MS),
             jitter: Some(5 * MS),
             report_loss: Some(asked as f64 / 250.0),
-            received: None,
-            expected: None,
+            ..Sample::default()
         }
     }
 
@@ -2217,7 +2332,7 @@ mod tests {
 
     #[test]
     fn test_an_rtt_30_ms_over_holds_the_climb_through_reports_without_one() {
-        // E2 seed 1 in the rate simulator: 47 ms over, then a report without an RTT
+        // E2 seed 1 in the rate simulator: 47 ms over, then a sample without an RTT
         let seen = [Some(147), None, None, Some(105), None].map(report);
         assert_eq!(
             raises(Tuning::default(), &seen),
@@ -2250,6 +2365,74 @@ mod tests {
         let seen = [Some(140), None, None, Some(140), None, None, None, None].map(report);
         let last = raises(Tuning::default(), &seen);
         assert_eq!(last.iter().position(|&r| r), Some(7), "{last:?}");
+    }
+
+    #[test]
+    fn test_the_3_s_count_from_when_the_rtt_came() {
+        // It came 900 ms before its sample: at 2.9 s old it holds, at 3.9 not (3 s from the
+        // sample would hold once more)
+        let unclean = Sample {
+            rtt_age: 900 * MS,
+            rtt_from_earlier: true,
+            ..report(Some(140))
+        };
+        let seen = [unclean, report(None), report(None), report(None)];
+        assert_eq!(
+            raises(Tuning::default(), &seen),
+            [false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn test_what_got_through_between_two_reports() {
+        let report = |at: Duration, highest: u32, total_lost: i64| ReportPoint {
+            at,
+            rtt: None,
+            jitter: Duration::ZERO,
+            fraction_lost: 0.0,
+            highest,
+            total_lost,
+        };
+        let a = report(S, 1_000, 10);
+        let b = report(2 * S, 1_300, 25);
+        // 300 further, 15 more lost: 285 in 1 s
+        assert_eq!(b.since(&a), Some((300, 285, S)));
+        // Resends that arrived lower the count of the lost: they took the link too
+        assert_eq!(report(3 * S, 1_400, 20).since(&b), Some((100, 105, S)));
+        // Across the wrap of the extended number; not backwards in time
+        let wrap = report(S, u32::MAX - 5, 0);
+        let past = report(1_500 * MS, 100, 0);
+        assert_eq!(past.since(&wrap), Some((106, 106, 500 * MS)));
+        assert_eq!(a.since(&b), None);
+    }
+
+    #[test]
+    fn test_two_lossy_reports_in_one_sample_corroborate_the_nacks() {
+        // 30 of 250 packets asked for; each of the two reports' intervals lost 10%
+        let two = Sample {
+            packets_asked: 30,
+            received: Some((225, S)),
+            expected: Some(250),
+            report_loss: Some(0.0),
+            ..sample(0)
+        };
+        let congested = |losses: [Option<f64>; 2]| {
+            let mut c = plain_at(3_000_000);
+            run(&mut c, 0, [sample(0); 2]);
+            let s = Sample {
+                interval_losses: losses,
+                ..two
+            };
+            let d = run(&mut c, 2, [s])[0];
+            matches!(d.action, Action::Decrease { .. })
+        };
+        assert!(congested([Some(0.1), Some(0.1)]));
+        assert!(!congested([None, Some(0.1)]), "one interval alone");
+        assert!(
+            !congested([None; 2]),
+            "from an older log: the sample as one"
+        );
+        assert!(!congested([Some(0.2), Some(0.0)]), "found by the next");
     }
 
     #[test]
@@ -3936,6 +4119,25 @@ mod tests {
                 received: int("rcv").zip(fields.get("rcv_ms").and_then(|v| ms(v))),
                 // Absent before item 45
                 expected: int("exp"),
+                // Absent before 2026-12-17's: the one report seen was all that was kept
+                reports: int("rrs").map_or(u32::from(report), |n| n as u32),
+                rtt_from_earlier: int("rtt_earlier_rr") == Some(1),
+                rtt_age: fields
+                    .get("rtt_age_ms")
+                    .and_then(|v| ms(v))
+                    .unwrap_or_default(),
+                interval_losses: {
+                    let each = fields
+                        .get("own_loss_pct")
+                        .copied()
+                        .unwrap_or("-")
+                        .split('/');
+                    let mut each = each.filter_map(|v| Some(v.parse::<f64>().ok()? / 100.0));
+                    match (each.next(), each.next()) {
+                        (one, None) => [None, one],
+                        two => two.into(),
+                    }
+                },
             };
             viewers.push((u32::try_from(int("v")?).ok()?, sample));
         }
@@ -3954,6 +4156,10 @@ mod tests {
             keyframe_bytes: 87_000,
             received: Some((240, S)),
             expected: Some(243),
+            reports: 2,
+            rtt_age: 640 * MS,
+            rtt_from_earlier: true,
+            interval_losses: [Some(0.02), Some(0.0)],
             ..sample(7)
         };
         let unheard = Sample {
@@ -3976,11 +4182,13 @@ mod tests {
             line,
             "rate: signals: wait_ms=382.0 | v=1 sent=250 bytes=300000 kf=1 kf_bytes=87000 \
              asked=7 nack_pct=2.80 report=1 rtt_ms=100.4 rtt_base_ms=100.4 jitter_ms=5.3 \
-             jitter_base_ms=- loss_pct=1.25 rcv=240 rcv_ms=1000.0 exp=243 too_old=12 \
+             jitter_base_ms=- loss_pct=1.25 rcv=240 rcv_ms=1000.0 exp=243 rrs=2 \
+             rtt_earlier_rr=1 rtt_age_ms=640.0 own_loss_pct=2.00/0.00 too_old=12 \
              too_old_s=7.42-7.93 lossy_rr_s=7.61:20.9% | v=2 sent=156 \
              bytes=187500 kf=0 kf_bytes=0 \
              asked=0 nack_pct=0.00 report=0 rtt_ms=- rtt_base_ms=- jitter_ms=- \
-             jitter_base_ms=- loss_pct=- rcv=- rcv_ms=- exp=- too_old=0 too_old_s=- lossy_rr_s=-"
+             jitter_base_ms=- loss_pct=- rcv=- rcv_ms=- exp=- rrs=0 rtt_earlier_rr=- \
+             rtt_age_ms=- own_loss_pct=- too_old=0 too_old_s=- lossy_rr_s=-"
         );
         let (wait, viewers) = parse_signals_line(&line).expect("reads");
         assert_eq!(wait, 382 * MS);
@@ -4243,8 +4451,7 @@ mod tests {
                         rtt: rtt_at(t),
                         jitter: Some(Duration::from_secs_f64(r[jitter])),
                         report_loss: Some((lost / (sent as f64 + lost).max(1.0)).min(1.0)),
-                        received: None,
-                        expected: None,
+                        ..Sample::default()
                     };
                     c.observe(1, sample);
                     let d = c.tick(at);
