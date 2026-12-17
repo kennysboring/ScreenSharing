@@ -17,6 +17,7 @@ use screen_capture::{
     token::TokenStore,
 };
 use std::{sync::Arc, time::Duration};
+use streamer_client::proactive_idr::MIN_FORCED_IDR_INTERVAL;
 use tokio::sync::{broadcast, oneshot};
 use vaapi_encoder::bitstream::level_for;
 
@@ -24,7 +25,6 @@ use vaapi_encoder::bitstream::level_for;
 pub const SCREEN_FPS: u32 = 30;
 /// Default periodic GOP for the screen (a requested IDR covers new viewers and losses)
 pub const SCREEN_GOP_SECONDS: u32 = 4;
-const MIN_FORCED_IDR_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the PipeWire negotiation may take after the portal answered
 const FORMAT_TIMEOUT: Duration = Duration::from_secs(15);
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
@@ -100,6 +100,7 @@ pub async fn start_screen_source(
     // The sessions' queues, read by the encoder before each frame, and its skips
     let pressure = crate::pressure::QueuePressure::new();
     let queue = Arc::clone(&pressure);
+    let idrs = Arc::clone(&pressure);
     let skipped = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let options = CaptureOptions {
         stats_interval: STATS_INTERVAL,
@@ -115,12 +116,17 @@ pub async fn start_screen_source(
             allow_unsafe_kernel,
             has_receivers: Box::new(move || watch.receiver_count() > 0),
             publish: Box::new(move |nal, pts| {
+                let now = std::time::Instant::now();
+                // Before the sessions have it: an IDR cancels a pending proactive one
+                if crate::video::nal_type(&nal.data) == Some(7) {
+                    idrs.idr_published(now);
+                }
                 // Fails only if the last session left after the pacer checked: nothing to do
                 let _ = publish.send(EncodedFrame {
                     data: Bytes::from(nal.data),
                     pts,
                     last_in_frame: nal.last_in_frame,
-                    published: std::time::Instant::now(),
+                    published: now,
                 });
             }),
             // Skip frames while the sessions' queues are full (see `pressure`)

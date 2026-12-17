@@ -13,7 +13,7 @@ mod tls;
 mod video;
 
 // The pure parts are the library's (see lib.rs)
-use streamer_client::{rate_adapt, send_pacer};
+use streamer_client::{proactive_idr, rate_adapt, send_pacer};
 
 use common::secret::Secret;
 use common::stop::StopSignals;
@@ -492,6 +492,8 @@ async fn serve(
         .map(|setter| Adaptation::new(setter, source.pacer_factor()));
     let mut rate_ticks = tokio::time::interval(ADAPTATION_INTERVAL);
     rate_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut proactive_ticks = tokio::time::interval(proactive_idr::POLL_INTERVAL);
+    proactive_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
         // A rate change the applier's 1 s interval holds back goes out when it ends, not at the
         // next tick (see `RateApplier`)
@@ -501,6 +503,12 @@ async fn serve(
             _ = rate_ticks.tick(), if adaptation.is_some() => {
                 if let Some(adaptation) = &mut adaptation {
                     adaptation.tick(&sessions, source);
+                }
+                continue;
+            }
+            _ = proactive_ticks.tick(), if adaptation.is_some() && !sessions.is_empty() => {
+                if let Some(adaptation) = &mut adaptation {
+                    adaptation.poll_proactive(&sessions, source);
                 }
                 continue;
             }
@@ -627,6 +635,9 @@ struct Adaptation {
     last_skipped: u64,
     /// Whether keyframes pass at the pacer's boost (see `RateController::keyframe_boost`)
     keyframe_boost: bool,
+    /// The IDR that does not wait for the browser's PLI (see `proactive_idr`), and the instants
+    /// the signals line reports
+    proactive: proactive_idr::ProactiveIdr,
 }
 
 impl Adaptation {
@@ -652,6 +663,34 @@ impl Adaptation {
             last_hold: None,
             last_skipped: 0,
             keyframe_boost: true,
+            proactive: proactive_idr::ProactiveIdr::new(tuning.proactive_idr),
+        }
+    }
+
+    /// Every [`proactive_idr::POLL_INTERVAL`]: each session's counters, then the proactive IDR
+    /// if it is time.
+    fn poll_proactive(&mut self, sessions: &HashMap<ViewerId, Session>, source: &FrameSource) {
+        let clock = self.started.into_std();
+        let now = self.started.elapsed();
+        for (id, session) in sessions {
+            if session.closing.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            let counters = feedback::snapshot(&session.link);
+            if let Some(totals) = feedback::proactive_totals(&counters, clock) {
+                self.proactive.observe(id.0, now, totals);
+            }
+        }
+        let pressure = source.pressure();
+        let wait = pressure.max_wait(std::time::Instant::now());
+        let last_idr = pressure
+            .last_idr()
+            .map(|at| at.saturating_duration_since(clock));
+        if let Some(trigger) = self.proactive.poll(now, wait, last_idr) {
+            println!("{trigger}");
+            source
+                .keyframe_requester()
+                .request(video::KeyframeReason::Proactive);
         }
     }
 
@@ -677,6 +716,8 @@ impl Adaptation {
 
     /// One sample per connected session, the decision, and the change it brings, if any.
     fn tick(&mut self, sessions: &HashMap<ViewerId, Session>, source: &FrameSource) {
+        // The counters up to now, for the marks in the signals line
+        self.poll_proactive(sessions, source);
         let now = self.started.elapsed();
         // This tick's samples, for the signals line
         let mut observed = Vec::new();
@@ -691,10 +732,10 @@ impl Adaptation {
             }
             let previous = self.previous.insert(*id, current).unwrap_or(current);
             let sample = feedback::sample_between(&previous, &current, now);
-            observed.push((id.0, sample));
+            observed.push((id.0, sample, self.proactive.take_marks(id.0)));
             self.controller.observe(id.0, sample);
         }
-        observed.sort_unstable_by_key(|&(id, _)| id);
+        observed.sort_unstable_by_key(|&(id, ..)| id);
         // A session that closed (or is closing) leaves the calculation
         let gone: Vec<ViewerId> = self
             .previous
@@ -709,6 +750,7 @@ impl Adaptation {
         for id in gone {
             self.previous.remove(&id);
             self.controller.forget(id.0);
+            self.proactive.forget(id.0);
         }
         // Frames skipped for the queues since the last tick: the low rate is the link's
         let skipped = source.frames_skipped();

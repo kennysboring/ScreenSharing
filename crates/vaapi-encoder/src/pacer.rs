@@ -27,7 +27,7 @@
 //! encoder keeps the reference chain whole, which dropping an encoded P frame does not. A
 //! requested IDR waits until the wait is under [`RESUME_BELOW`] (an IDR into a full queue is
 //! what keeps it full), but not forever ([`idr_patience`]): a new viewer's 300 ms, a PLI's or
-//! a fallen-behind session's 1 s, from the request; then it goes out, skipping or not. The
+//! a fallen-behind session's 1 s, a proactive one's none, from the request; then it goes out, skipping or not. The
 //! first, resume and periodic IDRs and the 1 s keepalive go out as usual (at most one frame a
 //! second while skipping).
 //!
@@ -54,11 +54,13 @@ pub const DEFAULT_IDR_PATIENCE: Duration = Duration::from_secs(1);
 
 /// The longest a requested IDR waits for the sessions' queues: a new viewer has nothing to show
 /// until its IDR, so 300 ms; a PLI or a session that fell behind already lost the picture and
-/// its IDR would land in the full queue, 1 s.
+/// its IDR would land in the full queue, 1 s. A proactive one already waited for the queues
+/// before it was asked for (by its own rule: under 100 ms, 1 s at most): no more.
 pub fn idr_patience(reason: IdrReason) -> Duration {
     match reason {
         IdrReason::Join => Duration::from_millis(300),
         IdrReason::Viewer | IdrReason::Lag => Duration::from_secs(1),
+        IdrReason::Proactive => Duration::ZERO,
     }
 }
 
@@ -800,6 +802,15 @@ mod tests {
             assert_eq!((encoded, skipped), (29, 0), "{reason:?}");
             assert_eq!(p.idrs_held(), 1);
         }
+    }
+
+    #[test]
+    fn test_a_proactive_idr_goes_on_the_next_frame_whatever_the_queues() {
+        let mut p = running(SECOND, 1000);
+        let t = 3 * SECOND;
+        p.request_keyframe_for(IdrReason::Proactive, t);
+        let (after, encoded, _) = until_idr(&mut p, t, 200);
+        assert_eq!((after, encoded), (34 * MS, 0));
     }
 
     #[test]

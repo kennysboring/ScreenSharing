@@ -6,14 +6,16 @@
 //!   cargo run --release -p streamer-client --example rate-sim -- --trace A    # second by second
 //!   cargo run --release -p streamer-client --example rate-sim -- --compare A <results dir>
 //!
-//! The table puts `prev` (this build's as at the previous item: the start as at item 45,
-//! `Model::item_45_start`) and `now` (this build's) side by side; then the links without a
+//! The table puts `prev` (this build's as at the previous item: no IDR before the browser's PLI,
+//! `Tuning::item_50`) and `now` (this build's) side by side; then the links without a
 //! rate limit, items 44's criteria (the stalls against 7490a6f's, recorded:
 //! `rate_sim::RECORDED_7490A6F_STALLS`; that controller left in item 49) and 45's, and every
 //! scenario and seed where `now` is worse than `prev`.
 //! `--per-seed` adds a row per seed. `--startup` compares item 46's candidates for the start.
 //!
 //! `--trace` and `--compare` run this build's controller, or `prev` with `--prev`.
+//! `--item-51` checks the IDR before the browser's PLI (item 51): its criteria, every IDR it
+//! asked for with what the browser was at, and A with and without it.
 //! `--resend-hold` evaluates holding a NACK's answer (item 48).
 //! `--ideal-ticks` puts the controller's ticks exactly 1 s apart (items 39-40); by default
 //! they are 20 ms early or late at most, as the serve loop's are on average. `--j-bad X`
@@ -27,6 +29,7 @@
 //! lines) beside the simulated one: target and RTT second by second, then the counts.
 
 use std::time::Duration;
+use streamer_client::proactive_idr::Rule;
 use streamer_client::rate_adapt::Tuning;
 use streamer_client::rate_sim::{self, Current, Model, Outcome, ResendHold, Scenario, Summary};
 use streamer_client::send_pacer::DEFAULT_PACER_FACTOR;
@@ -134,6 +137,10 @@ fn main() {
         print_table(&[(s, seed, ctl.label())]);
         return;
     }
+    if args.iter().any(|a| a == "--item-51") {
+        item_51(&model, if seeds == 1 { 20 } else { seeds });
+        return;
+    }
     if args.iter().any(|a| a == "--resend-hold") {
         resend_holds(&model, seeds.max(10));
         return;
@@ -184,7 +191,7 @@ fn main() {
     print_worse(&rows);
 }
 
-/// Which controller: this build's as at the previous item (the start as at item 45) or now.
+/// Which controller: this build's as at the previous item (item 50) or now.
 #[derive(Debug, Clone, Copy)]
 enum Ctl {
     Prev,
@@ -203,7 +210,10 @@ impl Ctl {
     fn tuning(self) -> Tuning {
         Tuning {
             boost_needs_clean_rtt: !std::env::args().any(|a| a == "--boost-always"),
-            ..Tuning::default()
+            ..match self {
+                Ctl::Prev => Tuning::item_50(),
+                Ctl::Now => Tuning::default(),
+            }
         }
     }
 }
@@ -615,6 +625,200 @@ fn startup_candidates(model: &Model, seeds: u64) {
     }
 }
 
+/// The nearest-rank quantile (the 18th of 20 for 0.9); the median of an even count is the middle
+/// two's mean.
+fn quantile(values: &[f64], q: f64) -> f64 {
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if q == 0.5 && n > 0 && n.is_multiple_of(2) {
+        return (v[n / 2 - 1] + v[n / 2]) / 2.0;
+    }
+    v.get(((q * n as f64).ceil() as usize).clamp(1, n.max(1)) - 1)
+        .copied()
+        .unwrap_or(f64::NAN)
+}
+
+/// Item 51: the IDR before the browser's PLI, without it (`prev`) and with it (`now`). Its
+/// criteria (20 seeds): E2's stall in the first 12 s at most 2.0 s (median) and 3.0 s (p90); no
+/// trigger on C, G, I1, J and F; A's and H's drop no more than 0.06 points worse (mean). Every
+/// trigger, with what was wrong with it if anything; A with and without.
+fn item_51(model: &Model, seeds: u64) {
+    let names = ["E2", "A", "H", "C", "G", "I1", "J", "F", "I2", "E"];
+    println!(
+        "item 51, {seeds} seeds: without (prev) and with (now) the IDR before the PLI\n\
+         scen ctl  | stall<12 s med  p90  max | H 30-42 s med p90 max | stall run s | PLIs | \
+         IDRs | triggers (seeds) | drop% mean  max | fps  | goodput>20"
+    );
+    let mut errors = Vec::new();
+    let mut triggers = Vec::new();
+    for name in names {
+        let scenario = scenario(name);
+        for ctl in [Ctl::Prev, Ctl::Now] {
+            let runs: Vec<(u64, Outcome, Summary)> = (1..=seeds)
+                .map(|seed| {
+                    let o = simulate(&scenario, model, seed, ctl);
+                    let s = summary(&scenario, &o, model);
+                    (seed, o, s)
+                })
+                .collect();
+            let stalls = |from: u64| -> Vec<f64> {
+                let (from, to) = (Duration::from_secs(from), Duration::from_secs(from + 12));
+                runs.iter()
+                    .map(|(_, _, s)| {
+                        s.stall_list
+                            .iter()
+                            .filter(|&&(at, _)| at >= from && at < to)
+                            .map(|(_, l)| l.as_secs_f64())
+                            .fold(0.0, |a, b| a + b)
+                    })
+                    .collect()
+            };
+            let spread = |v: &[f64]| {
+                let q = |p| quantile(v, p);
+                format!("{:>4.1} {:>4.1} {:>4.1}", q(0.5), q(0.9), q(1.0))
+            };
+            let mean = |f: &dyn Fn(&Outcome, &Summary) -> f64| {
+                runs.iter().map(|(_, o, s)| f(o, s)).sum::<f64>() / runs.len() as f64
+            };
+            let drops: Vec<f64> = runs.iter().map(|r| r.2.dropped_share * 100.0).collect();
+            println!(
+                "{name:<4} {:<4} |          {} | {:>21} | {:>11.2} | {:>4.2} | {:>4.1} | \
+                 {:>8} ({:>2})    | {:>5.2} {:>5.2}     | {:>4.1} | {:>6.0}",
+                ctl.label(),
+                spread(&stalls(0)),
+                if name == "H" {
+                    spread(&stalls(30))
+                } else {
+                    "-".to_owned()
+                },
+                mean(&|_, s| s.stall_time.as_secs_f64()),
+                mean(&|o, _| f64::from(o.plis)),
+                mean(&|o, _| f64::from(o.idrs)),
+                runs.iter().map(|r| r.1.proactive_idrs.len()).sum::<usize>(),
+                runs.iter()
+                    .filter(|r| !r.1.proactive_idrs.is_empty())
+                    .count(),
+                mean(&|_, s| s.dropped_share * 100.0),
+                quantile(&drops, 1.0),
+                mean(&|_, s| s.fps),
+                mean(&|_, s| s.goodput_after_20 / 1000.0),
+            );
+            for (seed, o, _) in &runs {
+                for asked in &o.proactive_idrs {
+                    let at = asked.at.as_secs_f64();
+                    // Sent by the browser before the IDR showed, and still on its way or later
+                    // when the streamer asked: it brings a second IDR
+                    let in_flight = asked.at.saturating_sub(model.one_way);
+                    let pli = asked
+                        .shown
+                        .and_then(|shown| o.pli_log.iter().find(|&&p| p >= in_flight && p < shown));
+                    let mut wrong = Vec::new();
+                    if asked.missing == 0 {
+                        wrong.push("nothing missing at the browser".to_owned());
+                    }
+                    if let Some(p) = pli {
+                        wrong.push(format!("a PLI too, at {:.2} s", p.as_secs_f64()));
+                    }
+                    let shown = asked.shown.map_or("not shown".to_owned(), |t| {
+                        format!("shown at {:.2} s", t.as_secs_f64())
+                    });
+                    let line = format!(
+                        "{name} seed {seed} at {at:.2} s: loss {:.1}%, too old {}, wait {} ms; \
+                         {} packets missing, frozen {:.2} s; {shown}{}",
+                        asked.trigger.loss * 100.0,
+                        asked.trigger.too_old,
+                        asked.trigger.wait.as_millis(),
+                        asked.missing,
+                        asked.frozen.as_secs_f64(),
+                        if wrong.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  <- {}", wrong.join("; "))
+                        }
+                    );
+                    if !wrong.is_empty() {
+                        errors.push(line.clone());
+                    }
+                    triggers.push((asked.shown.is_some(), line));
+                }
+            }
+        }
+    }
+    let lost = triggers.iter().filter(|(shown, _)| !shown).count();
+    println!(
+        "\ntriggers: {}; their IDR not shown (lost packets on the way): {lost}; wrong (nothing \
+         missing, or a PLI on top): {}",
+        triggers.len(),
+        errors.len()
+    );
+    for line in &errors {
+        println!("  {line}");
+    }
+    cooldowns(model, seeds);
+    if std::env::args().any(|a| a == "--per-seed") {
+        println!("\nevery trigger:");
+        for (_, line) in &triggers {
+            println!("  {line}");
+        }
+    }
+}
+
+/// Item 51's rule with other cooldowns than its 5 s, on the links where it triggers: the stall
+/// of the first overflow (H's from 30 s), triggers, PLIs and drop.
+fn cooldowns(model: &Model, seeds: u64) {
+    println!(
+        "\nthe cooldown (5 s in the streamer)\n\
+         scen cooldown | overflow stall s med  p90  max | stall run s | triggers | PLIs | drop% \
+         mean  max"
+    );
+    for name in ["E2", "A", "H", "E"] {
+        let scenario = scenario(name);
+        let from = Duration::from_secs(if name == "H" { 30 } else { 0 });
+        for cooldown in [None, Some(0), Some(1), Some(2), Some(3), Some(5)] {
+            let tuning = Tuning {
+                proactive_idr: cooldown.map(|s| Rule {
+                    cooldown: Duration::from_secs(s),
+                    ..Rule::default()
+                }),
+                ..Tuning::default()
+            };
+            let (mut stalls, mut drops) = (Vec::new(), Vec::new());
+            let (mut run, mut triggers, mut plis) = (0.0, 0, 0);
+            for seed in 1..=seeds {
+                let mut control = Current::new(model.ceiling_bps, tuning);
+                let o = rate_sim::run(&scenario, &mut control, model, DEFAULT_PACER_FACTOR, seed);
+                let s = summary(&scenario, &o, model);
+                stalls.push(
+                    s.stall_list
+                        .iter()
+                        .filter(|&&(at, _)| at >= from && at < from + Duration::from_secs(12))
+                        .map(|(_, l)| l.as_secs_f64())
+                        .fold(0.0, |a, b| a + b),
+                );
+                drops.push(s.dropped_share * 100.0);
+                run += s.stall_time.as_secs_f64();
+                triggers += o.proactive_idrs.len();
+                plis += o.plis;
+            }
+            let n = seeds as f64;
+            println!(
+                "{name:<4} {:<8} |              {:>4.1} {:>4.1} {:>4.1} | {:>11.2} | {:>8} | \
+                 {:>4.2} | {:>10.3} {:>5.2}",
+                cooldown.map_or("no rule".to_owned(), |s| format!("{s} s")),
+                quantile(&stalls, 0.5),
+                quantile(&stalls, 0.9),
+                quantile(&stalls, 1.0),
+                run / n,
+                triggers,
+                f64::from(plis) / n,
+                drops.iter().sum::<f64>() / n,
+                quantile(&drops, 1.0),
+            );
+        }
+    }
+}
+
 /// Item 48, evaluated only: holding a NACK's answer. Per scenario, over the seeds: resent and
 /// resent for nothing (the original arrived), kbit/s; NACKs held for a repeat; the repairs (a
 /// lost original, a resend that arrived: from the original leaving to the resend arriving),
@@ -685,12 +889,7 @@ fn resend_holds(model: &Model, seeds: u64) {
 
 fn simulate(scenario: &Scenario, model: &Model, seed: u64, ctl: Ctl) -> Outcome {
     let mut control = Current::new(model.ceiling_bps, ctl.tuning());
-    // `prev`: the start before item 46
-    let model = match ctl {
-        Ctl::Now => *model,
-        Ctl::Prev => model.item_45_start(),
-    };
-    rate_sim::run(scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
+    rate_sim::run(scenario, &mut control, model, DEFAULT_PACER_FACTOR, seed)
 }
 
 fn summary(scenario: &Scenario, outcome: &Outcome, model: &Model) -> Summary {

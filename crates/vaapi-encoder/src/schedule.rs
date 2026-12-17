@@ -26,16 +26,24 @@ pub enum IdrReason {
     Viewer,
     /// A session fell behind and dropped frames
     Lag,
+    /// A viewer lost packets nothing will resend: before its browser's PLI
+    Proactive,
 }
 
 impl IdrReason {
-    const ALL: [IdrReason; 3] = [IdrReason::Join, IdrReason::Viewer, IdrReason::Lag];
+    const ALL: [IdrReason; 4] = [
+        IdrReason::Join,
+        IdrReason::Viewer,
+        IdrReason::Lag,
+        IdrReason::Proactive,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
             IdrReason::Join => "viewer joined",
             IdrReason::Viewer => "viewer PLI/FIR",
             IdrReason::Lag => "session fell behind",
+            IdrReason::Proactive => "proactive",
         }
     }
 }
@@ -46,7 +54,7 @@ impl IdrReason {
 #[derive(Debug, Default)]
 pub struct IdrRequests {
     first: Option<Instant>,
-    counts: [u32; 3],
+    counts: [u32; 4],
 }
 
 impl IdrRequests {

@@ -12,6 +12,9 @@
 //! rate down through the shared encoder. Each slot also holds until when its session counts; a
 //! task per session ([`SessionHealth`]) moves it forward with each report.
 //!
+//! The encoder's side also leaves here when it last put out an IDR, for the proactive one (see
+//! `proactive_idr`).
+//!
 //! The grace (item 46): the browser's first report comes ~1-1.3 s after the stream starts, and
 //! until then nothing held the encoder back. The start is at the floor (1.5 Mbit/s, paced at
 //! 1.3 x) while the encoder makes ~3.4 Mbit/s at its QP ceiling, so the queue grew past its
@@ -47,6 +50,8 @@ pub struct QueuePressure {
     slots: [AtomicU64; SLOTS],
     /// Per slot: until when (microseconds from `epoch`) its session counts; 0: it does not
     counted_until: [AtomicU64; SLOTS],
+    /// When the encoder last published an IDR, as a slot's times (FREE: never)
+    last_idr: AtomicU64,
 }
 
 impl QueuePressure {
@@ -55,7 +60,23 @@ impl QueuePressure {
             epoch: Instant::now(),
             slots: std::array::from_fn(|_| AtomicU64::new(FREE)),
             counted_until: std::array::from_fn(|_| AtomicU64::new(0)),
+            last_idr: AtomicU64::new(FREE),
         })
+    }
+
+    /// The encoder published an IDR at `at`.
+    #[cfg_attr(not(feature = "screen"), allow(dead_code))]
+    pub fn idr_published(&self, at: Instant) {
+        self.last_idr
+            .store(self.micros(at) + OFFSET, Ordering::Release);
+    }
+
+    /// When the encoder last published an IDR.
+    pub fn last_idr(&self) -> Option<Instant> {
+        match self.last_idr.load(Ordering::Acquire) {
+            FREE => None,
+            value => Some(self.epoch + Duration::from_micros(value - OFFSET)),
+        }
     }
 
     /// A slot for a new session, `None` if all are taken.
@@ -214,6 +235,15 @@ mod tests {
                 .count(),
             SLOTS - 1
         );
+    }
+
+    #[test]
+    fn test_the_last_idr_published() {
+        let pressure = QueuePressure::new();
+        assert_eq!(pressure.last_idr(), None);
+        let at = pressure.epoch + 1_500 * MS;
+        pressure.idr_published(at);
+        assert_eq!(pressure.last_idr(), Some(at));
     }
 
     #[test]

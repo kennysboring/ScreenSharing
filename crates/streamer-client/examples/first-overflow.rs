@@ -1,6 +1,6 @@
 //! Item 50, a study in the rate simulator (`streamer_client::rate_sim`), no GPU and no network:
-//! the first overflow of a tight link, and what would shorten the stall it costs. Nothing here
-//! is in the streamer.
+//! the first overflow of a tight link, and what would shorten the stall it costs. Of it, the
+//! streamer has C2 since item 51 (`proactive_idr`, with limits of its own: row 51).
 //!
 //!   cargo run --release -p streamer-client --example first-overflow               # both parts
 //!   cargo run --release -p streamer-client --example first-overflow -- --seeds 200
@@ -12,17 +12,19 @@
 //! - A: the first climb at 3% of the ceiling per second over 1.8 Mbit/s (6% under it);
 //! - B: the first climb stops at 1.8 Mbit/s until two reports in a row have the RTT within 30
 //!   ms of the lowest;
-//! - C: an IDR without waiting for the browser's PLI ([`ProactiveIdr`]: a report losing 10% or
-//!   more, with a resend refused as too old since the one before; the queue under 100 ms);
-//! - D: the streamer as it is;
-//! - C2, not one of the item's: C with the loss and the refusal within two report intervals, in
-//!   any order (C misses the runs where the refusals come after the lossy report).
+//! - C: an IDR without waiting for the browser's PLI ([`Rule`]: a report interval losing 10% or
+//!   more, with a resend refused as too old in it; the queue under 100 ms);
+//! - D: the streamer as at item 50, none of them;
+//! - C2, not one of the item's: C with the loss and the refusal up to one report interval apart,
+//!   in any order (C misses the runs where the refusals come after the lossy report);
+//! - 51: C2 as the streamer does it, waiting 1 s at most and at most once every 5 s.
 //!
 //! The stalls are analyze.py's (0.5 s samples; 1 s or more), whole if they start in the window;
 //! the p90 is the 18th of 20.
 //!
-//! Results (2026-12-17, seeds 1-20; in brackets seeds 1-200). "Run": seconds of stall over the
-//! whole run, mean: an option that only puts the overflow off past 12 s shows there.
+//! Results (2026-12-17, seeds 1-20; in brackets seeds 1-200; since item 51 C's loss is the
+//! browser's own count, not the report's fraction). "Run": seconds of stall over the whole run,
+//! mean: an option that only puts the overflow off past 12 s shows there.
 //!
 //! ```text
 //!        E2 stall<12 s     E2   E2 fps  E2    E2     A stall<12 s   H stall 30-42 s  C: 4M at  C fps
@@ -30,13 +32,17 @@
 //! D      3.5  4.0 (4.0) 4.0  2.33  15.3  0.60  0.52   3.8  4.5  4.5  4.0  4.0  4.0    12.2      26.0
 //! A      3.5  4.0 (4.0) 4.5  2.27  15.6  0.55  0.35   0.0  1.0  4.0  4.0  4.0  4.0    21.2      24.7
 //! B      3.5  4.0 (4.0) 4.5  3.12  14.3  0.75  0.54   0.5  2.5  3.0  4.0  4.0  4.5    15.0      24.2
-//! C      1.8  3.5 (3.5) 4.0  1.57  16.3  0.15  0.53   3.0  4.5  4.5  2.5  3.0  3.0    12.2      26.0
+//! C      1.8  3.5 (3.5) 4.0  1.57  16.3  0.15  0.53   2.8  4.5  4.5  2.5  3.0  3.0    12.2      26.0
 //! A+B    1.8  4.0 (4.0) 4.5  2.20  15.8  0.45  0.29   0.0  1.0  1.0  4.0  4.0  4.5    24.0      22.9
-//! A+C    1.8  4.0 (4.0) 4.0  1.65  16.4  0.25  0.34   0.0  1.0  4.0  3.0  3.5  3.5    21.2      24.7
-//! B+C    2.0  3.5 (4.0) 4.5  2.17  15.5  0.30  0.54   0.5  2.5  3.0  2.8  3.0  3.5    15.0      24.2
+//! A+C    1.8  3.5 (4.0) 4.0  1.60  16.5  0.20  0.34   0.0  1.0  4.0  3.0  3.5  4.0    21.2      24.7
+//! B+C    2.0  3.5 (4.0) 4.5  2.17  15.4  0.30  0.54   0.5  2.5  3.0  3.0  3.0  3.5    15.0      24.2
 //! A+B+C  0.8  4.0 (4.0) 4.5  1.68  16.4  0.20  0.30   0.0  1.0  1.0  2.5  3.5  3.5    24.0      22.9
-//! C2     1.8  3.0 (3.0) 3.5  1.48  16.5  0.05  0.53   2.8  4.5  4.5  2.5  3.0  3.0    12.2      26.0
+//! C2     1.8  3.0 (3.0) 3.5  1.43  16.5  0.05  0.53   2.5  4.5  4.5  2.5  3.0  3.0    12.2      26.0
+//! 51     1.8  3.5 (3.5) 4.0  1.52  16.4  0.15  0.53   3.5  4.5  4.5  3.5  4.0  4.0    12.2      26.0
 //! ```
+//!
+//! 51 against C2 is its 5 s: an IDR that loses packets in the link's buffer cannot be followed by
+//! another before the PLI (`rate-sim --item-51` has the cooldowns side by side).
 //!
 //! C, G and I1 never stall for an overflow (I1's 1.0 s is its start, the same in every option)
 //! and pay A's and B's slower climb alike: G and I1 as C.
@@ -61,9 +67,10 @@
 //! fires, checked against no recording (the log has the refusals only every 10 s).
 
 use std::time::Duration;
+use streamer_client::proactive_idr::Rule;
 use streamer_client::rate_adapt::Tuning;
 use streamer_client::rate_sim::{
-    self, Current, Model, Outcome, ProactiveIdr, RampGate, Scenario, StartRamp, Summary,
+    self, Current, Model, Outcome, RampGate, Scenario, StartRamp, Summary,
 };
 use streamer_client::send_pacer::DEFAULT_PACER_FACTOR;
 
@@ -75,7 +82,7 @@ const KNEE_BPS: f64 = 1_800_000.0;
 struct Candidate {
     name: &'static str,
     ramp: StartRamp,
-    idr: Option<ProactiveIdr>,
+    idr: Option<Rule>,
 }
 
 fn candidates() -> Vec<Candidate> {
@@ -85,14 +92,16 @@ fn candidates() -> Vec<Candidate> {
         reports: 2,
         rise: Duration::from_millis(30),
     });
-    let idr_within = |reports| {
-        Some(ProactiveIdr {
-            loss: 0.10,
-            queue_below: Duration::from_millis(100),
-            reports,
+    // As studied: no limit to the wait and no cooldown
+    let idr_apart = |apart| {
+        Some(Rule {
+            apart,
+            max_wait: Duration::MAX,
+            cooldown: Duration::ZERO,
+            ..Rule::default()
         })
     };
-    let idr = idr_within(1);
+    let idr = idr_apart(0);
     let make = |name, slow, gate, idr| Candidate {
         name,
         ramp: StartRamp { slow, gate },
@@ -107,7 +116,8 @@ fn candidates() -> Vec<Candidate> {
         make("A+C", slow, None, idr),
         make("B+C", None, gate, idr),
         make("A+B+C", slow, gate, idr),
-        make("C2", None, None, idr_within(2)),
+        make("C2", None, None, idr_apart(1)),
+        make("51", None, None, Some(Rule::default())),
     ]
 }
 
@@ -120,16 +130,14 @@ struct Run {
 
 fn runs(name: &str, model: &Model, candidate: &Candidate, seeds: u64) -> Vec<Run> {
     let scenario = Scenario::by_name(name).expect("a scenario");
-    let model = Model {
+    let tuning = Tuning {
         proactive_idr: candidate.idr,
-        ..*model
+        ..Tuning::default()
     };
     (1..=seeds)
         .map(|seed| {
-            let mut control =
-                Current::with_start_ramp(model.ceiling_bps, Tuning::default(), candidate.ramp);
-            let outcome =
-                rate_sim::run(&scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed);
+            let mut control = Current::with_start_ramp(model.ceiling_bps, tuning, candidate.ramp);
+            let outcome = rate_sim::run(&scenario, &mut control, model, DEFAULT_PACER_FACTOR, seed);
             let summary = outcome.summary(model.ceiling_bps, rate_sim::link_drop(&scenario));
             Run {
                 seed,
@@ -414,7 +422,7 @@ fn print_per_seed(name: &str, option: &str, seeds: u64) {
     let candidate = candidates
         .iter()
         .find(|c| c.name == option)
-        .expect("D, A, B, C, A+B, A+C, B+C, A+B+C or C2");
+        .expect("D, A, B, C, A+B, A+C, B+C, A+B+C, C2 or 51");
     let window = Duration::from_secs(if name == "H" { 45 } else { 15 });
     println!(
         "{name}, option {option}, the first {} s (IDRs: x lost packets in the buffer)\n\
@@ -457,7 +465,7 @@ fn print_per_seed(name: &str, option: &str, seeds: u64) {
             o.drops.iter().filter(|&&t| t < window).count(),
             idrs.join(" "),
             times(&o.pli_log),
-            times(&o.proactive_idrs),
+            times(&o.proactive_idrs.iter().map(|p| p.at).collect::<Vec<_>>()),
             stalls.join(", "),
         );
     }

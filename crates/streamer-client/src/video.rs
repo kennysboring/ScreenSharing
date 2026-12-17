@@ -67,6 +67,8 @@ pub enum KeyframeReason {
     Viewer,
     /// The session fell behind and dropped frames
     Lag,
+    /// The viewer lost packets nothing will resend, before its PLI (see `proactive_idr`)
+    Proactive,
 }
 
 /// The encoder's name for a [`KeyframeReason`].
@@ -77,6 +79,7 @@ pub fn idr_reason(reason: KeyframeReason) -> vaapi_encoder::schedule::IdrReason 
         KeyframeReason::Join => IdrReason::Join,
         KeyframeReason::Viewer => IdrReason::Viewer,
         KeyframeReason::Lag => IdrReason::Lag,
+        KeyframeReason::Proactive => IdrReason::Proactive,
     }
 }
 
@@ -446,6 +449,9 @@ pub fn start_session_video(
             Ok(Some(())) => {
                 // Subscribe only now, so no frames pile up while ICE is negotiating
                 let frames_rx = source.subscribe();
+                crate::feedback::update(&link, |c| {
+                    c.subscribed_at = Some(std::time::Instant::now());
+                });
                 // This session's queue, as the encoder's backpressure sees it, while it is
                 // healthy (see `pressure`)
                 let slot = source.pressure().claim().map(Arc::new);
@@ -799,7 +805,7 @@ where
 
 /// Returns the H.264 NAL unit type (the low 5 bits of the first byte), or `None` if `data` is
 /// empty.
-fn nal_type(data: &[u8]) -> Option<u8> {
+pub fn nal_type(data: &[u8]) -> Option<u8> {
     data.first().map(|byte| byte & 0x1f)
 }
 

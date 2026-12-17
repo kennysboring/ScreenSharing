@@ -226,7 +226,10 @@ impl NackResponder {
             feedback::update(&self.link, |c| {
                 for denial in &denied {
                     match denial {
-                        Denial::Age => c.denied_age += 1,
+                        Denial::Age => {
+                            c.denied_age += 1;
+                            c.denied_age_at = Some(now);
+                        }
                         Denial::Keyframe => c.denied_keyframe += 1,
                         Denial::Interval => c.denied_interval += 1,
                         Denial::Budget => c.denied_budget += 1,
@@ -415,6 +418,7 @@ mod tests {
                 highest_seq: 0,
                 total_lost: 0,
                 sender_report: 0,
+                denied_age: 0,
             });
         });
     }

@@ -12,7 +12,7 @@
 //! show up as `TrackLocalEvent::OnRtcpPacket` on the session's track. Before dropping it, it
 //! records what the NACKs and receiver reports say about the link (see `feedback`).
 
-use crate::feedback::{SharedLink, UniqueNacks, record_rtcp};
+use crate::feedback::{self, SharedLink, UniqueNacks, record_rtcp};
 use rtc::{
     interceptor::{Attribute, Interceptor, Packet, StreamInfo, TaggedPacket},
     rtcp::{
@@ -82,6 +82,8 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyframeRequestForwarder {
                 // Not the application's business; the interceptors before this one used it
                 return Ok(());
             }
+            // For the proactive IDR: the browser asked by itself
+            feedback::update(&self.link, |c| c.keyframe_requests += 1);
             msg.message.packet = Packet::Rtcp(requests);
             msg.message.add(Attribute::DeliverToApplication);
         }
@@ -171,6 +173,8 @@ mod tests {
         assert_eq!(packets.len(), 1, "the receiver report is dropped");
         assert!(is_keyframe_request(packets[0].as_ref()));
         assert!(forwarder.poll_read().is_none());
+        let counted = feedback::snapshot(&forwarder.link).keyframe_requests;
+        assert_eq!(counted, 1);
     }
 
     #[test]

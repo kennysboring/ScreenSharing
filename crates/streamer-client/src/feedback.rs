@@ -49,6 +49,8 @@ pub struct ReportSample {
     pub total_lost: i64,
     /// The sender report it echoes (its LSR field, 0 for none)
     pub sender_report: u32,
+    /// Resends refused as too old so far when it came ([`LinkCounters::denied_age`])
+    pub denied_age: u64,
 }
 
 /// The report's cumulative loss, a 24-bit signed count.
@@ -78,6 +80,12 @@ pub struct LinkCounters {
     pub denied_keyframe: u64,
     pub denied_interval: u64,
     pub denied_budget: u64,
+    /// When the latest one was refused as too old
+    pub denied_age_at: Option<Instant>,
+    /// PLIs and FIRs received
+    pub keyframe_requests: u64,
+    /// When the session subscribed to the frames (its second 0)
+    pub subscribed_at: Option<Instant>,
     /// Receiver reports received (a new one shows as a change)
     pub reports: u64,
     /// IDRs that started leaving (a new one shows as a change): the rate controller leaves a
@@ -186,6 +194,7 @@ pub fn record_rtcp(
                     highest_seq: block.last_sequence_number,
                     total_lost: total_lost(block.total_lost),
                     sender_report: block.last_sender_report,
+                    denied_age: c.denied_age,
                 });
             });
         }
@@ -372,6 +381,30 @@ pub fn sample_between(
         received,
         expected,
     }
+}
+
+/// The counters as the proactive IDR's rule reads them (see `proactive_idr`), on the clock that
+/// started at `clock`. `None` before the session subscribed.
+pub fn proactive_totals(
+    c: &LinkCounters,
+    clock: Instant,
+) -> Option<streamer_client::proactive_idr::Totals> {
+    let since = |t: Instant| t.saturating_duration_since(clock);
+    Some(streamer_client::proactive_idr::Totals {
+        started: since(c.subscribed_at?),
+        keyframe_requests: c.keyframe_requests,
+        too_old: c.denied_age,
+        too_old_at: c.denied_age_at.map(since).unwrap_or_default(),
+        report: c
+            .last_report
+            .map(|r| streamer_client::proactive_idr::ReportTotals {
+                at: since(r.at),
+                number: c.reports,
+                highest: r.highest_seq,
+                lost: r.total_lost,
+                too_old: r.denied_age,
+            }),
+    })
 }
 
 /// The packets that got through between reports `a` and `b` (the highest sequence number's
@@ -713,6 +746,9 @@ mod tests {
             denied_keyframe: 3,
             denied_interval: 2,
             denied_budget: 1,
+            denied_age_at: None,
+            keyframe_requests: 0,
+            subscribed_at: None,
             reports: 0,
             keyframes_sent: 0,
             keyframe_bytes_sent: 0,
@@ -732,6 +768,7 @@ mod tests {
             highest_seq: 0,
             total_lost: 0,
             sender_report: 0,
+            denied_age: 0,
         });
         assert!(link_line(&c).contains("| RR loss 1.2%, jitter 4.3 ms, RTT 103 ms | not resent:"));
     }
@@ -791,6 +828,7 @@ mod tests {
             highest_seq,
             total_lost,
             sender_report: 0,
+            denied_age: 0,
         };
         let a = report(t0, 1_000, 10);
         let b = report(t0 + Duration::from_secs(1), 1_300, 25);
@@ -828,6 +866,7 @@ mod tests {
             highest_seq: 0,
             total_lost: 0,
             sender_report: 0,
+            denied_age: 0,
         };
         let before = LinkCounters {
             packets_sent: 1_000,
@@ -872,5 +911,38 @@ mod tests {
         };
         let s = sample_between(&later, &next, Duration::from_secs(11));
         assert_eq!(s.received, Some((236, Duration::from_secs(1))));
+    }
+
+    #[test]
+    fn test_proactive_totals_are_on_the_callers_clock_from_the_subscription() {
+        let clock = Instant::now();
+        let at = |ms| clock + Duration::from_millis(ms);
+        let mut c = LinkCounters {
+            reports: 3,
+            denied_age: 9,
+            denied_age_at: Some(at(7_930)),
+            keyframe_requests: 1,
+            last_report: Some(ReportSample {
+                at: at(7_610),
+                fraction_lost: 0.0,
+                jitter: Duration::ZERO,
+                rtt: None,
+                highest_seq: 70_000,
+                total_lost: 82,
+                sender_report: 0,
+                denied_age: 4,
+            }),
+            ..LinkCounters::default()
+        };
+        assert_eq!(proactive_totals(&c, clock), None, "not subscribed");
+        c.subscribed_at = Some(at(500));
+        let totals = proactive_totals(&c, clock).expect("subscribed");
+        assert_eq!(totals.started, Duration::from_millis(500));
+        assert_eq!(totals.too_old_at, Duration::from_millis(7_930));
+        assert_eq!((totals.too_old, totals.keyframe_requests), (9, 1));
+        let report = totals.report.expect("a report");
+        assert_eq!(report.at, Duration::from_millis(7_610));
+        assert_eq!((report.number, report.too_old), (3, 4));
+        assert_eq!((report.highest, report.lost), (70_000, 82));
     }
 }

@@ -255,6 +255,10 @@ pub struct Tuning {
     /// baseline by more than `rtt_rise_clean` (otherwise as much as it lost): reordering makes
     /// the browser NACK packets that then arrive
     pub nack_needs_corroboration: bool,
+    /// Item 51: an IDR before the browser's PLI when a report loses 10% and resends are refused
+    /// as too old (`proactive_idr`; None: only on a PLI, as before). Not the controller's: the
+    /// serve loop runs it beside it
+    pub proactive_idr: Option<crate::proactive_idr::Rule>,
 }
 
 impl Default for Tuning {
@@ -308,11 +312,21 @@ impl Default for Tuning {
             probe_min: Duration::from_secs(2),
             probe_timeout: Duration::from_secs(5),
             nack_needs_corroboration: true,
+            proactive_idr: Some(crate::proactive_idr::Rule::default()),
         }
     }
 }
 
 impl Tuning {
+    /// As at item 50 (cddcc06): no IDR before the browser's PLI. For the rate simulator's
+    /// comparisons.
+    pub fn item_50() -> Self {
+        Self {
+            proactive_idr: None,
+            ..Self::default()
+        }
+    }
+
     /// The controller as it was at item 42 (bc81132): the capacity memory of item 40 a, every
     /// decrease for congestion recorded, the cap aging out after 60 s, no probe. For the rate
     /// simulator's comparisons.
@@ -328,7 +342,7 @@ impl Tuning {
     pub fn item_44() -> Self {
         Self {
             nack_needs_corroboration: false,
-            ..Self::default()
+            ..Self::item_50()
         }
     }
 }
@@ -1754,22 +1768,27 @@ impl RateController {
     /// took (packets and bytes sent, the keyframes' share, unique packets NACKed, the new
     /// report's RTT, jitter and loss, the packets received since the report before and over
     /// how long) with what the controller makes of it (the NACKed share over its window, the
-    /// RTT and jitter baselines). `key=value` fields, viewers apart by ` | `, `-` for no value:
-    /// the replay reads it back into samples.
-    pub fn signals_line(&self, queue_wait: Duration, samples: &[(u32, Sample)]) -> String {
+    /// RTT and jitter baselines), and when in the session resends were refused as too old and
+    /// reports lost 10% or more ([`Marks`](crate::proactive_idr::Marks)). `key=value` fields,
+    /// viewers apart by ` | `, `-` for no value: the replay reads it back into samples.
+    pub fn signals_line(
+        &self,
+        queue_wait: Duration,
+        samples: &[(u32, Sample, crate::proactive_idr::Marks)],
+    ) -> String {
         let ms = |d: Option<Duration>| {
             d.map_or("-".to_owned(), |d| {
                 format!("{:.1}", d.as_secs_f64() * 1000.0)
             })
         };
         let mut line = format!("rate: signals: wait_ms={}", ms(Some(queue_wait)));
-        for &(id, s) in samples {
-            let viewer = self.viewers.get(&id);
+        for (id, s, marks) in samples {
+            let viewer = self.viewers.get(id);
             let report = |v: Option<Duration>| ms(v.filter(|_| s.new_report));
             line += &format!(
                 " | v={id} sent={} bytes={} kf={} kf_bytes={} asked={} nack_pct={} report={} \
                  rtt_ms={} rtt_base_ms={} jitter_ms={} jitter_base_ms={} loss_pct={} rcv={} \
-                 rcv_ms={} exp={}",
+                 rcv_ms={} exp={} {marks}",
                 s.packets_sent,
                 s.bytes_sent,
                 u8::from(s.keyframe),
@@ -3825,15 +3844,24 @@ mod tests {
         };
         c.observe(1, first);
         c.observe(2, unheard);
-        let line = c.signals_line(382 * MS, &[(1, first), (2, unheard)]);
+        let marks = crate::proactive_idr::Marks {
+            too_old: 12,
+            too_old_span: Some((Duration::from_millis(7_420), Duration::from_millis(7_930))),
+            lossy_reports: vec![(Duration::from_millis(7_610), 0.209)],
+        };
+        let line = c.signals_line(
+            382 * MS,
+            &[(1, first, marks), (2, unheard, Default::default())],
+        );
         assert_eq!(
             line,
             "rate: signals: wait_ms=382.0 | v=1 sent=250 bytes=300000 kf=1 kf_bytes=87000 \
              asked=7 nack_pct=2.80 report=1 rtt_ms=100.4 rtt_base_ms=100.4 jitter_ms=5.3 \
-             jitter_base_ms=- loss_pct=1.25 rcv=240 rcv_ms=1000.0 exp=243 | v=2 sent=156 \
+             jitter_base_ms=- loss_pct=1.25 rcv=240 rcv_ms=1000.0 exp=243 too_old=12 \
+             too_old_s=7.42-7.93 lossy_rr_s=7.61:20.9% | v=2 sent=156 \
              bytes=187500 kf=0 kf_bytes=0 \
              asked=0 nack_pct=0.00 report=0 rtt_ms=- rtt_base_ms=- jitter_ms=- \
-             jitter_base_ms=- loss_pct=- rcv=- rcv_ms=- exp=-"
+             jitter_base_ms=- loss_pct=- rcv=- rcv_ms=- exp=- too_old=0 too_old_s=- lossy_rr_s=-"
         );
         let (wait, viewers) = parse_signals_line(&line).expect("reads");
         assert_eq!(wait, 382 * MS);
