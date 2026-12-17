@@ -18,8 +18,18 @@
 //! - uncertain: nothing has come for 3 s; the rate cannot climb;
 //! - unmeasured: no report with an RTT yet; the rate cannot climb (E2, 2026-12-15, climbed at
 //!   1.8 s with none, and its first RTT came at 346 ms);
-//! - clean: NACKs under 2% and RTT under baseline + 50 ms;
+//! - clean: NACKs under 2% and the latest RTT under baseline + 30 ms, or over 3 s old;
 //! - otherwise neither, and the rate holds.
+//!
+//! An RTT 30 ms or more over its baseline stops the climb until a report brings a lower one, for 3
+//! s at most: a report without an RTT (about one in ten: it echoes the same sender report as the
+//! one before) says nothing, and does not make the link clean. Until 2026-12-17 the climb stopped
+//! only at 50 ms over (100 within 3 s of a keyframe): in the rate simulator E2 seed 1 climbed at 47
+//! ms over, then once more at a report without an RTT, with the link's buffer full. 200 seeds: the
+//! drop on E2 0.52 -> 0.43% and on A 0.54 -> 0.47% in the mean, the raises into a full buffer 0.09
+//! -> 0.06 and 0.29 -> 0.17 a run; the cost is I1's climb, whose jitter alone passes 30 ms (the
+//! ceiling at 13.0 -> 15.5 s at the 90th percentile; F 12.9 -> 13.5, C the same). What it cannot see: a link whose
+//! reports bring no RTT at all while the buffer fills (E2 seed 10: none from 3.9 to 6.9 s).
 //!
 //! One report, one decrease: once a report's delay has lowered the target it counts no more
 //! (the same report seen at the next tick, or a report echoing the same sender report, whose
@@ -165,8 +175,13 @@ pub struct Tuning {
     pub rtt_rise_congested: Duration,
     /// ...and so is a rise this large from the previous report's RTT
     pub rtt_step_congested: Duration,
-    /// Under this far over the baseline the RTT is clean (the target may climb)
+    /// Under this far over the baseline the RTT is clean (the keyframes' boost, the NACKs'
+    /// corroboration, a probe's failure; the climb too without `rtt_unclean_for`)
     pub rtt_rise_clean: Duration,
+    /// An RTT over its baseline by `rtt_quiet` or more holds the climb this long, or until a report
+    /// brings another RTT (None: only by `rtt_rise_clean`, until another RTT, and not after a
+    /// keyframe's burst; as at item 52)
+    pub rtt_unclean_for: Option<Duration>,
     /// The baseline is the lowest RTT of the reports over this window
     pub rtt_baseline_window: Duration,
     /// Jitter congested at `jitter_factor` times the baseline and `jitter_rise` over it
@@ -274,6 +289,7 @@ impl Default for Tuning {
             rtt_rise_congested: Duration::from_millis(100),
             rtt_step_congested: Duration::from_millis(80),
             rtt_rise_clean: Duration::from_millis(50),
+            rtt_unclean_for: Some(Duration::from_secs(3)),
             rtt_baseline_window: Duration::from_secs(30),
             jitter_factor: 4.0,
             jitter_rise: Duration::from_millis(15),
@@ -318,10 +334,11 @@ impl Default for Tuning {
 }
 
 impl Tuning {
-    /// As at item 52 (49082ba): the IDR before the browser's PLI only at a loss of 10%. For the
-    /// rate simulator's comparisons.
+    /// As at item 52 (49082ba): the IDR before the browser's PLI only at a loss of 10%, the climb
+    /// stopped only by an RTT 50 ms over its baseline. For the rate simulator's comparisons.
     pub fn item_52() -> Self {
         Self {
+            rtt_unclean_for: None,
             proactive_idr: Some(crate::proactive_idr::Rule {
                 loss: 0.10,
                 ..crate::proactive_idr::Rule::default()
@@ -512,8 +529,10 @@ struct Viewer {
     intervals: VecDeque<Duration>,
     /// The last report or NACK (the first sample counts as one: the viewer just joined)
     last_feedback: Duration,
-    /// The latest report's values, for the clean check between reports
+    /// The latest report's values, for the clean check between reports (the RTT: the latest one
+    /// that a report brought, and when)
     last_rtt: Option<Duration>,
+    last_rtt_at: Duration,
     last_jitter: Option<Duration>,
     last_report_loss: Option<f64>,
     /// The reports of the last 10 s: when, their RTT, the NACKed share then
@@ -549,6 +568,7 @@ impl Viewer {
             intervals: VecDeque::new(),
             last_feedback: joined,
             last_rtt: None,
+            last_rtt_at: Duration::ZERO,
             last_jitter: None,
             last_report_loss: None,
             reports: VecDeque::new(),
@@ -650,6 +670,7 @@ impl Viewer {
             };
             if sample.rtt.is_some() {
                 self.last_rtt = sample.rtt;
+                self.last_rtt_at = sample.at;
             }
             self.last_jitter = sample.jitter;
             self.last_report_loss = sample.report_loss;
@@ -867,6 +888,19 @@ impl Viewer {
         })
     }
 
+    /// Whether the latest RTT lets the target climb at `now` ([`Tuning::rtt_unclean_for`]).
+    fn rtt_lets_climb(&self, now: Duration, tuning: &Tuning) -> bool {
+        match tuning.rtt_unclean_for {
+            Some(kept) => {
+                now.saturating_sub(self.last_rtt_at) > kept
+                    || self
+                        .rtt_over_base()
+                        .is_none_or(|over| over < tuning.rtt_quiet)
+            }
+            None => self.rtt_is_clean(tuning),
+        }
+    }
+
     fn condition(&self, now: Duration, tuning: &Tuning) -> (Condition, Option<Signal>) {
         let silent = now.saturating_sub(self.last_feedback);
         // Silent: no climbing; once, a decrease; the last report's signals are stale (acting on
@@ -902,7 +936,7 @@ impl Viewer {
 
         // Clean on the NACKs and the RTT; the jitter alone never stops a climb
         let rtt = self.last_rtt.zip(self.rtt_base.min());
-        match rtt.filter(|_| !self.rtt_is_clean(tuning)) {
+        match rtt.filter(|_| !self.rtt_lets_climb(now, tuning)) {
             _ if nacks >= tuning.nack_clean => (Condition::Neither, Some(Signal::Nacks(nacks))),
             Some((now, baseline)) => (Condition::Neither, Some(Signal::Rtt { now, baseline })),
             // No RTT yet: nothing says the link has room (E2, 2026-12-15, climbed at 1.8 s
@@ -1025,7 +1059,7 @@ pub enum HoldReason {
     /// never under 1 Mbit/s nor the floor
     ClimbCap { cap_bps: f64, peak_bps: Option<f64> },
     /// The worst viewer is neither congested nor clean, because of this signal: NACKs between
-    /// the clean and congested shares, or the RTT 50 ms or more over its baseline
+    /// the clean and congested shares, or the RTT 30 ms or more over its baseline
     NotClean { viewer: u32, signal: Signal },
     /// A decrease was due, but the last one was under 2 s ago
     WaitingAfterDecrease,
@@ -2160,6 +2194,79 @@ mod tests {
         // The first RTT, clean: it climbs
         let d = run(&mut c, 3, [at_rate(1_500_000)]);
         assert_eq!(d[0].action, Action::Increase);
+    }
+
+    /// Whether each second of `samples` raised the target, after 2 s at a 100 ms RTT.
+    fn raises(tuning: Tuning, samples: &[Sample]) -> Vec<bool> {
+        let mut c = RateController::new(FLOOR_1080P30_BPS, 4_000_000, tuning);
+        run(&mut c, 0, [sample(0); 2]);
+        let decisions = run(&mut c, 2, samples.iter().copied());
+        decisions
+            .iter()
+            .map(|d| d.action == Action::Increase)
+            .collect()
+    }
+
+    /// A clean second whose report brings this RTT, or none.
+    fn report(rtt_ms: Option<u64>) -> Sample {
+        Sample {
+            rtt: rtt_ms.map(|ms| ms as u32 * MS),
+            ..sample(0)
+        }
+    }
+
+    #[test]
+    fn test_an_rtt_30_ms_over_holds_the_climb_through_reports_without_one() {
+        // E2 seed 1 in the rate simulator: 47 ms over, then a report without an RTT
+        let seen = [Some(147), None, None, Some(105), None].map(report);
+        assert_eq!(
+            raises(Tuning::default(), &seen),
+            [false, false, false, true, true]
+        );
+        assert_eq!(raises(Tuning::item_52(), &seen), [true; 5], "item 52");
+        let edge = [Some(129), Some(130)].map(report);
+        assert_eq!(raises(Tuning::default(), &edge), [true, false]);
+        // A second without any report says nothing either
+        let quiet = Sample {
+            new_report: false,
+            packets_asked: 1,
+            ..report(None)
+        };
+        let seen = [report(Some(147)), quiet, report(Some(100))];
+        assert_eq!(raises(Tuning::default(), &seen), [false, false, true]);
+    }
+
+    #[test]
+    fn test_an_unclean_rtt_is_forgotten_after_3_s_without_another() {
+        for over in [140, 190] {
+            let seen = [Some(over), None, None, None, None, None].map(report);
+            assert_eq!(
+                raises(Tuning::default(), &seen),
+                [false, false, false, false, true, true],
+                "{over} ms"
+            );
+        }
+        // Each one starts the 3 s again
+        let seen = [Some(140), None, None, Some(140), None, None, None, None].map(report);
+        let last = raises(Tuning::default(), &seen);
+        assert_eq!(last.iter().position(|&r| r), Some(7), "{last:?}");
+    }
+
+    #[test]
+    fn test_an_unclean_rtt_kept_lowers_nothing_by_itself() {
+        // The report that shows a congestion costs one decrease; the ones after it, without an
+        // RTT, none (the hold after the decrease is 2 s)
+        let mut c = plain_at(3_000_000);
+        run(&mut c, 0, [sample(0); 2]);
+        let seen = [Some(250), None, None, None].map(report);
+        let decisions = run(&mut c, 2, seen);
+        let lowered = |d: &Decision| matches!(d.action, Action::Decrease { .. });
+        assert!(lowered(&decisions[0]), "{decisions:?}");
+        assert!(!decisions[1..].iter().any(lowered), "{decisions:?}");
+        assert!(
+            decisions[1..].iter().all(|d| d.action == Action::Hold),
+            "{decisions:?}"
+        );
     }
 
     #[test]

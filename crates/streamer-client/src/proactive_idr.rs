@@ -18,13 +18,13 @@
 //!
 //! The loss was 10% at item 51. A netem run of E2 (2026-12-17, 12:58) lost 8.65% in the one
 //! report, with 36 resends refused before it, and froze for 4.0 s until the PLI. In the simulator
-//! (200 seeds, `rate-sim --loss-threshold`) 10, 7 and 5% give E2's first stall 1.5, 1.5 and 1.0 s
-//! in the median (3.5 without the rule), 3.5, 2.5 and 2.5 s at the 90th percentile (4.0), and
-//! none ever asks on a link with room (C, G, I1, J, F, I2).
+//! (200 seeds, `rate-sim --loss-threshold`) 10, 7 and 5% give E2's first stall 3.5, 3.5 and 2.5 s
+//! at the 90th percentile (4.0 without the rule), 1.0 in the median each, and none ever asks on a
+//! link with room (C, G, I1, J, F, I2).
 //!
 //! The IDR may lose packets in the link's buffer, which the sessions' queue does not show, and
 //! only another one or the PLI mends that. The rule cannot tell a broken picture from one a
-//! periodic IDR just mended: 38 of 140 triggers on E2 were for nothing (22 of 114 at 10%). On a
+//! periodic IDR just mended: 35 of 127 triggers on E2 were for nothing (17 of 96 at 10%). On a
 //! link under the floor's rate (E) it triggers every 5-6 s and helps nothing: drop 35.7 -> 36.8%.
 //!
 //! The encoder is shared, so the pending IDR and the 5 s are too; the evidence is each viewer's.

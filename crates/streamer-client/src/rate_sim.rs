@@ -165,10 +165,11 @@
 //!   drops gives 1.8%, 1.3 s after 2.2%; this one decreases 1.4 s after the first drop (a report
 //!   every 0.5-1.5 s, a tick every 1 s). The netem run: 1.3 s, ~3 s over 80%.
 //! - H, 1% dropped: 3 of 20 (1.0-1.5%): the same late decrease (1 of 20 without item 51's IDR).
-//! - A, the queue: seed 4 (2.6%); 1% dropped: seeds 3 and 7 (1.05 and 1.26%; without item 51's
-//!   IDR only 7, 1.07).
-//! - E2, 1% dropped: seeds 1 and 10 (1.97%, 1.87 without it): the first overflow. Recorded, never
-//!   received: 0-0.61%; here 0-1.5, mean 0.40.
+//! - A, the queue: seed 4 (2.6%); 1% dropped: seed 7 (1.26%, 1.07 without item 51's IDR).
+//! - E2, 1% dropped: seeds 1 and 10 (1.21 and 1.97%): the first overflow. At seed 1 the target
+//!   climbed with the RTT 47 ms over its baseline, and again at a report without one (1.97% then;
+//!   `Tuning::rtt_unclean_for`); at seed 10 no report brings an RTT for 4 s, and it still climbs.
+//!   Recorded, never received: 0-0.61%.
 //! - J, stalls over 7490a6f's + 1 s: seed 10 (2.0 s). The streamer's resend budget, neither the
 //!   controller nor the model: the first IDR loses packets in a burst, and 15% of 1.5 Mbit/s with
 //!   100 ms of depth resends two at a time.
@@ -3206,8 +3207,7 @@ mod tests {
     /// in 15 s; H back to 3.5 Mbit/s within 60 s of the link's return; J never at the floor
     /// 20 s after a decrease. Not met, reported and not judged here: H's queue when the link falls
     /// from 6 to 2.5 Mbit/s (it fills before a report can show it); A seed 4's queue, 2.6%; the
-    /// drop of E2 seed 1, 1.97% (1.87 without the IDR before the PLI), and of A seed 3, 1.05% (0.83
-    /// with that IDR only from a loss of 10% on): see the module doc.
+    /// drop of E2 seed 1, 1.21% (1.97% at item 52): see the module doc.
     /// Kept from item 40: C at the ceiling by 14 s with no decrease, H's overflow under 3 s.
     #[test]
     fn test_item_44_criteria_hold_with_this_controller() {
@@ -3221,7 +3221,7 @@ mod tests {
                 if name != "H" && (name, seed) != ("A", 4) {
                     assert!(s.queue_over_80_after_20 <= after_20 / 50, "{s:?}");
                 }
-                if ![("E2", 1), ("A", 3)].contains(&(name, seed)) {
+                if (name, seed) != ("E2", 1) {
                     assert!(s.dropped_share < 0.01, "{s:?}");
                 }
                 assert!(s.stall_time <= frozen + S, "{s:?}\n{frozen:?}");

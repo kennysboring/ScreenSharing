@@ -18,6 +18,7 @@
 //! asked for with what the browser was at, and A with and without it.
 //! `--loss-threshold` sweeps that rule's loss (5, 7 and 10%) over 200 seeds of every scenario.
 //! `--resend-hold` evaluates holding a NACK's answer (item 48).
+//! `--model-before-52`, with any of these, is the model without item 52's corrections.
 //! `--ideal-ticks` puts the controller's ticks exactly 1 s apart (items 39-40); by default
 //! they are 20 ms early or late at most, as the serve loop's are on average. `--j-bad X`
 //! runs J with X (0..1) lost in the Gilbert-Elliott bad state instead of 0.7. With more than
@@ -56,6 +57,11 @@ fn main() {
         }
     } else {
         Model::default()
+    };
+    let model = if args.iter().any(|a| a == "--model-before-52") {
+        model.before_item_52()
+    } else {
+        model
     };
     // Item 46's start, for `--trace`: `--grace S` (a session counts in the backpressure for its
     // first S seconds without a report), `--first-exempt` (the first IDR starts no 1 s gap)
@@ -204,8 +210,8 @@ fn main() {
     print_worse(&rows);
 }
 
-/// Which controller: this build's without the IDR before the PLI (item 50), as it was at item 52
-/// (the IDR only at a loss of 10%), or now.
+/// Which controller: this build's without the IDR before the PLI, as at item 50, as at item 52
+/// (the IDR only at a loss of 10%, the climb stopped only by an RTT 50 ms over), or now.
 #[derive(Debug, Clone, Copy)]
 enum Ctl {
     Without,
