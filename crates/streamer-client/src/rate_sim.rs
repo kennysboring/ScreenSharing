@@ -92,6 +92,20 @@
 //! Known gap: A's picture is milder here (13-19 fps, 2-6 PLI/min, 10-23 s of stalls; recorded
 //! 11.8, 10.4 and 26): the real browser lost more packets for good (5.7% of the packets NACKed
 //! against 2.6% here with seed 1) and asked ~25 times for each, where this one asks 5-6.
+//!
+//! The start (item 46), against the netem runs of 2026-12-17 (0dc4d80, C A E2 H I1 J G): the
+//! first encode takes ~100 ms (recorded: the first IDR 107-109 ms after the join, the later
+//! ones 6-30 ms), with nothing else encoded meanwhile; the browser drops an IDR slice that
+//! comes before any SPS and PPS and asks for a keyframe (libwebrtc's H264SpsPpsTracker: one
+//! PLI for the burst), and while it has shown no keyframe it asks again every 200 ms
+//! (`max_wait_for_keyframe`) unless keyframe packets are arriving. With the start as at item
+//! 45 (`Model::item_45_start`), seeds 1-10: the session drops until the next SPS at 0.94-1.06
+//! s after waits of 426-481 ms in every scenario (recorded 1.0-1.1 s, 422-448 ms); on I1 the
+//! reordering brings IDR slices before the SPS and PPS, the browser asks at 0.18-0.19 s and
+//! the IDR comes 814-876 ms later, held by the 1 s between forced IDRs counted from the first
+//! one (recorded 0.19 s, +844 ms, 4 PLIs, the first picture at ~1.35 s; here 1.22-1.29 s).
+//! Not reproduced: G's 1.0 s freeze right after the drop (the browser received frames 16 to 23
+//! and decoded none for ~0.73 s); here the drop costs a freeze of 0.2-0.4 s.
 
 use crate::rate_adapt::{
     Action, FLOOR_1080P30_BPS, ProbeEvent, RateApplier, RateController, Sample, Tuning,
@@ -137,6 +151,21 @@ pub struct Model {
     pub idr_spread: f64,
     /// From the poll to the NALs published
     pub encode_time: Duration,
+    /// A session counts in the backpressure from its start for this long without a receiver
+    /// report (`pressure::JOIN_GRACE`, 5 s; zero: only once a report came, as before item 46)
+    pub pressure_grace: Duration,
+    /// The first IDR does not start the 1 s between forced ones
+    /// (`IdrScheduler::with_first_idr_exempt`, as the streamer since item 46; false: before)
+    pub first_idr_exempt: bool,
+    /// A PLI this soon after the session started is held as a join's request (300 ms), not a
+    /// PLI's (1 s); zero: never. An item 46 candidate, not in the streamer
+    pub early_pli_as_join: Duration,
+    /// No keyframe boost before the first RTT came. An item 46 candidate, not in the streamer
+    pub no_boost_before_rtt: bool,
+    /// The same for the first frame (the netem runs of 2026-12-17: the first IDR 107-109 ms
+    /// after the join request, every later one ~6-11 ms); the encoder takes nothing else
+    /// meanwhile (the capture thread waits for it)
+    pub first_encode_time: Duration,
     /// Periodic IDR (frames) and the least time between forced ones
     pub gop_frames: u32,
     pub min_forced_idr: Duration,
@@ -150,6 +179,8 @@ pub struct Model {
     pub nack_process: Duration,
     /// No frame to show for this long: a PLI (again this long after it)
     pub pli_after: Duration,
+    /// The same before the first keyframe was shown (libwebrtc's `max_wait_for_keyframe`)
+    pub pli_after_no_keyframe: Duration,
     /// ...unless a keyframe packet came this recently
     pub keyframe_arriving: Duration,
     /// The receiver report interval (each one 0.5-1.5 times it)
@@ -163,6 +194,19 @@ pub struct Model {
     pub tick_jitter: Duration,
     /// The serve loop's wakeup for a change the applier held back: this late at most
     pub wake_lateness: Duration,
+}
+
+impl Model {
+    /// The streamer's start as at item 45 (0dc4d80): a session counts in the backpressure only
+    /// once a receiver report came, and the first IDR starts the 1 s between forced ones. The
+    /// world around it (the browser, the first encode) as now.
+    pub fn item_45_start(self) -> Self {
+        Self {
+            pressure_grace: Duration::ZERO,
+            first_idr_exempt: false,
+            ..self
+        }
+    }
 }
 
 impl Default for Model {
@@ -181,6 +225,11 @@ impl Default for Model {
             idr_bytes: 87_000.0,
             idr_spread: 0.1,
             encode_time: 11 * MS,
+            first_encode_time: 100 * MS,
+            pressure_grace: Duration::from_secs(5),
+            first_idr_exempt: true,
+            early_pli_as_join: Duration::ZERO,
+            no_boost_before_rtt: false,
             gop_frames: 120,
             min_forced_idr: Duration::from_secs(1),
             channel_capacity: 30,
@@ -189,6 +238,7 @@ impl Default for Model {
             nack_retries: 10,
             nack_process: 20 * MS,
             pli_after: Duration::from_secs(3),
+            pli_after_no_keyframe: 200 * MS,
             keyframe_arriving: 200 * MS,
             rr_interval: Duration::from_secs(1),
             sr_interval: Duration::from_secs(1),
@@ -288,7 +338,7 @@ impl Scenario {
     /// The netem scenarios: A (3 Mbit/s, 1% loss), E2 (2.5), C (100), F (6), H (6, 2.5 from
     /// 30 s, 6 from 60 s, 120 s in all: 60 s to recover), E (1.5); with no rate limit, I1
     /// (delay 50 ms ± 20 ms, reordering), I2 (slots 20 ms ± 10 ms apart, in order), J (gemodel
-    /// 1% 30% 70% 0.1%).
+    /// 1% 30% 70% 0.1%), G (1% loss).
     pub fn all() -> Vec<Scenario> {
         vec![
             Self::fixed("A", 3_000_000, 0.01),
@@ -317,6 +367,7 @@ impl Scenario {
                 Loss::None,
             ),
             Self::j(0.7),
+            Self::unlimited("G", Delay::Fixed, Loss::Random(0.01)),
         ]
     }
 
@@ -684,6 +735,8 @@ struct Rtp {
     keyframe: bool,
     /// The first packet of a keyframe's unit (the SPS)
     starts_keyframe: bool,
+    /// The NAL it carries (a part of)
+    nal: NalKind,
     resend: bool,
 }
 
@@ -935,6 +988,19 @@ pub struct Outcome {
     /// (reordered, not lost: the resend was of no use)
     pub resent_bytes: u64,
     pub useless_resent_bytes: u64,
+    /// The session dropping frames until the next SPS (`video::forward_frames_paced`): when,
+    /// and how long the NAL had waited (zero: the channel overflowed)
+    pub fell_behind: Vec<(Duration, Duration)>,
+    /// When the browser first showed a picture
+    pub first_picture: Option<Duration>,
+    /// The longest time between two pictures shown, the first after the first picture and
+    /// before 3 s
+    pub startup_freeze: Duration,
+    /// Each requested IDR: when the first request it served came, when it was encoded
+    pub idr_waits: Vec<(Duration, Duration)>,
+    /// When the browser dropped a packet of an IDR for want of an SPS and a PPS (and asked
+    /// for a keyframe)
+    pub idr_packets_without_sps: Vec<Duration>,
 }
 
 /// The run: the streamer's parts, the link and the browser, on one event queue.
@@ -1022,8 +1088,18 @@ struct Sim<'a> {
     resent: HashMap<u64, (u64, u64)>,
     originals_arrived: std::collections::HashSet<u64>,
 
+    /// The first IDR request not served yet
+    idr_requested: Option<Duration>,
+    /// The encoder is inside an encode until then
+    encoder_busy_until: Option<Duration>,
+    /// A report with an RTT reached the streamer
+    rtt_seen: bool,
+
     // The browser
     newest: Option<u64>,
+    /// An SPS and a PPS came (libwebrtc's `H264SpsPpsTracker` keeps them by id)
+    seen_sps: bool,
+    seen_pps: bool,
     received: std::collections::HashSet<u64>,
     nacks: BTreeMap<u64, NackEntry>,
     /// How far behind the newest the latest packets out of order came
@@ -1073,12 +1149,22 @@ impl<'a> Sim<'a> {
         seed: u64,
     ) -> Self {
         let start_bps = control.start_bps();
+        // The serve loop's start: keyframes at the boost if the controller allows it already
+        let start_boost = control.keyframe_boost() && !model.no_boost_before_rtt;
         let pacing = Pacing::for_stream(start_bps, model.fps, pacer_factor);
-        let mut pacer = FramePacer::new(
-            model.fps,
-            KEEPALIVE,
-            IdrScheduler::new(model.gop_frames, model.min_forced_idr),
-        );
+        let pacing = if start_boost {
+            pacing
+        } else {
+            pacing.without_keyframe_boost()
+        };
+        let mut pacer = FramePacer::new(model.fps, KEEPALIVE, {
+            let idrs = IdrScheduler::new(model.gop_frames, model.min_forced_idr);
+            if model.first_idr_exempt {
+                idrs.with_first_idr_exempt()
+            } else {
+                idrs
+            }
+        });
         pacer.set_receivers(true);
         pacer.request_keyframe_for(IdrReason::Join, Duration::ZERO);
         Sim {
@@ -1105,7 +1191,7 @@ impl<'a> Sim<'a> {
             encoded_second: 0,
             pacing,
             pacing_version: 0,
-            keyframe_boost: true,
+            keyframe_boost: start_boost,
             bucket: TokenBucket::new(pacing),
             bucket_version: 0,
             channel: VecDeque::new(),
@@ -1145,7 +1231,12 @@ impl<'a> Sim<'a> {
             idr_units_hit: std::collections::HashSet::new(),
             resent: HashMap::new(),
             originals_arrived: std::collections::HashSet::new(),
+            idr_requested: None,
+            encoder_busy_until: None,
+            rtt_seen: false,
             newest: None,
+            seen_sps: false,
+            seen_pps: false,
             received: std::collections::HashSet::new(),
             nacks: BTreeMap::new(),
             reordered: VecDeque::new(),
@@ -1190,6 +1281,11 @@ impl<'a> Sim<'a> {
                 packets_never_received: 0,
                 resent_bytes: 0,
                 useless_resent_bytes: 0,
+                fell_behind: Vec::new(),
+                first_picture: None,
+                startup_freeze: Duration::ZERO,
+                idr_waits: Vec::new(),
+                idr_packets_without_sps: Vec::new(),
             },
             sec_sent: 0,
             sec_delivered: 0,
@@ -1330,7 +1426,8 @@ impl<'a> Sim<'a> {
     fn pressure_wait(&self) -> Duration {
         let healthy = self
             .last_report_at
-            .is_some_and(|at| self.now.saturating_sub(at) < HEALTH_WINDOW);
+            .is_some_and(|at| self.now.saturating_sub(at) < HEALTH_WINDOW)
+            || self.now < self.model.pressure_grace;
         if healthy && self.busy {
             self.now.saturating_sub(self.current_published)
         } else {
@@ -1340,6 +1437,14 @@ impl<'a> Sim<'a> {
 
     fn encoder_poll(&mut self) {
         let t = self.now;
+        // The capture thread is inside the encode: nothing is polled until it returns
+        if let Some(busy) = self.encoder_busy_until.filter(|&busy| t < busy) {
+            if self.wake_at.is_none_or(|at| at < busy) {
+                self.wake_at = Some(busy);
+                self.push(busy, Ev::Wake(busy));
+            }
+            return;
+        }
         if let Some(encode) = self.pacer.poll_under(t, self.pressure_wait()) {
             self.produce(encode.idr, encode.pts);
         }
@@ -1359,6 +1464,9 @@ impl<'a> Sim<'a> {
         self.encoded_second += 1;
         let nals: Vec<(NalKind, usize)> = if idr {
             self.out.idrs += 1;
+            if let Some(at) = self.idr_requested.take() {
+                self.out.idr_waits.push((at, self.now));
+            }
             let bytes = m.idr_bytes * self.rng_size.around_one(m.idr_spread);
             vec![
                 (NalKind::Sps, 20),
@@ -1374,7 +1482,13 @@ impl<'a> Sim<'a> {
             .iter()
             .map(|&(_, bytes)| payload_sizes(bytes).len() as u32)
             .sum();
-        let published = self.now + m.encode_time;
+        let encode_time = if self.next_unit == 1 {
+            m.first_encode_time
+        } else {
+            m.encode_time
+        };
+        let published = self.now + encode_time;
+        self.encoder_busy_until = Some(published);
         let nals = nals
             .into_iter()
             .map(|(kind, bytes)| Nal {
@@ -1390,6 +1504,7 @@ impl<'a> Sim<'a> {
     }
 
     fn request_keyframe(&mut self, reason: IdrReason) {
+        self.idr_requested.get_or_insert(self.now);
         self.pacer.request_keyframe_for(reason, self.now);
         self.encoder_poll();
     }
@@ -1422,6 +1537,7 @@ impl<'a> Sim<'a> {
         while !self.busy {
             if std::mem::take(&mut self.lagged) {
                 self.gate_open = false;
+                self.out.fell_behind.push((t, Duration::ZERO));
                 self.fell_behind();
             }
             let Some(nal) = self.channel.pop_front() else {
@@ -1445,6 +1561,7 @@ impl<'a> Sim<'a> {
             let limit = queue_limit(Some(self.pacing), self.last_keyframe_bytes);
             if self.gate_open && !nal.kind.keyframe() && waited > limit {
                 self.gate_open = false;
+                self.out.fell_behind.push((t, waited));
                 self.fell_behind();
                 continue;
             }
@@ -1479,6 +1596,7 @@ impl<'a> Sim<'a> {
                 pts: nal.pts,
                 keyframe: nal.kind.keyframe(),
                 starts_keyframe: nal.kind == NalKind::Sps && i == 0,
+                nal: nal.kind,
                 resend: false,
             };
             self.next_seq += 1;
@@ -1608,7 +1726,11 @@ impl<'a> Sim<'a> {
                 }
                 self.answer(&seqs);
             }
-            Feedback::Pli => self.request_keyframe(IdrReason::Viewer),
+            Feedback::Pli => self.request_keyframe(if self.now < self.model.early_pli_as_join {
+                IdrReason::Join
+            } else {
+                IdrReason::Viewer
+            }),
             Feedback::Report(report) => {
                 // `feedback::record_rtcp`: a report echoing the same sender report as the one
                 // before carries no new RTT
@@ -1632,6 +1754,7 @@ impl<'a> Sim<'a> {
                 self.last_report_at = Some(t);
                 if let Some(rtt) = rtt {
                     self.out.rtts.push((t, rtt));
+                    self.rtt_seen = true;
                 }
             }
         }
@@ -1832,6 +1955,30 @@ impl<'a> Sim<'a> {
         if !fresh {
             return;
         }
+        // libwebrtc's H264SpsPpsTracker: an IDR slice with no SPS and PPS known yet is dropped
+        // and a keyframe asked for at once (`kRequestKeyframe`). The NACK module already counted
+        // the packet as received, so it is never asked for again and the IDR never completes.
+        // Only the first IDR can meet this: the SPS and PPS are kept, and every IDR uses the
+        // same ids. Reordering (I1) can bring a slice before them.
+        match rtp.nal {
+            NalKind::Sps => self.seen_sps = true,
+            NalKind::Pps => self.seen_pps = true,
+            NalKind::Idr if !(self.seen_sps && self.seen_pps) => {
+                self.out.idr_packets_without_sps.push(t);
+                // One PLI for the burst (I1 of 2026-12-17: pliCount 1 at 0.35 s, the next ones
+                // ~200-250 ms apart: the keyframe wait below)
+                if self
+                    .last_pli
+                    .is_none_or(|at| t.saturating_sub(at) >= self.model.pli_after_no_keyframe)
+                {
+                    self.last_pli = Some(t);
+                    self.out.plis += 1;
+                    self.send_back(Feedback::Pli);
+                }
+                return;
+            }
+            _ => {}
+        }
         let unit = self.units.entry(rtp.unit).or_insert(Unit {
             total: rtp.unit_packets,
             got: 0,
@@ -1866,7 +2013,11 @@ impl<'a> Sim<'a> {
             }
             self.units = self.units.split_off(&(n + 1));
             self.next_decode = Some(n + 1);
+            if let Some(previous) = self.last_decoded.filter(|&at| at < Duration::from_secs(3)) {
+                self.out.startup_freeze = self.out.startup_freeze.max(self.now - previous);
+            }
             self.last_decoded = Some(self.now);
+            self.out.first_picture.get_or_insert(self.now);
             self.out.frames_decoded += 1;
             self.sec_decoded += 1;
             // libwebrtc's ClearUpTo: nothing before a frame shown is asked for again
@@ -1971,7 +2122,13 @@ impl<'a> Sim<'a> {
         let arriving = self
             .last_keyframe_packet
             .is_some_and(|k| t.saturating_sub(k) < m.keyframe_arriving);
-        if t.saturating_sub(since) >= m.pli_after && !arriving {
+        // Before the first keyframe shown, 200 ms (once a packet came: an active stream)
+        let after = if self.out.idrs_shown == 0 {
+            m.pli_after_no_keyframe
+        } else {
+            m.pli_after
+        };
+        if self.newest.is_some() && t.saturating_sub(since) >= after && !arriving {
             self.last_pli = Some(t);
             self.out.plis += 1;
             self.send_back(Feedback::Pli);
@@ -2047,6 +2204,7 @@ impl<'a> Sim<'a> {
     /// A rate change (from a tick or a wakeup) and the keyframe boost: the encoder's target
     /// and the session's pacing follow.
     fn applied(&mut self, change: Option<u32>, boost: bool) {
+        let boost = boost && (self.rtt_seen || !self.model.no_boost_before_rtt);
         if let Some(bps) = change {
             self.out.changes.push((self.now, self.target_bps, bps));
             self.target_bps = bps;
@@ -2147,6 +2305,14 @@ pub struct Summary {
     /// Resent, and resent for nothing (the original arrived), bit/s over the run
     pub resent_bps: f64,
     pub useless_resent_bps: f64,
+    /// Item 46: the session's drop-until-SPS episodes in the first 5 s; the longest stall
+    /// starting in the first 3 s (analyze.py's 0.5 s samples, any length); when the first
+    /// picture showed
+    pub drops_until_sps_first_5: usize,
+    pub startup_stall: Duration,
+    pub first_picture: Option<Duration>,
+    /// The longest freeze after the first picture, starting before 3 s (frame to frame)
+    pub startup_freeze: Duration,
 }
 
 impl Outcome {
@@ -2208,6 +2374,12 @@ impl Outcome {
         if let (Some(from), Some(&(end, _))) = (since, self.decoded_windows.last()) {
             stalls.push((from, end - from));
         }
+        let startup_stall = stalls
+            .iter()
+            .filter(|&&(from, _)| from < Duration::from_secs(3))
+            .map(|&(_, l)| l)
+            .max()
+            .unwrap_or_default();
         let long: Vec<(Duration, Duration)> = stalls
             .into_iter()
             .filter(|&(_, l)| l >= Duration::from_millis(900))
@@ -2362,6 +2534,14 @@ impl Outcome {
                     .map_or(self.duration, |s| s.at)
                     .saturating_sub(first)
             }),
+            drops_until_sps_first_5: self
+                .fell_behind
+                .iter()
+                .filter(|&&(at, _)| at < Duration::from_secs(5))
+                .count(),
+            startup_stall,
+            first_picture: self.first_picture,
+            startup_freeze: self.startup_freeze,
             resent_bps: self.resent_bytes as f64 * 8.0 / self.duration.as_secs_f64(),
             useless_resent_bps: self.useless_resent_bytes as f64 * 8.0
                 / self.duration.as_secs_f64(),
@@ -2441,6 +2621,78 @@ mod tests {
         run(scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
     }
 
+    /// This build's controller with the start as at item 45.
+    fn item_45_start(scenario: &Scenario, seed: u64) -> Outcome {
+        let model = Model::default().item_45_start();
+        let mut control = Current::new(model.ceiling_bps, Tuning::default());
+        run(scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
+    }
+
+    /// Item 46 b, the calibration: the start as at item 45 drops until the SPS at ~1.0-1.1 s
+    /// in every scenario (the netem runs of 2026-12-17: 1.0-1.1 s, waits of 422-448 ms), and
+    /// on I1 the browser loses the first IDR (a slice before the SPS and PPS), asks for one at
+    /// ~0.19 s and gets it ~0.85 s later (recorded: 0.19 s, +844 ms). Seeds 1-10.
+    #[test]
+    fn test_item_46_the_start_as_at_item_45_drops_at_1_s() {
+        for name in ["C", "A", "E2", "G", "I1", "H", "J"] {
+            for seed in 1..=10 {
+                let o = item_45_start(&scenario(name, 10), seed);
+                let &(at, waited) = o.fell_behind.first().expect("a drop");
+                assert!(
+                    (900..=1_100).contains(&at.as_millis()),
+                    "{name} {seed}: {at:?}"
+                );
+                assert!(
+                    (420..=490).contains(&waited.as_millis()),
+                    "{name} {seed}: {waited:?}"
+                );
+                let &(asked, served) = o
+                    .idr_waits
+                    .iter()
+                    .find(|(asked, _)| *asked > Duration::ZERO)
+                    .expect("a requested IDR");
+                let wait = served - asked;
+                if name == "I1" {
+                    assert!(!o.idr_packets_without_sps.is_empty());
+                    assert!(
+                        (150..=250).contains(&asked.as_millis()),
+                        "{seed}: {asked:?}"
+                    );
+                    assert!((780..=900).contains(&wait.as_millis()), "{seed}: {wait:?}");
+                } else {
+                    assert!(o.idr_packets_without_sps.is_empty());
+                    assert!(wait <= 100 * MS, "{name} {seed}: {wait:?}");
+                }
+            }
+        }
+    }
+
+    /// Item 46 c, seeds 1-10: no drop until the SPS in the first 5 s in C, A, E2, G or I1; no
+    /// freeze over 0.5 s after the first picture in the first 3 s; the first picture no later
+    /// than with the start as at item 45 (I1's ~0.6 s earlier: the IDR for the lost first one
+    /// is served at once).
+    #[test]
+    fn test_item_46_no_drop_at_the_start() {
+        for name in ["C", "A", "E2", "G", "I1"] {
+            for seed in 1..=10 {
+                let now = current(&scenario(name, 10), seed).summary(4_000_000, None);
+                let before = item_45_start(&scenario(name, 10), seed).summary(4_000_000, None);
+                assert_eq!(now.drops_until_sps_first_5, 0, "{name} {seed}");
+                assert!(now.startup_freeze <= 500 * MS, "{name} {seed}: {now:?}");
+                assert!(
+                    now.first_picture <= before.first_picture,
+                    "{name} {seed}: {:?} {:?}",
+                    now.first_picture,
+                    before.first_picture
+                );
+                if name == "I1" {
+                    let earlier = before.first_picture.unwrap() - now.first_picture.unwrap();
+                    assert!(earlier >= 400 * MS, "{seed}: {earlier:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn test_payload_sizes_follow_the_fu_a_split() {
         assert_eq!(payload_sizes(1_188), [1_188]);
@@ -2507,6 +2759,7 @@ mod tests {
             pts: Duration::from_millis(33 * unit),
             keyframe,
             starts_keyframe: false,
+            nal: if keyframe { NalKind::Idr } else { NalKind::P },
             resend: false,
         })
     }
@@ -2517,6 +2770,8 @@ mod tests {
         let mut control = Fixed(2_000_000);
         let model = Model::default();
         let mut sim = Sim::new(&scenario, &mut control, &model, DEFAULT_PACER_FACTOR, 1);
+        // The SPS and PPS came before (else the browser drops the IDR's slices)
+        (sim.seen_sps, sim.seen_pps) = (true, true);
         // An IDR in 2 packets, then a P frame in 2 whose second is lost, then a whole P frame
         for (seq, unit, total, key) in [(0, 0, 2, true), (1, 0, 2, true), (2, 1, 2, false)] {
             sim.arrive(rtp(seq, unit, total, key));
@@ -2540,12 +2795,45 @@ mod tests {
         assert_eq!(sim.out.frames_decoded, 2);
     }
 
+    /// libwebrtc's H264SpsPpsTracker: an IDR slice before any SPS and PPS is dropped (counted
+    /// received, never asked for again) and a keyframe asked for; the IDR never completes.
+    #[test]
+    fn test_an_idr_slice_before_the_sps_and_pps_is_lost_to_the_browser() {
+        let scenario = scenario("C", 10);
+        let mut control = Fixed(2_000_000);
+        let model = Model::default();
+        let mut sim = Sim::new(&scenario, &mut control, &model, DEFAULT_PACER_FACTOR, 1);
+        let packet = |seq, nal| {
+            Packet::Rtp(Rtp {
+                seq,
+                payload: 1_000,
+                unit: 0,
+                unit_packets: 4,
+                pts: Duration::ZERO,
+                keyframe: true,
+                starts_keyframe: seq == 0,
+                nal,
+                resend: false,
+            })
+        };
+        // An IDR slice overtakes the SPS and PPS
+        sim.arrive(packet(2, NalKind::Idr));
+        for (seq, nal) in [(0, NalKind::Sps), (1, NalKind::Pps), (3, NalKind::Idr)] {
+            sim.arrive(packet(seq, nal));
+        }
+        assert_eq!(sim.out.frames_decoded, 0);
+        assert_eq!(sim.out.idr_packets_without_sps.len(), 1);
+        assert_eq!(sim.out.plis, 1);
+        assert!(sim.nacks.is_empty(), "never asked for again");
+    }
+
     #[test]
     fn test_a_resend_that_completes_the_frame_unfreezes_the_picture() {
         let scenario = scenario("C", 10);
         let mut control = Fixed(2_000_000);
         let model = Model::default();
         let mut sim = Sim::new(&scenario, &mut control, &model, DEFAULT_PACER_FACTOR, 1);
+        (sim.seen_sps, sim.seen_pps) = (true, true);
         for (seq, unit, total, key) in [(0, 0, 1, true), (1, 1, 2, false), (3, 2, 1, false)] {
             sim.arrive(rtp(seq, unit, total, key));
         }
@@ -2656,8 +2944,13 @@ mod tests {
     #[test]
     fn test_netem_jitter_reorders_and_the_browser_nacks_the_late_ones() {
         let o = fixed(2_000_000, &scenario("I1", 20), 1);
-        // Nothing lost, but packets late past the next NACK pass were asked for
-        assert_eq!(o.packets_never_received, 0);
+        // Nothing lost (but a few reordered packets still on their way when the run ends), but
+        // packets late past the next NACK pass were asked for
+        assert!(
+            o.packets_never_received <= 10,
+            "{}",
+            o.packets_never_received
+        );
         assert!(
             o.asked_unique * 5 > o.packets_sent,
             "{} of {}",

@@ -94,6 +94,10 @@ pub struct IdrScheduler {
     since_idr: u32,
     last_idr: Option<Duration>,
     pending: bool,
+    /// The first IDR does not start `min_forced_interval` ([`Self::with_first_idr_exempt`])
+    first_idr_exempt: bool,
+    /// The last IDR was the first one
+    last_was_first: bool,
 }
 
 impl IdrScheduler {
@@ -106,7 +110,18 @@ impl IdrScheduler {
             since_idr: 0,
             last_idr: None,
             pending: false,
+            first_idr_exempt: false,
+            last_was_first: false,
         }
+    }
+
+    /// A request after the first IDR is served at once, not `min_forced_interval` after it:
+    /// the first IDR can be lost to its viewer as a whole (libwebrtc drops an IDR slice that
+    /// comes before any SPS and PPS, which reordering brings about), and the viewer then has
+    /// no picture at all until the next one.
+    pub fn with_first_idr_exempt(mut self) -> Self {
+        self.first_idr_exempt = true;
+        self
     }
 
     /// Asks for an IDR as soon as the rate limit allows it.
@@ -120,11 +135,13 @@ impl IdrScheduler {
     }
 
     /// When a pending request will be served (`None` without one): right away before the first
-    /// IDR, else once `min_forced_interval` has passed since the last IDR.
+    /// IDR (and after it with [`Self::with_first_idr_exempt`]), else once `min_forced_interval`
+    /// has passed since the last IDR.
     pub fn request_ready_at(&self) -> Option<Duration> {
-        self.pending.then(|| {
-            self.last_idr
-                .map_or(Duration::ZERO, |last| last + self.min_forced_interval)
+        self.pending.then(|| match self.last_idr {
+            Some(_) if self.first_idr_exempt && self.last_was_first => Duration::ZERO,
+            Some(last) => last + self.min_forced_interval,
+            None => Duration::ZERO,
         })
     }
 
@@ -159,6 +176,7 @@ impl IdrScheduler {
             self.since_idr = 0;
             self.last_idr = Some(now);
             self.pending = false;
+            self.last_was_first = cause == Some(IdrCause::First);
         }
         self.since_idr += 1;
         cause
@@ -249,6 +267,18 @@ mod tests {
         let idrs = run(&mut s, Duration::ZERO, 60, &[10]);
         assert_eq!(idrs, [0, 31]);
         assert!(!s.pending());
+    }
+
+    #[test]
+    fn test_with_the_first_idr_exempt_a_request_after_it_is_served_at_once() {
+        let mut s = IdrScheduler::new(60, Duration::from_secs(1)).with_first_idr_exempt();
+        // Requested at frame 6 (0.2 s, the first IDR lost to its viewer): served there; the
+        // next request (frame 10) waits 1 s from that one, as before
+        assert_eq!(run(&mut s, Duration::ZERO, 60, &[6, 10]), [0, 6, 37]);
+        // A periodic IDR is no first one: a request after it waits
+        let mut s = IdrScheduler::new(5, Duration::from_secs(1)).with_first_idr_exempt();
+        assert_eq!(run(&mut s, Duration::ZERO, 8, &[6]), [0, 5]);
+        assert!(s.pending());
     }
 
     #[test]

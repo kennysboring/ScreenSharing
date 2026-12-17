@@ -992,7 +992,8 @@ mod tests {
             "the video task is still subscribed"
         );
         // In the rate controller and the backpressure again, and a failed write is an error
-        assert!(crate::pressure::counted_until(false, Some(std::time::Instant::now())).is_some());
+        let now = std::time::Instant::now();
+        assert!(crate::pressure::counted_until(false, Some(now), now).is_some());
         assert!(!session.closing.load(Ordering::Relaxed));
     }
 

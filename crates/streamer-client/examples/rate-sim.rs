@@ -8,9 +8,10 @@
 //!   cargo run --release -p streamer-client --example rate-sim -- --compare A <results dir>
 //!
 //! The table puts three controllers side by side: 7490a6f's (the "before" of the netem runs),
-//! `prev` (this build's as at the previous item, `Tuning::item_44`) and `now` (this build's);
-//! then the links without a rate limit, items 44's and 45's criteria, and every scenario and
-//! seed where `now` is worse than `prev`. `--per-seed` adds a row per seed.
+//! `prev` (this build's as at the previous item: the start as at item 45,
+//! `Model::item_45_start`) and `now` (this build's); then the links without a rate limit,
+//! items 44's and 45's criteria, and every scenario and seed where `now` is worse than `prev`.
+//! `--per-seed` adds a row per seed. `--startup` compares item 46's candidates for the start.
 //!
 //! `--trace` and `--compare` run this build's controller, `prev` with `--prev`, or 7490a6f's
 //! with `--before`.
@@ -52,6 +53,15 @@ fn main() {
     } else {
         Model::default()
     };
+    // Item 46's start, for `--trace`: `--grace S` (a session counts in the backpressure for its
+    // first S seconds without a report), `--first-exempt` (the first IDR starts no 1 s gap)
+    let model = Model {
+        pressure_grace: value("--grace")
+            .and_then(|v| v.parse::<f64>().ok())
+            .map_or(model.pressure_grace, Duration::from_secs_f64),
+        first_idr_exempt: model.first_idr_exempt || args.iter().any(|a| a == "--first-exempt"),
+        ..model
+    };
     let ctl = if args.iter().any(|a| a == "--before") {
         Ctl::Frozen
     } else if args.iter().any(|a| a == "--prev") {
@@ -76,7 +86,60 @@ fn main() {
             stalls.join(", ")
         };
         println!("stalls of 1 s or more: {stalls}");
+        let fell: Vec<String> = outcome
+            .fell_behind
+            .iter()
+            .map(|(at, waited)| {
+                format!(
+                    "{:.2} s (waited {} ms)",
+                    at.as_secs_f64(),
+                    waited.as_millis()
+                )
+            })
+            .collect();
+        println!(
+            "drop-until-SPS: {}; first picture at {}",
+            if fell.is_empty() {
+                "none".to_owned()
+            } else {
+                fell.join(", ")
+            },
+            outcome
+                .first_picture
+                .map_or("-".to_owned(), |t| format!("{:.2} s", t.as_secs_f64()))
+        );
+        let waits: Vec<String> = outcome
+            .idr_waits
+            .iter()
+            .filter(|(at, _)| *at < Duration::from_secs(5))
+            .map(|(at, done)| {
+                format!(
+                    "{:.2} -> {:.2} s (+{} ms)",
+                    at.as_secs_f64(),
+                    done.as_secs_f64(),
+                    done.saturating_sub(*at).as_millis()
+                )
+            })
+            .collect();
+        let early_plis: Vec<String> = outcome
+            .idr_packets_without_sps
+            .iter()
+            .map(|t| format!("{:.2}", t.as_secs_f64()))
+            .collect();
+        println!(
+            "IDR requests in the first 5 s: {}; IDR packets dropped for want of SPS/PPS at s: {}",
+            waits.join(", "),
+            if early_plis.is_empty() {
+                "none".to_owned()
+            } else {
+                early_plis.join(" ")
+            }
+        );
         print_table(&[(s, seed, ctl.label())]);
+        return;
+    }
+    if args.iter().any(|a| a == "--startup") {
+        startup_candidates(&model, seeds.max(10));
         return;
     }
     if let Some(name) = value("--compare") {
@@ -121,8 +184,8 @@ fn main() {
     print_worse(&rows);
 }
 
-/// Which controller: 7490a6f's (frozen), or this build's as at the previous item
-/// (`Tuning::item_44`) or now (the default tuning).
+/// Which controller: 7490a6f's (frozen), or this build's as at the previous item (the start
+/// as at item 45) or now.
 #[derive(Debug, Clone, Copy)]
 enum Ctl {
     Frozen,
@@ -142,7 +205,7 @@ impl Ctl {
     /// This build's tuning for it (`--boost-always`: keyframes at the boost whatever the RTT).
     fn tuning(self) -> Tuning {
         let tuning = match self {
-            Ctl::Prev => Tuning::item_44(),
+            Ctl::Prev => Tuning::default(),
             _ => Tuning::default(),
         };
         Tuning {
@@ -479,6 +542,89 @@ fn scenario(name: &str) -> Scenario {
 }
 
 /// `before`: the controller of 7490a6f; else this build's, with `tuning`.
+/// Item 46's candidates for the start, alone and together, against the start as at item 45:
+/// (1) a session counts in the backpressure for its first 5 s without a receiver report;
+/// (2) no keyframe boost before the first RTT; (3) the first IDR does not start the 1 s between
+/// forced IDRs. Per scenario, over the seeds: seeds with a drop-until-SPS in the first 5 s,
+/// the longest startup stall, the first picture (latest and mean), PLIs (mean), and the whole
+/// run's drop%, stall seconds and goodput from 20 s.
+fn startup_candidates(model: &Model, seeds: u64) {
+    // (label, grace, no boost before the first RTT, first IDR exempt, early PLI as a join)
+    let candidates: [(&str, bool, bool, bool, bool); 12] = [
+        ("item 45", false, false, false, false),
+        ("1 grace", true, false, false, false),
+        ("2 boost", false, true, false, false),
+        ("3a first", false, false, true, false),
+        ("3b join", false, false, false, true),
+        ("3a+3b", false, false, true, true),
+        ("1+2", true, true, false, false),
+        ("1+3a", true, false, true, false),
+        ("1+3b", true, false, false, true),
+        ("1+3a+3b", true, false, true, true),
+        ("2+3a+3b", false, true, true, true),
+        ("all", true, true, true, true),
+    ];
+    println!(
+        "item 46 startup candidates, {seeds} seeds\n\
+         scen cand     | drop<5s seeds | stall<3s max (mean) | freeze max (mean) s | first \
+         picture max (mean) s | PLIs | drop% | stall s | goodput>20"
+    );
+    for name in ["C", "A", "E2", "G", "I1", "H", "J", "E", "F", "I2"] {
+        let scenario = scenario(name);
+        for (label, grace, boost, first, join) in candidates {
+            let model = Model {
+                pressure_grace: if grace {
+                    Duration::from_secs(5)
+                } else {
+                    Duration::ZERO
+                },
+                first_idr_exempt: first,
+                no_boost_before_rtt: boost,
+                early_pli_as_join: if join {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::ZERO
+                },
+                ..*model
+            };
+            let tuning = Tuning::default();
+            let summaries: Vec<Summary> = (1..=seeds)
+                .map(|seed| {
+                    let mut control = Current::new(model.ceiling_bps, tuning);
+                    let outcome =
+                        rate_sim::run(&scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed);
+                    summary(&scenario, &outcome, &model)
+                })
+                .collect();
+            let n = summaries.len() as f64;
+            let mean = |f: &dyn Fn(&Summary) -> f64| summaries.iter().map(f).sum::<f64>() / n;
+            let max = |f: &dyn Fn(&Summary) -> f64| summaries.iter().map(f).fold(0.0, f64::max);
+            let first_picture =
+                |s: &Summary| s.first_picture.map_or(f64::INFINITY, |t| t.as_secs_f64());
+            println!(
+                "{name:<4} {label:<8} | {:>13} | {:>8.1} ({:.2}) {:>4} | {:>8.2} ({:.2}) {:>4} | {:>8.2} ({:.2}) {:>6} | {:>4.1} | {:>5.2} | {:>7.1} | {:>6.0}",
+                summaries
+                    .iter()
+                    .filter(|s| s.drops_until_sps_first_5 > 0)
+                    .count(),
+                max(&|s| s.startup_stall.as_secs_f64()),
+                mean(&|s| s.startup_stall.as_secs_f64()),
+                "",
+                max(&|s| s.startup_freeze.as_secs_f64()),
+                mean(&|s| s.startup_freeze.as_secs_f64()),
+                "",
+                max(&first_picture),
+                mean(&first_picture),
+                "",
+                mean(&|s| s.plis_per_minute * s.duration.as_secs_f64() / 60.0),
+                max(&|s| s.dropped_share * 100.0),
+                max(&|s| s.stall_time.as_secs_f64()),
+                mean(&|s| s.goodput_after_20 / 1000.0),
+            );
+        }
+    }
+}
+
 fn simulate(scenario: &Scenario, model: &Model, seed: u64, ctl: Ctl) -> Outcome {
     let gate = std::env::args().any(|a| a == "--boost-gate");
     let mut control: Box<dyn Control> = match ctl {
@@ -486,10 +632,15 @@ fn simulate(scenario: &Scenario, model: &Model, seed: u64, ctl: Ctl) -> Outcome 
         Ctl::Frozen => Box::new(Baseline7490a6f::new(model.ceiling_bps)),
         Ctl::Prev | Ctl::Now => Box::new(Current::new(model.ceiling_bps, ctl.tuning())),
     };
+    // `prev` and 7490a6f's: the start before item 46
+    let model = match ctl {
+        Ctl::Now => *model,
+        Ctl::Prev | Ctl::Frozen => model.item_45_start(),
+    };
     rate_sim::run(
         scenario,
         control.as_mut(),
-        model,
+        &model,
         DEFAULT_PACER_FACTOR,
         seed,
     )

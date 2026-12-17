@@ -266,7 +266,10 @@ impl Encoding {
         FramePacer::new(
             options.max_fps,
             KEEPALIVE,
-            IdrScheduler::new(options.gop_frames, options.min_forced_idr_interval),
+            // A viewer can lose the first IDR as a whole (item 46): a PLI after it is served
+            // at once, not 1 s later
+            IdrScheduler::new(options.gop_frames, options.min_forced_idr_interval)
+                .with_first_idr_exempt(),
         )
     }
 }

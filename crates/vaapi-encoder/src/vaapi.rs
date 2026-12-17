@@ -685,7 +685,8 @@ pub fn spawn_test_source(
             let mut pacer = FramePacer::new(
                 2 * config.fps,
                 KEEPALIVE,
-                IdrScheduler::new(config.gop_frames, config.min_forced_idr_interval),
+                IdrScheduler::new(config.gop_frames, config.min_forced_idr_interval)
+                    .with_first_idr_exempt(),
             );
             let period = Duration::from_secs(1) / config.fps;
             let start = Instant::now();

@@ -7,10 +7,16 @@
 //! holds when the oldest of them was published (the frame it is on), or that it has none.
 //!
 //! Only a healthy session counts: connected (a slot is claimed once it is), not closing, and
-//! with a receiver report within the last [`HEALTH_WINDOW`]. A viewer that died, or whose
-//! reports stopped, would otherwise hold every other viewer's frame rate down through the
-//! shared encoder. Each slot also holds until when its session counts; a task per session
-//! ([`SessionHealth`]) moves it forward with each report.
+//! with a receiver report within the last [`HEALTH_WINDOW`] or in its first [`JOIN_GRACE`]. A
+//! viewer that died, or whose reports stopped, would otherwise hold every other viewer's frame
+//! rate down through the shared encoder. Each slot also holds until when its session counts; a
+//! task per session ([`SessionHealth`]) moves it forward with each report.
+//!
+//! The grace (item 46): the browser's first report comes ~1-1.3 s after the stream starts, and
+//! until then nothing held the encoder back. The start is at the floor (1.5 Mbit/s, paced at
+//! 1.3 x) while the encoder makes ~3.4 Mbit/s at its QP ceiling, so the queue grew past its
+//! limit and the session dropped frames until the next SPS at ~1.0-1.1 s in all 7 netem runs
+//! of 2026-12-17 (waits of 422-448 ms).
 
 use std::{
     sync::{
@@ -24,6 +30,8 @@ use std::{
 pub const SLOTS: usize = 32;
 /// A session counts until this long after its latest receiver report.
 pub const HEALTH_WINDOW: Duration = Duration::from_secs(3);
+/// A session counts for this long from its start, with or without a report.
+pub const JOIN_GRACE: Duration = Duration::from_secs(5);
 /// How often each session's health is brought up to date.
 pub const HEALTH_CHECK: Duration = Duration::from_millis(250);
 
@@ -56,8 +64,9 @@ impl QueuePressure {
             slot.compare_exchange(FREE, EMPTY, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
         })?;
-        // Not counted until its health says so (its first receiver report)
-        self.counted_until[index].store(0, Ordering::Release);
+        // Counted from now for the join's grace; its health moves it on from there
+        let until = self.micros(Instant::now() + JOIN_GRACE).max(1);
+        self.counted_until[index].store(until, Ordering::Release);
         Some(PressureSlot {
             shared: Arc::clone(self),
             index,
@@ -111,13 +120,19 @@ impl PressureSlot {
     }
 }
 
-/// Until when a session counts in the backpressure: [`HEALTH_WINDOW`] after its latest
-/// receiver report; never while it is closing or before its first report.
-pub fn counted_until(closing: bool, last_report: Option<Instant>) -> Option<Instant> {
+/// Until when a session that started at `connected` counts in the backpressure:
+/// [`HEALTH_WINDOW`] after its latest receiver report, and at least [`JOIN_GRACE`] after its
+/// start; never while it is closing.
+pub fn counted_until(
+    closing: bool,
+    last_report: Option<Instant>,
+    connected: Instant,
+) -> Option<Instant> {
     if closing {
         return None;
     }
-    last_report.map(|at| at + HEALTH_WINDOW)
+    let grace = connected + JOIN_GRACE;
+    Some(last_report.map_or(grace, |at| (at + HEALTH_WINDOW).max(grace)))
 }
 
 /// One session's health for the backpressure, brought up to date every [`HEALTH_CHECK`].
@@ -136,8 +151,7 @@ impl SessionHealth {
     }
 
     /// Sets the slot from the session's state at `now`; the first time an open session stops
-    /// counting for want of reports (once it had [`HEALTH_WINDOW`] to send one), the line to
-    /// print.
+    /// counting for want of reports, the line to print.
     pub fn update(
         &mut self,
         slot: &PressureSlot,
@@ -145,15 +159,14 @@ impl SessionHealth {
         last_report: Option<Instant>,
         now: Instant,
     ) -> Option<&'static str> {
-        let until = counted_until(closing, last_report);
+        let until = counted_until(closing, last_report, self.connected);
         slot.count_until(until);
         let stale = until.is_none_or(|until| now >= until);
-        let had_time = now.saturating_duration_since(self.connected) >= HEALTH_WINDOW;
-        if !closing && stale && had_time && !self.logged {
+        if !closing && stale && !self.logged {
             self.logged = true;
             return Some(
-                "video: no receiver report from this viewer for 3 s: its queue no longer holds \
-                 back the encoder (backpressure)",
+                "video: no receiver report from this viewer for 3 s (or in its first 5 s): its \
+                 queue no longer holds back the encoder (backpressure)",
             );
         }
         None
@@ -219,20 +232,32 @@ mod tests {
         let t0 = pressure.epoch + Duration::from_secs(10);
         let slot = pressure.claim().expect("a slot");
         slot.waiting_since(t0 - 200 * MS);
-        // Connected, no report yet: not counted
-        assert_eq!(pressure.max_wait(t0), Duration::ZERO);
-        // A report: counted for 3 s after it
-        slot.count_until(counted_until(false, Some(t0)));
-        assert_eq!(pressure.max_wait(t0 + 2_999 * MS), 3_199 * MS);
-        assert_eq!(pressure.max_wait(t0 + 3_000 * MS), Duration::ZERO);
+        // Connected at t0, no report yet: counted for the join's 5 s
+        slot.count_until(counted_until(false, None, t0));
+        assert_eq!(pressure.max_wait(t0 + 4_999 * MS), 5_199 * MS);
+        assert_eq!(pressure.max_wait(t0 + 5_000 * MS), Duration::ZERO);
+        // A report inside the grace does not shorten it
+        slot.count_until(counted_until(false, Some(t0 + SECOND), t0));
+        assert_eq!(pressure.max_wait(t0 + 4_999 * MS), 5_199 * MS);
+        assert_eq!(pressure.max_wait(t0 + 5_000 * MS), Duration::ZERO);
+        // A later one: counted for 3 s after it
+        slot.count_until(counted_until(false, Some(t0 + 4 * SECOND), t0));
+        assert_eq!(pressure.max_wait(t0 + 6_999 * MS), 7_199 * MS);
+        assert_eq!(pressure.max_wait(t0 + 7_000 * MS), Duration::ZERO);
         // Closing: not counted, whatever its reports
-        slot.count_until(counted_until(true, Some(t0)));
+        slot.count_until(counted_until(true, Some(t0), t0));
         assert_eq!(pressure.max_wait(t0), Duration::ZERO);
-        // A slot claimed again starts uncounted
-        drop(slot);
-        let again = pressure.claim().expect("a slot");
-        again.waiting_since(t0 - 100 * MS);
-        assert_eq!(pressure.max_wait(t0), Duration::ZERO);
+    }
+
+    #[test]
+    fn test_a_new_slot_counts_from_its_claim() {
+        let pressure = QueuePressure::new();
+        let slot = pressure.claim().expect("a slot");
+        let claimed = Instant::now();
+        slot.waiting_since(claimed);
+        assert!(pressure.max_wait(claimed + 200 * MS) >= 200 * MS);
+        // Until the join's grace runs out (no health task here to move it on)
+        assert_eq!(pressure.max_wait(claimed + JOIN_GRACE + MS), Duration::ZERO);
     }
 
     #[test]
@@ -241,22 +266,26 @@ mod tests {
         let t0 = pressure.epoch + Duration::from_secs(10);
         let slot = pressure.claim().expect("a slot");
         let mut health = SessionHealth::new(t0);
-        // No report in the first 3 s: not counted, but not reported either (it is new)
+        // No report in the first seconds: counted all the same (the join's grace)
         assert_eq!(health.update(&slot, false, None, t0 + 2 * SECOND), None);
-        // Reports, then none for 3 s: reported once
+        // Reports, then none for 3 s (and the grace over): reported once
         assert_eq!(
-            health.update(&slot, false, Some(t0 + 3 * SECOND), t0 + 4 * SECOND),
+            health.update(&slot, false, Some(t0 + 4 * SECOND), t0 + 6 * SECOND),
             None
         );
         assert!(
             health
-                .update(&slot, false, Some(t0 + 3 * SECOND), t0 + 6 * SECOND)
+                .update(&slot, false, Some(t0 + 4 * SECOND), t0 + 7 * SECOND)
                 .is_some()
         );
         assert_eq!(
-            health.update(&slot, false, Some(t0 + 3 * SECOND), t0 + 9 * SECOND),
+            health.update(&slot, false, Some(t0 + 4 * SECOND), t0 + 9 * SECOND),
             None
         );
+        // No report at all: reported once the grace is over
+        let mut silent = SessionHealth::new(t0);
+        assert_eq!(silent.update(&slot, false, None, t0 + 4 * SECOND), None);
+        assert!(silent.update(&slot, false, None, t0 + 5 * SECOND).is_some());
         // A session that closes is not "stale"
         let mut leaving = SessionHealth::new(t0);
         assert_eq!(
@@ -312,8 +341,8 @@ mod tests {
         );
     }
 
-    /// The same through the encoder's pacer: it skips while A counts, and encodes every frame
-    /// from ~3.25 s on.
+    /// The same through the encoder's pacer: it skips while A counts (3 s after its last
+    /// report, at least the join's 5 s), and encodes every frame from ~5 s on.
     #[cfg(feature = "vaapi")]
     #[test]
     fn test_a_stuck_session_stops_the_encoder_skipping_within_5_s() {
