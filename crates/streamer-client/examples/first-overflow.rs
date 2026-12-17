@@ -60,7 +60,7 @@
 //!   refusals come after the lossy report, not before it (C2 takes those), and some of its IDRs
 //!   go into the link's full buffer, which the pacer's queue does not show, and lose packets.
 //!
-//! Hypotheses of the model: the PLI exactly 3 s after the last picture; the buffer as tbf's 400
+//! The model is the one of the study ([`Model::before_item_52`]), not the simulator's default now. Hypotheses of the model: the PLI exactly 3 s after the last picture; the buffer as tbf's 400
 //! ms FIFO (a router's own may be longer or manage its queue); IDRs of 87 KB (E2's recorded ones
 //! were 78-91: with `--idr-bytes 78500 --seeds 200` the p90s are D 4.0, A 4.0, B 4.5, C 3.5, A+C
 //! 3.5, C2 3.0); the time between the lossy report and the refusals, which decides whether C
@@ -437,7 +437,7 @@ fn print_per_seed(name: &str, option: &str, seeds: u64) {
             .collect::<Vec<_>>()
             .join(" ")
     };
-    for r in runs(name, &Model::default(), candidate, seeds) {
+    for r in runs(name, &Model::default().before_item_52(), candidate, seeds) {
         let o = &r.outcome;
         let idrs: Vec<String> = o
             .idr_log
@@ -489,7 +489,7 @@ fn main() {
         return;
     }
     // `--idr-bytes N`: the IDRs' mean size (the model's 87000; E2's recorded ones ~78-91 KB)
-    let mut model = Model::default();
+    let mut model = Model::default().before_item_52();
     if let Some(bytes) = after("--idr-bytes", 1).and_then(|v| v.parse().ok()) {
         model.idr_bytes = bytes;
     }

@@ -634,6 +634,28 @@ fn startup_candidates(model: &Model, seeds: u64) {
     }
 }
 
+/// `f` for each seed from 1, in order, on as many threads as the machine has cores.
+fn each_seed<T: Send>(seeds: u64, f: impl Fn(u64) -> T + Sync) -> Vec<T> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+    let mut runs: Vec<(u64, T)> = std::thread::scope(|scope| {
+        let f = &f;
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                scope.spawn(move || {
+                    let mine = (1..=seeds).filter(|seed| seed % threads == t);
+                    mine.map(|seed| (seed, f(seed))).collect::<Vec<_>>()
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("a run"))
+            .collect()
+    });
+    runs.sort_by_key(|&(seed, _)| seed);
+    runs.into_iter().map(|(_, run)| run).collect()
+}
+
 /// The nearest-rank quantile (the 18th of 20 for 0.9); the median of an even count is the middle
 /// two's mean.
 fn quantile(values: &[f64], q: f64) -> f64 {
@@ -733,26 +755,12 @@ const CRITERIA: [Criterion; 10] = [
 /// Every criterion over the seeds, without (item 50) and with the IDR before the PLI: the worst,
 /// and each scenario and seed over the limit.
 fn criteria(model: &Model, seeds: u64) {
-    let corrected = model.item_52();
-    let tables = [
-        ("as at item 50", *model, Ctl::Prev),
-        ("now (item 51)", *model, Ctl::Now),
-        (
-            "as at item 50, the model with item 52's corrections",
-            corrected,
-            Ctl::Prev,
-        ),
-        (
-            "now, the model with item 52's corrections",
-            corrected,
-            Ctl::Now,
-        ),
-    ];
+    let tables = [("as at item 50", Ctl::Prev), ("now (item 51)", Ctl::Now)];
     let rows: Vec<(Summary, u64, &str)> = std::thread::scope(|scope| {
         let handles: Vec<_> = EVERY
             .iter()
             .flat_map(|name| tables.iter().map(move |table| (name, table)))
-            .map(|(name, (what, model, ctl))| {
+            .map(|(name, (what, ctl))| {
                 scope.spawn(move || {
                     let scenario = scenario(name);
                     (1..=seeds)
@@ -773,7 +781,7 @@ fn criteria(model: &Model, seeds: u64) {
         "criteria of items 44 and 45 (the limit in brackets), {seeds} seeds each of {}",
         EVERY.join(" ")
     );
-    for (what, _, _) in &tables {
+    for (what, _) in &tables {
         println!("\n{what}:");
         for c in &CRITERIA {
             let values: Vec<(&str, u64, Option<f64>)> = rows
@@ -867,8 +875,7 @@ impl Control for Set {
 /// Where item 52's failures come from: what no controller could pass, and what this one did
 /// between the overflow and its decrease.
 fn failures(model: &Model, seeds: u64) {
-    let corrected = model.item_52();
-    let mean_of = |name: &str, model: &Model, make: &dyn Fn() -> Set| {
+    let mean_of = |name: &str, make: &dyn Fn() -> Set| {
         let scenario = scenario(name);
         let (mut over, mut drop) = (0.0, 0.0);
         for seed in 1..=seeds {
@@ -882,66 +889,59 @@ fn failures(model: &Model, seeds: u64) {
     };
     println!(
         "\nH, a rate that knows the link: 4 Mbit/s until it drops at 30 s and this long after, \
-         then 1.63 (the capacity cap's)\n  s after | q>80% % of the time, drop % (model as it \
-         is) | (corrected)"
+         then 1.63 (the capacity cap's)\n  s after | q>80% % of the time, drop %"
     );
     for late in [0.5, 1.0, 1.3, 1.5, 2.0, 2.6] {
-        let make = || Set::new(30.0 + late, 1_630_000);
-        let (a, b) = (mean_of("H", model, &make), mean_of("H", &corrected, &make));
-        println!(
-            "  {late:>7.1} | {:>5.2} {:>5.2} | {:>5.2} {:>5.2}",
-            a.0, a.1, b.0, b.1
-        );
+        let (over, drop) = mean_of("H", &|| Set::new(30.0 + late, 1_630_000));
+        println!("  {late:>7.1} | {over:>5.2} {drop:>5.2}");
     }
     println!("\nE, a fixed rate: kbit/s | q>80% % of the time, drop %");
     for bps in [1_500_000, 1_200_000, 1_100_000, 1_000_000, 900_000] {
-        let (over, drop) = mean_of("E", model, &|| Set::new(0.0, bps));
+        let (over, drop) = mean_of("E", &|| Set::new(0.0, bps));
         println!("  {:>7} | {over:>6.2} {drop:>5.2}", bps / 1000);
     }
-    for (what, model) in [("as it is", *model), ("corrected", corrected)] {
-        println!(
-            "\nthe overflow, model {what}: first drop to the first decrease, mean s (max); ticks \
+    println!(
+        "\nthe overflow: first drop to the first decrease, mean s (max); ticks \
              in between that raised the rate, that had no RTT; never received, % of the packets, \
              mean (max); over all ticks: no report, a report without an RTT, %"
-        );
-        for name in ["A", "E2", "H"] {
-            let scenario = scenario(name);
-            let (mut gaps, mut raised, mut blind, mut lost) = (Vec::new(), 0, 0, Vec::new());
-            let (mut ticks, mut no_report, mut no_rtt) = (0usize, 0usize, 0usize);
-            for seed in 1..=seeds {
-                let o = simulate(&scenario, &model, seed, Ctl::Now);
-                lost.push(o.packets_never_received as f64 * 100.0 / o.packets_sent as f64);
-                ticks += o.seconds.len();
-                no_report += o.seconds.iter().filter(|s| !s.new_report).count();
-                let blind_report = |s: &&rate_sim::Second| s.new_report && s.rtt.is_none();
-                no_rtt += o.seconds.iter().filter(blind_report).count();
-                // H's overflow is the one after its link drops
-                let from = rate_sim::link_drop(&scenario).unwrap_or_default();
-                let Some(&first) = o.drops.iter().find(|&&at| at >= from) else {
-                    continue;
-                };
-                let after = o.seconds.iter().filter(|s| s.at >= first);
-                let before: Vec<_> = after.take_while(|s| !s.decreased).collect();
-                raised += before.iter().filter(|s| s.note == "increase").count();
-                blind += before.iter().filter(|s| s.rtt.is_none()).count();
-                if let Some(d) = o.seconds.iter().find(|s| s.at >= first && s.decreased) {
-                    gaps.push((d.at - first).as_secs_f64());
-                }
+    );
+    for name in ["A", "E2", "H"] {
+        let scenario = scenario(name);
+        let (mut gaps, mut raised, mut blind, mut lost) = (Vec::new(), 0, 0, Vec::new());
+        let (mut ticks, mut no_report, mut no_rtt) = (0usize, 0usize, 0usize);
+        for seed in 1..=seeds {
+            let o = simulate(&scenario, model, seed, Ctl::Now);
+            lost.push(o.packets_never_received as f64 * 100.0 / o.packets_sent as f64);
+            ticks += o.seconds.len();
+            no_report += o.seconds.iter().filter(|s| !s.new_report).count();
+            let blind_report = |s: &&rate_sim::Second| s.new_report && s.rtt.is_none();
+            no_rtt += o.seconds.iter().filter(blind_report).count();
+            // H's overflow is the one after its link drops
+            let from = rate_sim::link_drop(&scenario).unwrap_or_default();
+            let Some(&first) = o.drops.iter().find(|&&at| at >= from) else {
+                continue;
+            };
+            let after = o.seconds.iter().filter(|s| s.at >= first);
+            let before: Vec<_> = after.take_while(|s| !s.decreased).collect();
+            raised += before.iter().filter(|s| s.note == "increase").count();
+            blind += before.iter().filter(|s| s.rtt.is_none()).count();
+            if let Some(d) = o.seconds.iter().find(|s| s.at >= first && s.decreased) {
+                gaps.push((d.at - first).as_secs_f64());
             }
-            let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
-            let share = |n: usize| n as f64 * 100.0 / ticks as f64;
-            println!(
-                "  {name:<2} {:.2} ({:.2}) in {} runs; {raised}, {blind}; {:.2} ({:.2}); {:.0}, \
-                 {:.0}",
-                mean(&gaps),
-                quantile(&gaps, 1.0),
-                gaps.len(),
-                mean(&lost),
-                quantile(&lost, 1.0),
-                share(no_report),
-                share(no_rtt),
-            );
         }
+        let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len().max(1) as f64;
+        let share = |n: usize| n as f64 * 100.0 / ticks as f64;
+        println!(
+            "  {name:<2} {:.2} ({:.2}) in {} runs; {raised}, {blind}; {:.2} ({:.2}); {:.0}, \
+                 {:.0}",
+            mean(&gaps),
+            quantile(&gaps, 1.0),
+            gaps.len(),
+            mean(&lost),
+            quantile(&lost, 1.0),
+            share(no_report),
+            share(no_rtt),
+        );
     }
     println!(
         "  recorded 2026-12-17: never received A 0.05, 0.03; E2 0.38, 0.59, 0, 0.61; H 0.32; \
@@ -993,13 +993,11 @@ fn item_51(model: &Model, seeds: u64) {
     for name in names {
         let scenario = scenario(name);
         for ctl in [Ctl::Prev, Ctl::Now] {
-            let runs: Vec<(u64, Outcome, Summary)> = (1..=seeds)
-                .map(|seed| {
-                    let o = simulate(&scenario, model, seed, ctl);
-                    let s = summary(&scenario, &o, model);
-                    (seed, o, s)
-                })
-                .collect();
+            let runs: Vec<(u64, Outcome, Summary)> = each_seed(seeds, |seed| {
+                let o = simulate(&scenario, model, seed, ctl);
+                let s = summary(&scenario, &o, model);
+                (seed, o, s)
+            });
             let stalls = |from: u64| -> Vec<f64> {
                 let (from, to) = (Duration::from_secs(from), Duration::from_secs(from + 12));
                 runs.iter()
@@ -1123,10 +1121,13 @@ fn cooldowns(model: &Model, seeds: u64) {
             };
             let (mut stalls, mut drops) = (Vec::new(), Vec::new());
             let (mut run, mut triggers, mut plis) = (0.0, 0, 0);
-            for seed in 1..=seeds {
+            let runs = each_seed(seeds, |seed| {
                 let mut control = Current::new(model.ceiling_bps, tuning);
                 let o = rate_sim::run(&scenario, &mut control, model, DEFAULT_PACER_FACTOR, seed);
                 let s = summary(&scenario, &o, model);
+                (o, s)
+            });
+            for (o, s) in &runs {
                 stalls.push(
                     s.stall_list
                         .iter()
