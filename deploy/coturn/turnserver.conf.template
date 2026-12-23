@@ -16,7 +16,10 @@ use-auth-secret
 fingerprint
 # static-auth-secret=...  (appended at start, never written here)
 
-# TLS for turns: (copies made by the certbot deploy hook; SIGUSR2 reloads them)
+# TLS for turns: (copies made by the certbot deploy hook). Both files must exist when coturn
+# starts: without them it runs with no TLS listener, and SIGUSR2 (the reload) does not open one
+# later, only a restart does (measured on 4.6.1 and 4.18.0). SIGUSR2 swaps the certificate of a
+# listener that is up without dropping its sessions.
 cert=/etc/coturn/tls/fullchain.pem
 pkey=/etc/coturn/tls/privkey.pem
 
@@ -39,16 +42,26 @@ denied-peer-ip=fc00::-fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 no-multicast-peers
 
-# Cost limits. max-bps and bps-capacity are BYTES per second:
-# 1000000 B/s = 8 Mbit/s per session; 3000000 B/s = 24 Mbit/s for all sessions together
+# Cost limits. max-bps is BYTES per second, for each allocation and direction:
+# 1000000 B/s = 8 Mbit/s, enough for the default 4 Mbit/s target with its IDR bursts (measured,
+# see the README); with --bitrate over about 5 Mbit/s, 1500000
 max-bps=1000000
-bps-capacity=3000000
-# Allocations at once: 8 per username (each viewer gets its own; a browser opens one per TURN
-# URL and per local network interface, and 2 already failed in a local test), 40 in total.
-# The cost bound is bps-capacity above.
+# No bps-capacity: it is not a cap on the traffic but an admission limit. Each allocation reserves
+# max-bps from it, whatever it sends, so 3000000 / 1000000 admitted only 3 allocations at once on
+# the whole server (the 4th: "486 Allocation Bandwidth Quota Reached", measured on 4.6.1 and
+# 4.18.0), and one viewer can open several.
+#bps-capacity=3000000
+# Allocations at once: 8 per username (each viewer gets its own), 40 in all. With max-bps, this
+# is what bounds the traffic (see "Decision" in the README)
 total-quota=40
 user-quota=8
 
-# No admin interface: coturn 4.18 leaves the CLI off unless --cli is given (no-cli is
-# deprecated there). Logs go to syslog; they show usernames, which carry no secret, and IPs.
+# No admin interface, whatever the version. coturn 4.6.1 (Debian 13, Ubuntu 24.04) has the CLI
+# on by default (127.0.0.1:5766) and only refuses it for an empty cli-password; 4.18.0 leaves it
+# off unless --cli is given and logs "ERROR no-cli option is deprecated" once at start, with no
+# other effect (measured: same listeners, same relaying with and without it).
+no-cli
+
+# Logs go to syslog; they show usernames, which carry no secret, and IPs. A successful
+# allocation logs nothing at the default verbosity; wrong credentials do.
 syslog
