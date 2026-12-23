@@ -1,12 +1,18 @@
 # /etc/systemd/system/cert-expiry-check.service
+# A warning only in the journal and `systemctl --failed`; add OnFailure= to be told elsewhere.
 [Unit]
-Description=Warn when the TLS certificate expires within 3 days
+Description=Warn when a TLS certificate copy expires soon
 
 [Service]
 Type=oneshot
 User=screensharing
 Group=screensharing
-ExecStart=/usr/local/lib/screensharing/cert-expiry-check.sh /etc/screensharing/tls/fullchain.pem
+# Days before the end: 14 for a domain certificate (90 days, renewed 30 days before the end);
+# 3 for an IP certificate (160 hours, renewed 4 days before the end)
+Environment=CERT_WARN_DAYS=14
+# Both copies of the certbot deploy hook (fullchain.pem is 0644 in both). Without TURN, drop the
+# coturn one
+ExecStart=/usr/local/lib/screensharing/cert-expiry-check.sh /etc/screensharing/tls/fullchain.pem /etc/coturn/tls/fullchain.pem
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
