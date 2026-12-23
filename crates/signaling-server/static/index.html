@@ -106,6 +106,19 @@
     button:active {
       background-color: #1f1f23;
     }
+    /* #stats only: the receiver's numbers over the picture */
+    .stats-overlay {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      background: rgba(0, 0, 0, 0.65);
+      padding: 6px 8px;
+      border-radius: 6px;
+      font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      white-space: pre;
+      pointer-events: none;
+      z-index: 10;
+    }
     @media (max-width: 600px) {
       .video-container {
         width: 100vw;
@@ -189,6 +202,129 @@
       };
     }
     // ice-buffer: end
+
+    // viewer-stats: begin (tested by page-tests/viewer_stats.test.mjs)
+    // The #stats mode: the receiver's inbound video stats every 500 ms, kept in this page only
+    // (never sent anywhere) until "Save CSV" writes them to a local file. The columns are those
+    // of the netem harness's collect_stats.py, plus the generation: the number of the peer
+    // connection the sample comes from (a reconnection starts a new one). A new peer connection
+    // starts its counters from 0 again, so the CSV carries them summed over the generations:
+    // they only grow. While there is no video (between connections) a sample repeats the
+    // counters, so that time shows as a stall.
+    const STATS_FIELDS = ['framesReceived', 'framesDecoded', 'framesDropped', 'keyFramesDecoded',
+      'freezeCount', 'totalFreezesDuration', 'pliCount', 'firCount', 'nackCount',
+      'packetsReceived', 'packetsLost', 'bytesReceived', 'jitter', 'framesPerSecond'];
+    // Values at the moment, not counters: never summed, empty without video
+    const STATS_GAUGES = ['jitter', 'framesPerSecond'];
+    const STATS_INTERVAL_MS = 500;
+    // 2 hours at 2 samples a second; then sampling stops until the page is reloaded
+    const STATS_MAX_SAMPLES = 14400;
+
+    // The inbound video stream's fields from a getStats() report (nothing else of it: no
+    // addresses, no ids), or null. A field the browser does not give is null.
+    function inboundVideo(report) {
+      let found = null;
+      report.forEach((s) => {
+        if (s && s.type === 'inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) {
+          found = s;
+        }
+      });
+      if (!found) return null;
+      const fields = {};
+      for (const k of STATS_FIELDS) {
+        fields[k] = typeof found[k] === 'number' && Number.isFinite(found[k]) ? found[k] : null;
+      }
+      return fields;
+    }
+
+    function createStatsRecorder(limit = STATS_MAX_SAMPLES) {
+      const rows = [];
+      let generation = 0;
+      // Counters of the generations before, summed; the latest of the current one
+      const offset = {};
+      let last = null;
+      // Counters the browser gave at least once (the others stay empty in the CSV)
+      const seen = new Set();
+
+      return {
+        // A new peer connection: its counters start from 0
+        newGeneration() {
+          if (last) {
+            for (const k of STATS_FIELDS) {
+              if (!STATS_GAUGES.includes(k) && last[k] !== null) offset[k] = (offset[k] || 0) + last[k];
+            }
+          }
+          last = null;
+          generation += 1;
+        },
+        // A sample at `wall` (seconds since 1970, this device's clock); `fields` from
+        // inboundVideo, or null for no video now. False once the limit is reached.
+        add(wall, fields) {
+          if (rows.length >= limit) return false;
+          if (fields) last = fields;
+          // Nothing to repeat before the first video
+          if (!fields && rows.length === 0) return true;
+          const row = { wall, generation };
+          for (const k of STATS_FIELDS) {
+            if (STATS_GAUGES.includes(k)) {
+              row[k] = fields ? fields[k] : null;
+              continue;
+            }
+            if (last && last[k] !== null) seen.add(k);
+            row[k] = seen.has(k) ? (offset[k] || 0) + ((last && last[k]) || 0) : null;
+          }
+          rows.push(row);
+          return true;
+        },
+        get rows() {
+          return rows;
+        },
+        get full() {
+          return rows.length >= limit;
+        },
+        get limit() {
+          return limit;
+        },
+        csv() {
+          const header = ['wall', 'generation', ...STATS_FIELDS].join(',');
+          const lines = rows.map((r) => [r.wall.toFixed(3), r.generation,
+            ...STATS_FIELDS.map((k) => (r[k] === null ? '' : String(r[k])))].join(','));
+          return [header, ...lines].join('\n') + '\n';
+        },
+      };
+    }
+
+    // The overlay's text, from the recorder's last two samples
+    function statsText(recorder) {
+      const rows = recorder.rows;
+      if (rows.length === 0) return 'stats: waiting for video';
+      const b = rows[rows.length - 1];
+      const a = rows.length > 1 ? rows[rows.length - 2] : null;
+      const span = a ? b.wall - a.wall : 0;
+      const delta = (k) => (a && b[k] !== null && a[k] !== null ? b[k] - a[k] : 0);
+      const show = (v, digits = 0) => (v === null ? '-' : v.toFixed(digits));
+      const lost = b.packetsLost === null ? '-' : String(b.packetsLost);
+      const packets = b.packetsLost === null || b.packetsReceived === null
+        ? '-' : String(b.packetsReceived + b.packetsLost);
+      return [
+        `decoded ${span > 0 ? (delta('framesDecoded') / span).toFixed(1) : '-'}/s, ` +
+          `${show(b.framesPerSecond)} fps`,
+        `freezes ${show(b.freezeCount)} (${show(b.totalFreezesDuration, 1)} s)`,
+        `lost ${delta('packetsLost')} now, ${lost} of ${packets}`,
+        `jitter ${b.jitter === null ? '-' : (b.jitter * 1000).toFixed(0)} ms`,
+        `PLI ${show(b.pliCount)}, NACK ${show(b.nackCount)}, keyframes ${show(b.keyFramesDecoded)}`,
+        `connection ${b.generation}, ${rows.length}/${recorder.limit} samples` +
+          (recorder.full ? ' FULL: save' : ''),
+      ].join('\n');
+    }
+
+    // The CSV's file name: this device's local time, nothing of the room
+    function statsFileName(date) {
+      const two = (n) => String(n).padStart(2, '0');
+      return `viewer-stats-${date.getFullYear()}${two(date.getMonth() + 1)}${two(date.getDate())}` +
+        `-${two(date.getHours())}${two(date.getMinutes())}${two(date.getSeconds())}.csv`;
+    }
+    // viewer-stats: end
 
     // WebRTC settings: the public STUN server, plus the TURN servers (with temporary
     // credentials) the signaling server sends when the viewer is admitted
@@ -509,6 +645,62 @@
         }
       }
     });
+
+    // #stats: read once, at load. A fragment never reaches the server (it is not part of the
+    // request), and nothing below sends anything: the samples stay in this page until saved.
+    const STATS_MODE = window.location.hash === '#stats';
+
+    function startStats() {
+      const recorder = createStatsRecorder();
+      const overlay = document.createElement('div');
+      overlay.id = 'statsOverlay';
+      overlay.className = 'stats-overlay';
+      overlay.textContent = statsText(recorder);
+      videoContainer.appendChild(overlay);
+
+      const saveBtn = document.createElement('button');
+      saveBtn.id = 'saveStatsBtn';
+      saveBtn.type = 'button';
+      saveBtn.textContent = 'Save CSV';
+      saveBtn.addEventListener('click', () => {
+        const url = URL.createObjectURL(new Blob([recorder.csv()], { type: 'text/csv' }));
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = statsFileName(new Date());
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+      });
+      document.querySelector('.controls').appendChild(saveBtn);
+
+      // The peer connection the current generation's counters come from
+      let sampled = null;
+      let busy = false;
+      setInterval(async () => {
+        if (busy || recorder.full) return;
+        busy = true;
+        try {
+          const peer = pc;
+          if (peer && peer !== sampled) recorder.newGeneration();
+          sampled = peer;
+          let fields = null;
+          if (peer) {
+            try {
+              fields = inboundVideo(await peer.getStats());
+            } catch (e) {
+              // A closed connection: no video in this sample
+            }
+          }
+          recorder.add(Date.now() / 1000, fields);
+          overlay.textContent = statsText(recorder);
+        } finally {
+          busy = false;
+        }
+      }, STATS_INTERVAL_MS);
+    }
+
+    if (STATS_MODE) startStats();
 
     // Start the connection
     updateStatus('connecting...', 'connecting');
