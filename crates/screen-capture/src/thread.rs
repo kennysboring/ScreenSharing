@@ -70,8 +70,8 @@ pub enum Command {
     /// The portal closed the session: the user stopped sharing
     PortalClosed,
     /// A session asks for an IDR (it just subscribed, its browser sent a PLI/FIR, or it fell
-    /// behind)
-    Keyframe(IdrReason),
+    /// behind), sent at this time of [`monotonic_now`]'s clock (the pacer's)
+    Keyframe(IdrReason, Duration),
     /// A new rate (same mode), carried by the next frame without an IDR, with a QP ceiling
     /// other than the usual one if given (the capture probe's measurements)
     SetRate(RateControl, Option<u32>),
@@ -94,8 +94,10 @@ impl CaptureControl {
         let _ = self.0.send(Command::PortalClosed);
     }
 
+    /// The request carries when it was sent: a join sent before the IDR then being encoded is
+    /// served by it (`FramePacer::request_keyframe_sent`).
     pub fn request_keyframe(&self, reason: IdrReason) {
-        let _ = self.0.send(Command::Keyframe(reason));
+        let _ = self.0.send(Command::Keyframe(reason, monotonic_now()));
     }
 
     /// Changes the encoder's rate while it runs (the mode stays the one it opened with).
@@ -1839,11 +1841,21 @@ fn run(
                 Command::PortalClosed => {
                     st.shutdown.on_portal_closed();
                 }
-                Command::Keyframe(reason) => {
+                Command::Keyframe(reason, sent) => {
                     if let Some(encoding) = &mut st.encoding {
-                        encoding.requests.record(reason, Instant::now());
-                        // Held for the sessions' queues at most as long as its reason allows
-                        encoding.pacer.request_keyframe_for(reason, monotonic_now());
+                        let now = monotonic_now();
+                        // Held for the sessions' queues at most as long as its reason allows;
+                        // a join sent before the last IDR began is served by it
+                        if encoding.pacer.request_keyframe_sent(reason, sent, now) {
+                            encoding.requests.record(reason, Instant::now());
+                        } else {
+                            eprintln!(
+                                "capture: keyframe: {} sent {:.0} ms ago, before the last IDR \
+                                 began: served by it",
+                                reason.label(),
+                                now.saturating_sub(sent).as_secs_f64() * 1000.0
+                            );
+                        }
                     }
                 }
                 Command::WarmUp => st.warm_up(),

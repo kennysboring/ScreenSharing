@@ -31,6 +31,13 @@
 //! first, resume and periodic IDRs and the 1 s keepalive go out as usual (at most one frame a
 //! second while skipping).
 //!
+//! A viewer's session asks for an IDR when it subscribes, and the first receiver also makes the
+//! pacer resume with one: two requests for one viewer. They usually end in the same pending
+//! request, but one that reaches the pacer only after the IDR began (the capture thread was busy
+//! encoding it: ~110 ms on a cold VCE) would bring a second IDR at once, the first IDR being
+//! exempt from the interval between forced ones. [`FramePacer::request_keyframe_sent`] drops a
+//! join sent before the last IDR began: that IDR is already on its way to the session.
+//!
 //! Pure logic: `now`, the capture pts and the scheduler use one monotonic clock chosen by the
 //! caller (for PipeWire, CLOCK_MONOTONIC: `spa_meta_header.pts` is on it).
 
@@ -108,6 +115,8 @@ pub struct FramePacer {
     /// The pending request: since when, and the shortest patience among its reasons
     idr_requested_at: Option<Duration>,
     idr_patience: Option<Duration>,
+    /// When the last IDR was decided (its encode began right after)
+    last_idr_at: Option<Duration>,
 }
 
 impl FramePacer {
@@ -129,6 +138,7 @@ impl FramePacer {
             recheck_at: None,
             idr_requested_at: None,
             idr_patience: None,
+            last_idr_at: None,
         }
     }
 
@@ -193,6 +203,22 @@ impl FramePacer {
         let deadline = pending.map_or(now + patience, |d| d.min(now + patience));
         self.idr_requested_at = Some(now);
         self.idr_patience = Some(deadline.saturating_sub(now));
+    }
+
+    /// [`Self::request_keyframe_for`] for a request sent at `sent` (the same clock): a join
+    /// sent before the last IDR began is dropped, as that IDR serves it (the session subscribes
+    /// before it asks, so it gets every frame encoded after). Whether it was taken.
+    pub fn request_keyframe_sent(
+        &mut self,
+        reason: IdrReason,
+        sent: Duration,
+        now: Duration,
+    ) -> bool {
+        if reason == IdrReason::Join && self.last_idr_at.is_some_and(|idr| sent < idr) {
+            return false;
+        }
+        self.request_keyframe_for(reason, now);
+        true
     }
 
     fn has_picture(&self) -> bool {
@@ -290,6 +316,7 @@ impl FramePacer {
             .idrs
             .next_idr_allowing(now, idr_allowed || reason == Reason::Resume);
         if idr_cause.is_some() {
+            self.last_idr_at = Some(now);
             self.held_counted = false;
             self.idr_requested_at = None;
             self.idr_patience = None;
@@ -590,6 +617,95 @@ mod tests {
             (keepalive.reason, keepalive.idr),
             (Reason::Keepalive, false)
         );
+    }
+
+    /// E2-20261223-141955: the first receiver resumes the pacer at 0 (its IDR is the first one),
+    /// the session's join was sent just before; the capture thread takes that join only at
+    /// 110 ms, after the 109 ms encode. One IDR, not two 8 ms apart.
+    #[test]
+    fn test_a_join_sent_before_the_first_idr_began_brings_no_second_one() {
+        let start = 50 * SECOND;
+        let gop = || IdrScheduler::new(120, SECOND).with_first_idr_exempt();
+        let idrs = |stamped: bool| {
+            let mut p = FramePacer::new(30, SECOND, gop());
+            p.frame_arrived(start - 2 * SECOND);
+            let sent = start - 100 * Duration::from_micros(1);
+            p.set_receivers(true);
+            let first = p.poll(start).expect("the resume IDR");
+            assert_eq!(
+                (first.idr_cause, first.reason),
+                (Some(IdrCause::First), Reason::Resume)
+            );
+            // The encode took 109 ms; the join is taken at 110 ms
+            let taken = start + 110 * MS;
+            if stamped {
+                assert!(!p.request_keyframe_sent(IdrReason::Join, sent, taken));
+            } else {
+                p.request_keyframe_for(IdrReason::Join, taken);
+            }
+            let mut idrs = vec![Duration::ZERO];
+            for i in 0..60 {
+                let t = taken + i * 33 * MS;
+                p.frame_arrived(t);
+                if p.poll(t).is_some_and(|e| e.idr) {
+                    idrs.push(t - start);
+                }
+            }
+            idrs
+        };
+        assert_eq!(
+            idrs(false),
+            [Duration::ZERO, 110 * MS],
+            "as before: a second IDR"
+        );
+        assert_eq!(idrs(true), [Duration::ZERO], "the join sent before it: one");
+    }
+
+    #[test]
+    fn test_a_join_sent_once_the_idr_began_is_served_and_so_is_any_other_request() {
+        let start = 50 * SECOND;
+        let first_exempt = || {
+            let mut p = FramePacer::new(
+                30,
+                SECOND,
+                IdrScheduler::new(120, SECOND).with_first_idr_exempt(),
+            );
+            p.frame_arrived(start - 2 * SECOND);
+            p.set_receivers(true);
+            assert!(p.poll(start).expect("the resume IDR").idr);
+            p
+        };
+        let next_idr = |p: &mut FramePacer, from: Duration| {
+            (0..60)
+                .map(|i| from + i * 33 * MS)
+                .find(|&t| {
+                    p.frame_arrived(t);
+                    p.poll(t).is_some_and(|e| e.idr)
+                })
+                .map(|t| t - from)
+        };
+        // Sent once the IDR began: kept, as the stamp cannot tell whether the session had
+        // subscribed in time for it
+        let mut p = first_exempt();
+        assert!(p.request_keyframe_sent(IdrReason::Join, start + MS, start + 110 * MS));
+        assert_eq!(next_idr(&mut p, start + 110 * MS), Some(Duration::ZERO));
+        // A PLI is never dropped, however early it was sent
+        for reason in [IdrReason::Viewer, IdrReason::Lag, IdrReason::Proactive] {
+            let mut p = first_exempt();
+            assert!(
+                p.request_keyframe_sent(reason, start - MS, start + 110 * MS),
+                "{reason:?}"
+            );
+            assert_eq!(
+                next_idr(&mut p, start + 110 * MS),
+                Some(Duration::ZERO),
+                "{reason:?}"
+            );
+        }
+        // Before any IDR, a join is a join
+        let mut p = FramePacer::new(30, SECOND, IdrScheduler::new(120, SECOND));
+        p.set_receivers(true);
+        assert!(p.request_keyframe_sent(IdrReason::Join, start - SECOND, start));
     }
 
     #[test]
