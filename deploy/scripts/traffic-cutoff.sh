@@ -1,7 +1,7 @@
 #!/bin/bash
 # Stops coturn when this month's outbound traffic on the network interface reaches the limit
 # (default 90 GB, under the 100 GB/month AWS gives free). Counts everything the interface
-# sends, not only TURN: AWS bills it all. Run every 5 minutes by traffic-cutoff.timer.
+# sends, not only TURN: AWS bills it all. Run every minute by traffic-cutoff.timer.
 # coturn stays stopped until someone starts it again (next month, by hand).
 #
 # Settings: TRAFFIC_IFACE (required, e.g. ens5), TRAFFIC_LIMIT_GB (default 90),
