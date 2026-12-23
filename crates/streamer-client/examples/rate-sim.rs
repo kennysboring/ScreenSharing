@@ -16,7 +16,9 @@
 //! `--criteria` has every criterion of items 44 and 45 over 20 seeds (E too) and what fails.
 //! `--item-51` checks the IDR before the browser's PLI (item 51): its criteria, every IDR it
 //! asked for with what the browser was at, and A with and without it.
-//! `--loss-threshold` sweeps that rule's loss (5, 7 and 10%) over 200 seeds of every scenario.
+//! `--loss-threshold` sweeps that rule's loss (5, 7 and 10%) over 200 seeds of every scenario,
+//! branch (a) alone. `--union` puts the rule as it is, (a) or (c), beside (a) alone and no rule
+//! over 200 seeds, with the triggers of each branch.
 //! `--resend-hold` evaluates holding a NACK's answer (item 48).
 //! `--model-before-52`, with any of these, is the model without item 52's corrections.
 //! `--ideal-ticks` puts the controller's ticks exactly 1 s apart (items 39-40); by default
@@ -31,7 +33,7 @@
 //! lines) beside the simulated one: target and RTT second by second, then the counts.
 
 use std::time::Duration;
-use streamer_client::proactive_idr::Rule;
+use streamer_client::proactive_idr::{Branch, Rule};
 use streamer_client::rate_adapt::Tuning;
 use streamer_client::rate_sim::{
     self, Control, Current, Model, Outcome, ResendHold, Scenario, Summary, TickOutcome,
@@ -154,6 +156,10 @@ fn main() {
     }
     if args.iter().any(|a| a == "--item-51") {
         item_51(&model, if seeds == 1 { 20 } else { seeds });
+        return;
+    }
+    if args.iter().any(|a| a == "--union") {
+        union(&model, if seeds == 1 { 200 } else { seeds });
         return;
     }
     if args.iter().any(|a| a == "--loss-threshold") {
@@ -1085,8 +1091,9 @@ fn item_51(model: &Model, seeds: u64) {
                         format!("shown at {:.2} s", t.as_secs_f64())
                     });
                     let line = format!(
-                        "{name} seed {seed} at {at:.2} s: loss {:.1}%, too old {}, wait {} ms; \
-                         {} packets missing, frozen {:.2} s; {shown}{}",
+                        "{name} seed {seed} at {at:.2} s: rule {}, loss {:.1}%, too old {}, wait \
+                         {} ms; {} packets missing, frozen {:.2} s; {shown}{}",
+                        asked.trigger.rule,
                         asked.trigger.loss * 100.0,
                         asked.trigger.too_old,
                         asked.trigger.wait.as_millis(),
@@ -1197,7 +1204,7 @@ fn cooldowns(model: &Model, seeds: u64) {
 /// nothing (no packet missing at the browser), those with a PLI on top (sent before their IDR
 /// showed: two IDRs), PLIs and drop. Then the criteria each loss meets: no trigger on C, G, I1,
 /// J, F and I2; H's PLIs on top no more than at 10%; E2's stall at most 2.0 s (median) and 3.0 s
-/// (p90); E's drop at most 38%.
+/// (p90); E's drop at most 38%. Branch (a) alone: the loss with any refusal, without (c).
 fn loss_thresholds(model: &Model, seeds: u64) {
     println!(
         "the loss that triggers the IDR before the PLI, {seeds} seeds\n\
@@ -1216,6 +1223,7 @@ fn loss_thresholds(model: &Model, seeds: u64) {
             let tuning = Tuning {
                 proactive_idr: loss.map(|loss| Rule {
                     loss,
+                    low_loss: None,
                     ..Rule::default()
                 }),
                 ..Tuning::default()
@@ -1285,6 +1293,140 @@ fn loss_thresholds(model: &Model, seeds: u64) {
         println!(
             "{:<4} | {spurious:>28} | {on_top:>27} | {median:>15.1} {p90:>10.1} | {drop:>11.2} | {}",
             label(loss),
+            if pass { "PASS" } else { "FAIL" }
+        );
+    }
+}
+
+/// The rule as it is, (a) or (c), against (a) alone and no rule, over `seeds` seeds: per scenario
+/// the stall of the first overflow (H's from 30 s: median, p90, worst), the triggers (by branch;
+/// seeds), those with the picture already whole (nothing missing at the browser), those with a
+/// PLI on top, those whose IDR never showed, PLIs and drop. Then the criteria: no trigger on C, G,
+/// I1, J, F and I2; E2's median no worse than (a)'s and its p90 at most 3.0 s; H's PLIs on top no
+/// more than (a)'s; E's drop at most 38%.
+fn union(model: &Model, seeds: u64) {
+    let rules = [
+        ("no rule", None),
+        (
+            "(a)",
+            Some(Rule {
+                low_loss: None,
+                ..Rule::default()
+            }),
+        ),
+        ("(a)|(c)", Some(Rule::default())),
+    ];
+    println!(
+        "the IDR before the PLI, (a) or (c), {seeds} seeds\n\
+         scen rule    | overflow stall s med  p90  max | triggers  a    c (seeds) | whole | \
+         PLI on top | not shown | PLIs | drop% mean  max"
+    );
+    // Per rule: triggers where there should be none, H's PLIs on top, E2's median and p90, E's
+    // drop, and per E2, A and H the triggers and those with the picture whole
+    #[derive(Default, Clone)]
+    struct Verdict {
+        spurious: usize,
+        on_top: usize,
+        median: f64,
+        p90: f64,
+        drop: f64,
+        whole: Vec<(&'static str, usize, usize)>,
+    }
+    let mut verdicts = vec![Verdict::default(); rules.len()];
+    for name in ["E2", "A", "H", "E", "C", "G", "I1", "J", "F", "I2"] {
+        let scenario = scenario(name);
+        let from = Duration::from_secs(if name == "H" { 30 } else { 0 });
+        for ((label, rule), verdict) in rules.iter().zip(&mut verdicts) {
+            let tuning = Tuning {
+                proactive_idr: *rule,
+                ..Tuning::default()
+            };
+            let runs = each_seed(seeds, |seed| {
+                let mut control = Current::new(model.ceiling_bps, tuning);
+                let o = rate_sim::run(&scenario, &mut control, model, DEFAULT_PACER_FACTOR, seed);
+                let s = summary(&scenario, &o, model);
+                (o, s)
+            });
+            let first = |s: &Summary| {
+                let within = |at: Duration| at >= from && at < from + Duration::from_secs(12);
+                let of = s.stall_list.iter().filter(|&&(at, _)| within(at));
+                of.map(|(_, l)| l.as_secs_f64()).fold(0.0, |a, b| a + b)
+            };
+            let stalls: Vec<f64> = runs.iter().map(|(_, s)| first(s)).collect();
+            let drops: Vec<f64> = runs.iter().map(|(_, s)| s.dropped_share * 100.0).collect();
+            let asked = || {
+                runs.iter()
+                    .flat_map(|(o, _)| o.proactive_idrs.iter().map(move |a| (o, a)))
+            };
+            let triggers = asked().count();
+            let of_c = asked().filter(|(_, a)| a.trigger.rule == Branch::C).count();
+            let whole = asked().filter(|(_, a)| a.missing == 0).count();
+            let on_top = asked()
+                .filter(|(o, a)| pli_on_top(o, a, model).is_some())
+                .count();
+            // An IDR asked for in the last 3 s may still be on its way when the run ends
+            let not_shown = asked()
+                .filter(|(o, a)| a.shown.is_none() && a.at + Duration::from_secs(3) < o.duration)
+                .count();
+            let n = seeds as f64;
+            let drop = drops.iter().sum::<f64>() / n;
+            println!(
+                "{name:<4} {label:<7} |              {:>4.1} {:>4.1} {:>4.1} | {:>8} {:>4} {:>4} \
+                 ({:>3}) | {:>5} | {:>10} | {:>9} | {:>4.2} | {:>10.3} {:>5.2}",
+                quantile(&stalls, 0.5),
+                quantile(&stalls, 0.9),
+                quantile(&stalls, 1.0),
+                triggers,
+                triggers - of_c,
+                of_c,
+                runs.iter()
+                    .filter(|(o, _)| !o.proactive_idrs.is_empty())
+                    .count(),
+                whole,
+                on_top,
+                not_shown,
+                runs.iter().map(|(o, _)| f64::from(o.plis)).sum::<f64>() / n,
+                drop,
+                quantile(&drops, 1.0),
+            );
+            match name {
+                "E2" => {
+                    (verdict.median, verdict.p90) = (quantile(&stalls, 0.5), quantile(&stalls, 0.9))
+                }
+                "H" => verdict.on_top = on_top,
+                "E" => verdict.drop = drop,
+                "A" => {}
+                _ => verdict.spurious += triggers,
+            }
+            if matches!(name, "E2" | "A" | "H") {
+                verdict.whole.push((name, whole, triggers));
+            }
+        }
+    }
+    println!(
+        "\nrule    | triggers on C G I1 J F I2 (0) | H's PLIs on top (as (a)) | E2 median (as (a)), \
+         p90 (3.0) | E drop% (38) | whole at the trigger: E2, A, H"
+    );
+    let a = verdicts[1].clone();
+    for ((label, _), v) in rules.iter().zip(&verdicts).skip(1) {
+        let pass = v.spurious == 0
+            && v.on_top <= a.on_top
+            && v.median <= a.median
+            && v.p90 <= 3.0
+            && v.drop <= 38.0;
+        let whole: Vec<String> = v
+            .whole
+            .iter()
+            .map(|(name, whole, of)| format!("{name} {whole}/{of}"))
+            .collect();
+        println!(
+            "{label:<7} | {:>29} | {:>24} | {:>19.1} {:>4.1} | {:>12.2} | {} | {}",
+            v.spurious,
+            v.on_top,
+            v.median,
+            v.p90,
+            v.drop,
+            whole.join(", "),
             if pass { "PASS" } else { "FAIL" }
         );
     }

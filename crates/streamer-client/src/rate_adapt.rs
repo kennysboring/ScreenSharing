@@ -355,6 +355,7 @@ impl Tuning {
             rtt_unclean_for: None,
             proactive_idr: Some(crate::proactive_idr::Rule {
                 loss: 0.10,
+                low_loss: None,
                 ..crate::proactive_idr::Rule::default()
             }),
             ..Self::default()

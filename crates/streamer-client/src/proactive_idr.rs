@@ -3,10 +3,14 @@
 //!
 //! When a tight link's buffer overflows, the picture freezes at the first packet that never
 //! comes; the browser asks for a keyframe only 3 s later. The streamer knows sooner: a receiver
-//! report says the browser lost one in twenty of the packets, and the NACK responder refuses to resend
-//! what it asks for because it left over a second ago ("too old": nothing will complete the
-//! frame any more). Both in the same report interval, or in neighbouring ones in any order, ask
-//! for ONE IDR ([`Rule`]):
+//! report says the browser lost packets, and the NACK responder refuses to resend what it asks
+//! for because it left over a second ago ("too old": nothing will complete the frame any more).
+//! Either branch of [`Rule`], over the same report interval or two neighbouring ones in any
+//! order, asks for ONE IDR:
+//! - (a) one in twenty of the packets lost, and any refusal;
+//! - (c) one in fifty lost, and 5 refusals or more in the two intervals together;
+//!
+//! and for both:
 //! - the loss is the browser's own count over the interval (its cumulative loss per packet the
 //!   highest sequence number advanced), not the report's fraction, which counts late packets;
 //! - it goes out once the sessions' queue is under ~100 ms, 1 s after the evidence at the
@@ -23,9 +27,18 @@
 //! link with room (C, G, I1, J, F, I2). With every report in the controller's samples (the same
 //! day) the three give 2.5 s; the mean over the run is 1.07, 1.01 and 0.97 s.
 //!
+//! (c) came from a netem run of E2 (2026-12-23, 14:42): the one report of the overflow lost
+//! 3.59% with ~14 refusals in its interval, and the picture froze for 4.0 s until the PLI. In the
+//! simulator (200 seeds, `rate-sim --union`) the union takes E2's first stall at the 90th
+//! percentile from 2.5 to 2.0 s (its worst 4.5 -> 4.0, the median 1.0 either way) and A's from
+//! 4.0 to 3.5 s; it never asks on a link with room, and H's PLIs on top of its IDRs stay one.
+//! A refusal count alone, without a loss (studied, not taken), triggers on J and on H with the
+//! picture whole.
+//!
 //! The IDR may lose packets in the link's buffer, which the sessions' queue does not show, and
 //! only another one or the PLI mends that. The rule cannot tell a broken picture from one a
-//! periodic IDR just mended: 43 of 118 triggers on E2 are for nothing (16 of 78 at 10%). On a
+//! periodic IDR just mended: 51 of 129 triggers on E2 are for nothing (42 of 116 with (a) alone,
+//! 16 of 78 at 10%); on A 4 of 169, on H none. On a
 //! link under the floor's rate (E) it triggers every 5-6 s and helps nothing: drop 35.7 -> 36.8%.
 //!
 //! The encoder is shared, so the pending IDR and the 5 s are too; the evidence is each viewer's.
@@ -45,8 +58,10 @@ const LOSSY_REPORT: f64 = 0.05;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rule {
-    /// The share of the packets a report interval must lose
+    /// (a): the share of the packets a report interval must lose, with any refusal
     pub loss: f64,
+    /// (c), if any: a smaller loss with more refusals
+    pub low_loss: Option<LowLoss>,
     /// The loss and the refusal may be this many report intervals apart (0: the same one)
     pub apart: usize,
     /// The longest wait in the sessions' queues must be under this...
@@ -61,10 +76,63 @@ impl Default for Rule {
     fn default() -> Self {
         Self {
             loss: LOSSY_REPORT,
+            low_loss: Some(LowLoss::default()),
             apart: 1,
             queue_below: Duration::from_millis(100),
             max_wait: Duration::from_secs(1),
             cooldown: Duration::from_secs(5),
+        }
+    }
+}
+
+/// Branch (c) of [`Rule`]: this loss, with at least this many refusals over the intervals
+/// looked at (added up).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LowLoss {
+    pub loss: f64,
+    pub too_old: u64,
+}
+
+impl Default for LowLoss {
+    fn default() -> Self {
+        Self {
+            loss: 0.02,
+            too_old: 5,
+        }
+    }
+}
+
+/// Which branch of [`Rule`] asked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Branch {
+    /// The loss of [`Rule::loss`] and any refusal
+    A,
+    /// [`Rule::low_loss`]
+    C,
+}
+
+impl std::fmt::Display for Branch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Branch::A => "a",
+            Branch::C => "c",
+        })
+    }
+}
+
+impl Rule {
+    /// The branch that `loss` (the highest of the intervals looked at) and `too_old` (their
+    /// refusals added up) meet, (a) first.
+    pub fn branch(&self, loss: f64, too_old: u64) -> Option<Branch> {
+        if loss >= self.loss && too_old > 0 {
+            Some(Branch::A)
+        } else if self
+            .low_loss
+            .is_some_and(|c| loss >= c.loss && too_old >= c.too_old.max(1))
+        {
+            Some(Branch::C)
+        } else {
+            None
         }
     }
 }
@@ -132,6 +200,8 @@ impl std::fmt::Display for Marks {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Trigger {
     pub viewer: u32,
+    /// The branch of the rule that asked
+    pub rule: Branch,
     /// The lossy report's share, and the refusals of the intervals looked at
     pub loss: f64,
     pub too_old: u64,
@@ -143,7 +213,8 @@ impl std::fmt::Display for Trigger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "keyframe: proactive (loss {:.1}%, too old {}, pacer wait {} ms)",
+            "keyframe: proactive (rule {}, loss {:.1}%, too old {}, pacer wait {} ms)",
+            self.rule,
             self.loss * 100.0,
             self.too_old,
             self.wait.as_millis()
@@ -163,6 +234,7 @@ struct Viewer {
 struct Armed {
     at: Duration,
     viewer: u32,
+    rule: Branch,
     loss: f64,
     too_old: u64,
 }
@@ -219,9 +291,7 @@ impl ProactiveIdr {
                 }
                 let loss = v.intervals.iter().map(|i| i.0).fold(0.0, f64::max);
                 let too_old: u64 = v.intervals.iter().map(|i| i.1).sum();
-                if loss >= rule.loss && too_old > 0 {
-                    evidence = Some((loss, too_old));
-                }
+                evidence = rule.branch(loss, too_old).map(|b| (b, loss, too_old));
             }
         }
         if totals.keyframe_requests != last.keyframe_requests {
@@ -230,7 +300,7 @@ impl ProactiveIdr {
             self.armed = None;
             return;
         }
-        let Some((loss, too_old)) = evidence else {
+        let Some((branch, loss, too_old)) = evidence else {
             return;
         };
         let cooling = self
@@ -243,6 +313,7 @@ impl ProactiveIdr {
             self.armed = Some(Armed {
                 at: now,
                 viewer,
+                rule: branch,
                 loss,
                 too_old,
             });
@@ -279,6 +350,7 @@ impl ProactiveIdr {
         self.last_trigger = Some(now);
         Some(Trigger {
             viewer: armed.viewer,
+            rule: armed.rule,
             loss: armed.loss,
             too_old: armed.too_old,
             wait,
@@ -345,7 +417,12 @@ mod tests {
 
     /// Each report interval (lost of 100, refused) in turn; whether the last one armed it.
     fn fires(intervals: &[(i64, u64)]) -> Option<Trigger> {
-        let mut rule = ProactiveIdr::new(Some(Rule::default()));
+        fires_with(Rule::default(), intervals)
+    }
+
+    /// [`fires`] with `rule`.
+    fn fires_with(rule: Rule, intervals: &[(i64, u64)]) -> Option<Trigger> {
+        let mut rule = ProactiveIdr::new(Some(rule));
         let mut link = Link::new();
         rule.observe(1, link.now, link.totals);
         for (i, &(lost, refused)) in intervals.iter().enumerate() {
@@ -373,8 +450,55 @@ mod tests {
             fires(&[(5, 5)]).is_some(),
             "5% (the netem run of E2: 8.65%)"
         );
-        assert_eq!(fires(&[(4, 5)]), None, "under 5%");
+        assert_eq!(fires(&[(4, 4)]), None, "under 5%, under 5 refused");
         assert_eq!(fires(&[(30, 0)]), None, "nothing refused");
+    }
+
+    /// The branch that asked, for the intervals of [`fires`].
+    fn branch(intervals: &[(i64, u64)]) -> Option<Branch> {
+        fires(intervals).map(|t| t.rule)
+    }
+
+    #[test]
+    fn test_branch_a_is_5_percent_lost_with_any_refusal() {
+        assert_eq!(branch(&[(5, 1)]), Some(Branch::A));
+        assert_eq!(branch(&[(12, 0), (0, 1)]), Some(Branch::A), "neighbours");
+        // Both met: (a) is the one named
+        assert_eq!(branch(&[(20, 40)]), Some(Branch::A));
+        let without_c = Rule {
+            low_loss: None,
+            ..Rule::default()
+        };
+        assert!(fires_with(without_c, &[(5, 1)]).is_some());
+        assert_eq!(fires_with(without_c, &[(4, 5)]), None, "(a) alone");
+    }
+
+    #[test]
+    fn test_branch_c_is_2_percent_lost_with_5_refusals_over_two_reports() {
+        assert_eq!(branch(&[(2, 5)]), Some(Branch::C));
+        assert_eq!(branch(&[(4, 30)]), Some(Branch::C));
+        // E2's netem run of 2026-12-23: 3.59% and ~14 refused in the one report of the overflow
+        assert_eq!(branch(&[(0, 0), (4, 14)]), Some(Branch::C));
+        // The refusals of the two neighbouring intervals add up, in any order
+        assert_eq!(branch(&[(3, 2), (0, 3)]), Some(Branch::C));
+        assert_eq!(branch(&[(0, 4), (3, 1)]), Some(Branch::C));
+        let c = fires(&[(3, 2), (0, 3)]).expect("(c)");
+        assert_eq!((c.too_old, c.viewer), (5, 1));
+        assert!((c.loss - 0.03).abs() < 1e-9);
+        assert_eq!(
+            c.to_string(),
+            "keyframe: proactive (rule c, loss 3.0%, too old 5, pacer wait 0 ms)"
+        );
+    }
+
+    #[test]
+    fn test_branch_c_needs_2_percent_and_5_refusals() {
+        assert_eq!(fires(&[(1, 50)]), None, "1% lost");
+        assert_eq!(fires(&[(1, 20), (1, 20)]), None, "1% in each");
+        assert_eq!(fires(&[(4, 4)]), None, "4 refused");
+        assert_eq!(fires(&[(4, 2), (0, 2)]), None, "4 refused in the two");
+        // Only two intervals count: the third one back is out
+        assert_eq!(fires(&[(3, 3), (0, 0), (0, 3)]), None, "two apart");
     }
 
     #[test]
@@ -412,7 +536,7 @@ mod tests {
         let late = rule.poll(link.now + S, 400 * MS, None).expect("1 s");
         assert_eq!(
             late.to_string(),
-            "keyframe: proactive (loss 20.0%, too old 5, pacer wait 400 ms)"
+            "keyframe: proactive (rule a, loss 20.0%, too old 5, pacer wait 400 ms)"
         );
         assert_eq!(rule.poll(link.now + S, CLEAR, None), None, "once");
     }

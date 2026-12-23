@@ -92,9 +92,11 @@ fn candidates() -> Vec<Candidate> {
         reports: 2,
         rise: Duration::from_millis(30),
     });
-    // As studied: a loss of 10% (the streamer's is 5% now), no limit to the wait, no cooldown
+    // As studied: a loss of 10% (the streamer's is 5% now, or 2% with 5 refusals), no limit to
+    // the wait, no cooldown
     let as_at_51 = Rule {
         loss: 0.10,
+        low_loss: None,
         ..Rule::default()
     };
     let idr_apart = |apart| {
