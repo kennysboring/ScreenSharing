@@ -1,8 +1,10 @@
-# Deploy: signaling server and coturn on one EC2 instance
+# Deploy: signaling server and coturn on one machine
 
-One instance (sa-east-1, `t3.micro`, Debian 13 or Ubuntu 24.04, amd64) runs the signaling
-server (HTTPS on 443, the ACME challenge on 80) and coturn (TURN relay). The streamer stays on
-your PC; viewers open `https://<ELASTIC_IP>/room/<id>`.
+One machine (here an EC2 instance: sa-east-1, `t3.micro`, Debian 13 or Ubuntu 24.04, amd64; the
+same steps work on any Linux VPS) runs the signaling server (HTTPS on 443, the ACME challenge on
+80) and coturn (TURN relay). The streamer stays on your PC; viewers open
+`https://<SERVER_NAME>/room/<id>`, where SERVER_NAME is the domain (or, on the IP-certificate
+path, the Elastic IP). Steps marked **(AWS)** are the only ones that depend on AWS.
 
 Nothing here creates AWS resources: do that in the console, in the order below. No file here
 holds a secret; secrets are generated on the instance and live only in `/etc/credstore`.
@@ -12,26 +14,68 @@ holds a secret; secrets are generated on the instance and live only in `/etc/cre
 | File | Goes to |
 |---|---|
 | `systemd/signaling-server.service` | `/etc/systemd/system/` |
-| `systemd/signaling.env.example` | `/etc/screensharing/signaling.env` (fill in the IP) |
+| `systemd/signaling.env.example` | `/etc/screensharing/signaling.env` (fill in SERVER_NAME) |
 | `systemd/cert-expiry-check.{service,timer}` | `/etc/systemd/system/` |
 | `systemd/traffic-cutoff.{service,timer}` | `/etc/systemd/system/` (set `TRAFFIC_IFACE`) |
 | `coturn/turnserver.conf.template` | `/etc/coturn/turnserver.conf.template` (fill in the IPs) |
 | `coturn/coturn-screensharing.conf` | `/etc/systemd/system/coturn.service.d/screensharing.conf` |
 | `scripts/*.sh` | `/usr/local/lib/screensharing/` (mode 0755, owner root) |
 
-## Security group (inbound)
+## Network
 
-| Port | Source | For |
-|---|---|---|
-| TCP 443 | 0.0.0.0/0 | viewer page, POST /rooms, WebSockets (TLS) |
-| TCP 80 | 0.0.0.0/0 | only the ACME http-01 challenge |
-| UDP 3478 | 0.0.0.0/0 | STUN / TURN |
-| TCP 3478 | 0.0.0.0/0 | TURN over TCP (networks that block UDP) |
-| TCP 5349 | 0.0.0.0/0 | TURN over TLS (optional) |
-| UDP 49160-49200 | 0.0.0.0/0 | relay ports (`min-port`/`max-port`) |
-| TCP 22 | your IP only | SSH (or none, with SSM Session Manager) |
+Inbound rules, the same in the AWS security group and in a VPS firewall:
 
-Never open: coturn's CLI (5766), port 3000. Require IMDSv2 on the instance.
+| Port | Source | For | Open at |
+|---|---|---|---|
+| TCP 443 | 0.0.0.0/0 | viewer page, POST /rooms, WebSockets (TLS) | step 2 |
+| TCP 80 | 0.0.0.0/0 | only the ACME http-01 challenge | step 2 |
+| TCP 22 | your IP only | SSH (or none, with SSM Session Manager or SSH over a VPN) | step 2 |
+| UDP 3478 | 0.0.0.0/0 | STUN / TURN | step 10, after coturn is verified |
+| TCP 5349 | 0.0.0.0/0 | TURN over TLS | step 10, after coturn is verified |
+| UDP 49160-49200 | 0.0.0.0/0 | relay ports (`min-port`/`max-port`) | step 10, after coturn is verified |
+
+coturn's ports open only once coturn runs with this configuration and passed the local checks
+of step 10: with the package's default configuration coturn accepts any user (its sample
+configuration: "by default no credentials mechanism is used") and has no `denied-peer-ip`, so
+it would relay into private addresses, the metadata service's included.
+
+Never open: TCP 3478 (coturn listens there, but no client is told to use it: the TURN URLs
+are UDP 3478 and TLS 5349; add `turn:SERVER_NAME:3478?transport=tcp` to
+`SCREENSHARING_TURN_URLS` first if you ever want it), UDP 5349 (DTLS, not offered), TCP
+49160-49200 (`no-tcp-relay`), coturn's CLI (5766), port 3000. **(AWS)** Require IMDSv2 on the
+instance.
+
+**Firewall on the machine (nftables).** **(AWS)** Optional: the security group already does
+it. **VPS: required**, unless the provider has a firewall in front of the machine with the same
+rules. `/etc/nftables.conf`, with YOUR_IP filled in:
+
+```
+#!/usr/sbin/nft -f
+flush ruleset
+table inet filter {
+    chain input {
+        type filter hook input priority filter; policy drop;
+        ct state established,related accept
+        ct state invalid drop
+        iif lo accept
+        meta l4proto { icmp, ipv6-icmp } accept
+        tcp dport { 80, 443 } accept
+        ip saddr YOUR_IP tcp dport 22 accept
+        # coturn: uncomment at step 10
+        # udp dport { 3478, 49160-49200 } accept
+        # tcp dport 5349 accept
+    }
+}
+```
+
+Check it with `nft -c -f /etc/nftables.conf`, apply it with `nft -f /etc/nftables.conf` while a
+second SSH session stays open (so a mistake does not lock you out), then
+`systemctl enable nftables`.
+
+These rules do not protect the machine from its own relay: what coturn relays to the machine's
+own private address (see "TURN: what coturn does") is local traffic, which comes in through
+`lo` and is taken by `iif lo accept`. Neither does the security group, which it never crosses.
+Only binding the machine's other UDP services to loopback does (step 10).
 
 ## Build (on your PC)
 
@@ -45,16 +89,86 @@ CC_x86_64_unknown_linux_musl=musl-gcc \
 file target/x86_64-unknown-linux-musl/release/signaling-server   # "statically linked"
 ```
 
+## Certificate
+
+### certbot
+
+**Domain path: the distribution's package is enough.** Debian 13 has certbot 4.0.0 and
+Ubuntu 24.04 has 2.9.0; both have `--deploy-hook`, `--dry-run`, `--webroot-path` and
+`certbot reconfigure` (certbot >= 2.3), and ship `certbot.timer`, which runs `certbot -q renew`
+twice a day (their cron entry stands aside under systemd):
+
+```sh
+apt install certbot
+systemctl list-timers certbot.timer
+```
+
+**IP path: certbot from snap**, since neither package has `--ip-address` (certbot >= 5.4
+needed; Ubuntu's 2.9.0 has no `--preferred-profile` either). Install only one certbot: two would
+mean two renewal timers.
+
+```sh
+apt install snapd && snap install core      # Debian; Ubuntu already has snapd
+snap install --classic certbot
+ln -s /snap/bin/certbot /usr/local/bin/certbot
+certbot --version
+systemctl list-timers snap.certbot.renew.timer   # the snap's renewal timer, twice a day
+```
+
+Either timer's `certbot renew` renews what is due and runs the deploy hook stored with each
+certificate.
+
+### By domain (the main path)
+
+A name you control, with an A record `SERVER_NAME -> ELASTIC_IP` and a TTL of 300 s, so moving
+to another machine (a VPS) is a DNS change. Let's Encrypt's usual certificate: 90 days,
+renewed by certbot 30 days before the end; `cert-expiry-check` warns 14 days before
+(`CERT_WARN_DAYS=14`, the unit's default).
+
+```sh
+# Test against the staging server: saves nothing, runs no hook
+certbot certonly --dry-run --standalone -d SERVER_NAME
+# Then the real one
+certbot certonly --standalone -d SERVER_NAME \
+  --deploy-hook /usr/local/lib/screensharing/certbot-deploy-hook.sh
+```
+
+### By IP (a fragile alternative)
+
+Without a domain, Let's Encrypt issues for the Elastic IP itself (shortlived profile). It is
+fragile:
+
+- it lasts about 6.7 days (160 hours), so certbot renews every ~2.7 days and a failed renewal
+  leaves 4 days at most to notice and fix it;
+- no IP certificate was ever issued with this setup;
+- that Safari on iOS and Chrome on Android accept it, for the page and for `turns:`, was not
+  checked;
+- the address in every link, in the streamer's command and in the certificate changes with the
+  machine.
+
+Needs certbot >= 5.4, from snap (above). SERVER_NAME is then the Elastic IP:
+
+```sh
+certbot certonly --dry-run --preferred-profile shortlived --standalone --ip-address ELASTIC_IP
+certbot certonly --preferred-profile shortlived --standalone --ip-address ELASTIC_IP \
+  --deploy-hook /usr/local/lib/screensharing/certbot-deploy-hook.sh
+```
+
+In `/etc/letsencrypt/renewal/ELASTIC_IP.conf` set `renew_before_expiry = 4 days` (after the
+`certbot reconfigure` of step 8, which rewrites that file), and make the alert match:
+`systemctl edit cert-expiry-check.service` with `[Service]` `Environment=CERT_WARN_DAYS=3`.
+
 ## Order of operation
 
-1. **Before anything else:** AWS Budgets, a zero-spend budget and a monthly cost budget with
-   e-mail alerts.
-2. In the console: the instance, an Elastic IP associated with it, the security group above,
-   IMDSv2 required.
-3. On the instance, as root:
+1. **(AWS) Before anything else:** AWS Budgets, a zero-spend budget and a monthly cost budget
+   with e-mail alerts.
+2. **(AWS)** In the console: the instance, an Elastic IP associated with it, IMDSv2 required,
+   and a security group with only the step-2 rules of the table (443, 80, 22). On a VPS: the
+   same rules in its firewall. Domain path: the A record (TTL 300).
+3. On the machine, as root:
    ```sh
    useradd --system --no-create-home --shell /usr/sbin/nologin screensharing
-   install -d -m 0755 /etc/screensharing /var/lib/screensharing/acme
+   install -d -m 0755 /etc/screensharing /var/lib/screensharing/acme /usr/local/lib/screensharing
    install -d -m 0750 -g screensharing /etc/screensharing/tls
    install -d -m 0700 /etc/credstore
    # The secrets: generated here, never copied anywhere else except to the streamer
@@ -62,59 +176,186 @@ file target/x86_64-unknown-linux-musl/release/signaling-server   # "statically l
    (umask 077; openssl rand -base64 33 | tr -d '\n' > /etc/credstore/screensharing-turn-secret)
    ```
    The room secret also goes to the streamer (`SCREENSHARING_ROOM_SECRET_FILE` on your PC, in
-   a 0600 file). The TURN secret stays on the instance.
-4. Copy the binary to `/usr/local/bin/signaling-server`, the scripts and the units (table
-   above); fill in `signaling.env` and the coturn template.
-5. coturn: `apt install coturn`, check `systemctl cat coturn` against the drop-in, then
-   `systemctl daemon-reload && systemctl enable --now coturn`.
-6. First certificate (certbot >= 5.4, from the distribution or snap), before the signaling
-   server holds port 80:
+   a 0600 file). The TURN secret stays on the machine.
+4. coturn, masked **before** it is installed: the Debian and Ubuntu packages enable and start
+   it at install, with their default configuration. A mask made by hand survives the install
+   (the package only removes masks it made itself).
    ```sh
-   certbot certonly --staging --preferred-profile shortlived --standalone \
-     --ip-address ELASTIC_IP --deploy-hook /usr/local/lib/screensharing/certbot-deploy-hook.sh
+   systemctl mask coturn
+   apt install coturn
+   turnserver --version          # 4.6.1 on Debian 13 and Ubuntu 24.04
    ```
-   If it works, the same without `--staging`.
-7. `systemctl enable --now signaling-server`. From now on port 80 belongs to it, so renewals use
-   the webroot:
+5. Copy the binary to `/usr/local/bin/signaling-server`, the scripts, the units and the coturn
+   drop-in (table above). Fill in `signaling.env` (SERVER_NAME) and the coturn template (the
+   IPs; on a VPS whose interface has the public address, `listening-ip` is that address and the
+   `external-ip` line goes), installed now that coturn's group exists:
+   `install -o root -g turnserver -m 0640 turnserver.conf.template /etc/coturn/`. Set
+   `TRAFFIC_IFACE` (`ip -br link`). Compare `systemctl cat coturn` with the drop-in, then
+   `systemctl daemon-reload`.
+6. certbot (above): the distribution's package for a domain, the snap for an IP.
+7. The first certificate, by domain or by IP (above), while port 80 is still free. No service
+   runs yet: the deploy hook only copies the files, to `/etc/screensharing/tls` and
+   `/etc/coturn/tls`.
+8. The signaling server, then renewals through its webroot (port 80 is now its):
    ```sh
-   certbot reconfigure --cert-name ELASTIC_IP --webroot \
-     --webroot-path /var/lib/screensharing/acme \
-     --deploy-hook /usr/local/lib/screensharing/certbot-deploy-hook.sh
+   systemctl enable --now signaling-server
+   certbot reconfigure --cert-name SERVER_NAME --webroot \
+     --webroot-path /var/lib/screensharing/acme
    certbot renew --dry-run
    ```
-   IP certificates last 160 hours. Make sure certbot renews well before the end: in
-   `/etc/letsencrypt/renewal/ELASTIC_IP.conf` set `renew_before_expiry = 4 days`, so a
-   renewal happens about every 2.7 days and the alert (below 3 days) means one was missed.
-8. `systemctl enable --now cert-expiry-check.timer traffic-cutoff.timer`.
-9. Test from a phone on mobile data, then watch the first month's bill.
+   `reconfigure` first makes a dry run (staging server) with the new settings, and saves them
+   only if it succeeds: on a failure the certificate stays on standalone, whose renewals would
+   fail with port 80 taken. Check that `/etc/letsencrypt/renewal/SERVER_NAME.conf` says
+   `authenticator = webroot`. The deploy hook of step 7 stays; giving `--deploy-hook` again
+   would only make certbot ask whether to run it in the dry run.
+9. coturn, last, with the certificate already in place:
+   ```sh
+   systemctl unmask coturn
+   systemctl enable --now coturn
+   ```
+10. Check coturn on the machine before opening its ports:
+    - `systemctl is-active coturn`: `active`;
+    - `ss -lntup | grep turnserver`: 3478 (UDP and TCP) and TCP 5349 on PRIVATE_IP, nothing on
+      5766;
+    - `journalctl -u coturn -b | grep -iE 'certificate|TLS'`: the certificate files found, no
+      "cannot find" or "listeners are disabled";
+    - `ls -l /run/coturn-screensharing/`: `turnserver.conf`, `-rw-------`, owner turnserver;
+    - `ss -Hlunp`: the UDP sockets on 0.0.0.0, `[::]` or PRIVATE_IP. coturn lets relayed
+      clients reach the machine's own private address (see "TURN: what coturn does"), so
+      anything listening there besides turnserver is reachable through the relay: know what
+      each one is, and stop or rebind to loopback what does not need the network.
 
-## TURN credentials: what coturn 4.18 does (measured)
+    Then open UDP 3478, TCP 5349 and UDP 49160-49200 (security group, or the commented
+    nftables lines), and from outside: `turnutils_stunclient SERVER_NAME` answers, and
+    `openssl s_client -connect SERVER_NAME:5349 -verify_hostname SERVER_NAME
+    -verify_return_error </dev/null` (`-verify_ip` on the IP path) ends with
+    `Verify return code: 0 (ok)`.
+11. `systemctl enable --now cert-expiry-check.timer traffic-cutoff.timer`.
+12. Test from a phone on mobile data, then watch the first month's bill.
 
-Tested on coturn 4.18.0 (Docker) with credentials from the signaling server and a minimal TURN
-client:
+## TLS reload: what coturn and the hook do (measured)
 
-- An expired credential cannot create a new allocation ("time-limited username timestamp is
-  in the past").
-- An allocation created before the credential expired is **not** dropped when it expires:
-  refreshes, new permissions and data keep working, even after the nonce goes stale and
-  coturn asks to re-authenticate (438): it accepts the expired credential again. An
-  allocation can therefore live on indefinitely while its client refreshes it.
-- Refreshing an allocation with a different, valid credential fails with 441 (Wrong
-  Credentials): a session's credential cannot be swapped.
+Measured in Docker on coturn 4.18.0 and on Debian 13's package, 4.6.1 (Ubuntu 24.04 packages
+the same version; its build was not run), with test certificates:
+
+- SIGUSR2 ("Reloading TLS certificates and keys") swaps the certificate of a TLS listener that
+  is up, and a TURN-over-TLS session open across it went on with no loss.
+- A coturn started without the certificate files has no TLS listener ("tls-listening-port 5349
+  is configured, but the TLS and DTLS listeners are disabled" on 4.18.0); SIGUSR2 after the
+  files appear does **not** open it; a restart does.
+- Given a certificate that does not match the key, SIGUSR2 keeps the current certificate
+  ("invalid private key" in the log) and coturn goes on.
+- The packaged unit has no ExecReload; the drop-in adds `ExecReload=/bin/kill -USR2 $MAINPID`.
+
+So the deploy hook reloads both services when they run (`systemctl try-reload-or-restart`,
+which does nothing to a stopped one, so the first issue works with nothing running; a stopped
+or masked coturn is left alone). For a running coturn it first looks for its TLS port: if
+nothing listens there, coturn started without the files, and the hook restarts it, which
+**drops every active relay**. That only happens after such a broken start; ordinary renewals
+do not touch sessions. A service whose copy failed is neither reloaded nor restarted, and the
+hook exits 1.
+
+## TURN: what coturn does (measured)
+
+Measured in Docker without network, with this template (test addresses, logs on stdout instead
+of syslog), a minimal TURN client and credentials computed as the signaling server computes
+them.
+
+**Measured on 4.6.1 (Debian 13's package) and on 4.18.0, with the same results:**
+
+- **Peers** (CreatePermission): 403 for 169.254.169.254, both ends of 10/8 and of 172.16/12,
+  192.168/16, both ends of 100.64/10, 127/8, 0/8 and multicast; allowed just outside 10/8 and
+  172.16/12 and for a public address. With `allow-loopback-peers` added, 127/8 is still 403
+  except an address allowed by name: `denied-peer-ip` covers it on its own. IPv6 peers get 443
+  (Peer Address Family Mismatch): the relay is IPv4 only, so the IPv6 `denied-peer-ip` lines
+  are never reached.
+- **Except the machine's own private address:** coturn allows it as a peer ("Whitelisting
+  external-ip private part" at start, from `external-ip=ELASTIC_IP/PRIVATE_IP`), while its
+  neighbours stay 403. A relayed client can send UDP to whatever listens on that address or on
+  0.0.0.0; step 10 lists those sockets.
+- **`max-bps`** limits each allocation **in each direction**: offered 2 MB/s, one delivered
+  1.07 MB/s (1.9 MB/s with no limit); on 4.6.1, offered 2 MB/s both ways at once, 1.00 MB/s to
+  the client and 1.02 MB/s to the peer. What goes over it is dropped.
+- **`bps-capacity`, left out of the template, is an admission limit:** each allocation reserves
+  `max-bps` from it, whatever it sends. With 3000000 / 1000000, 3 allocations at once on the
+  whole server: the 4th got "486 Allocation Bandwidth Quota Reached".
+- **Quotas:** the 9th allocation of one username and the 41st in all get "486 Allocation Quota
+  Reached". On 4.6.1, 5 viewers with 6 allocations each were all accepted.
+- **Credentials refused** (401, no allocation): none, a wrong password, one expired a minute
+  ago, a username without `:`, with a non-numeric or with an empty timestamp. 4.18.0 logs the
+  reason ("have expired", "are wrong", "Cannot find credentials"); 4.6.1 logged only two
+  "Cannot find credentials" lines for the six refusals.
+- **An expired credential keeps its allocation alive:** made with a credential valid for 4 s,
+  the allocation still took a Refresh and a new permission after it expired. With
+  `stale-nonce=3`, coturn asked for a new nonce (438) and accepted the expired credential
+  again.
+
+**Measured only on 4.6.1: does the pacer's traffic fit in `max-bps`?** Bursts as
+`send_pacer.rs` makes them at the default 4 Mbit/s target (an IDR of 100 KB at 3x, 12 Mbit/s,
+then 1.3x, 5.2 Mbit/s, without a pause), in 1200-byte packets, for 15 to 20 s:
+
+| Traffic | Mean | Lost, `max-bps=1000000` | Lost, `max-bps=1500000` |
+|---|---|---|---|
+| IDR every 4 s, 1 s or 0.5 s + 5.2 Mbit/s | 5.3 to 6.3 Mbit/s | 0 | 0 |
+| IDR of 150 KB every 1 s + 6.5 Mbit/s | 7.2 Mbit/s | 0 | 0 |
+| IDR every 1 s + 7.2 Mbit/s | 7.6 Mbit/s | 0.9% | 0 |
+| IDR every 1 s + 7.8 Mbit/s | 8.2 Mbit/s | 7.6% | 0 |
+| IDR every 1 s + 9.1 Mbit/s | 9.4 Mbit/s | 18.6% | 0 |
+
+So 1000000 is enough for the default target, IDR boost included. With `--bitrate` over about
+5 Mbit/s, raise it (1500000), and the worst case below with it.
+
+**Measured only on 4.18.0** (an earlier test): refreshing an allocation with a different, valid
+credential fails with 441 (Wrong Credentials): a session's credential cannot be swapped.
 
 So the 6-hour validity limits how long a credential can **start** allocations, not how long
 they last. Any viewer page receives a credential, so whoever copies one can keep a relay open.
 
 **Decision: accept the limits rather than restart coturn every day.** A daily restart would
-drop legitimate sessions too. What bounds the cost instead: `max-bps` (8 Mbit/s per session),
-`bps-capacity` (24 Mbit/s in total), `user-quota`/`total-quota`, `denied-peer-ip` (no private
-targets), and the 90 GB monthly traffic cutoff. Revisit if the traffic graphs show relaying
-that no room explains.
+drop legitimate sessions too. What bounds the traffic instead: `max-bps` (8 Mbit/s per
+allocation and direction), `total-quota` (40 allocations; `user-quota`, 8 per username),
+`denied-peer-ip` (no private targets but the machine's own address), and the 90 GB monthly
+traffic cutoff. Revisit if the traffic graphs show relaying that no room explains.
+
+**Decision: no `bps-capacity`,** since it refused viewers instead of slowing them. The price is
+a higher worst case: 40 x 8 Mbit/s = **320 Mbit/s, about 144 GB/h**, with every allocation full
+in one direction, as video is. `max-bps` counts each direction apart, so a client that fills
+both reaches twice that (640 Mbit/s, 288 GB/h). At 144 GB/h the 90 GB last under 40 minutes:
+the cutoff, not coturn, is what bounds the month's bill.
+
+The cutoff checks every minute (`AccuracySec=1s`), so the month can end over the 90 GB by what
+leaves in one interval: **2.4 GB at 320 Mbit/s, 4.9 GB at 640**, still under the 100 GB free.
+
+**How many viewers fit: the 5 a room admits.** Each viewer gets its own username, shared by the
+two ends of its connection: the browser and the streamer's side (`admit_viewer`, in the
+signaling server's `viewer.rs`). So `user-quota` bounds the pair, and 5 x 8 = 40 fits
+`total-quota` whatever each end opens (40 allocations, 8 per username, were accepted on 4.6.1).
+From webrtc-rs 0.21.1's code, the streamer opens one allocation per IPv4 interface of its PC but
+loopback and link-local (Docker bridges and VPNs count), only for the UDP URL: it skips
+`turns:`. With 5 such interfaces that leaves 3 for the browser, which is expected to open 2 (one
+per TURN URL) on a single network; over 8, the extra allocations are refused, not the viewer.
+Not covered: more than one full room at once, and allocations left by a browser that vanished,
+which hold their place until they expire (10 minutes by default).
 
 ## If something fails
 
-- **Renewal:** `cert-expiry-check.service` fails and logs a warning with under 3 days left.
-  `systemctl --failed` shows it; add `OnFailure=` to forward it to a notifier of your choice.
+- **Renewal:** `cert-expiry-check.service` checks both copies (the signaling server's and
+  coturn's) and fails when one ends within `CERT_WARN_DAYS` or is missing. The warning goes
+  **only** to the journal (`journalctl -t cert-expiry`) and the failed unit to
+  `systemctl --failed`: nothing is sent anywhere, so look, or add `OnFailure=` to forward it
+  to a notifier of your choice. certbot's own errors, the hook's included, are in
+  `/var/log/letsencrypt/letsencrypt.log`.
+- **The deploy hook, after a renewal that worked:** certbot does not run it again. It logs the
+  hook's failure, counts the renewal as done, and calls the hook only at the next one (about 60
+  days later for a domain certificate). Until then the services keep the previous certificate,
+  and `cert-expiry-check` warns only when that one is close to its end. Fix the cause and run
+  the hook by hand, as root:
+  ```sh
+  RENEWED_LINEAGE=/etc/letsencrypt/live/SERVER_NAME \
+    /usr/local/lib/screensharing/certbot-deploy-hook.sh; echo "exit $?"
+  ```
+  `exit 0` means both copies were replaced and the running services told to reload. It is safe
+  to repeat.
 - **Traffic:** at 90 GB sent in the month (AWS gives 100 GB free) `traffic-cutoff` stops
   coturn. Relayed viewers then fail; direct ones keep working. Start coturn again by hand next
   month.
