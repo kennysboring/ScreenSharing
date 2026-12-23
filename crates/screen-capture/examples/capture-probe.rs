@@ -33,9 +33,12 @@
 //! average QP in each whole second, its QP average and highest and P-frame sizes, what the misc
 //! buffers carry (peak, Mesa's target, QP range, VBV) and whether Mesa hands them to the
 //! firmware (only when the target changes, see
-//! `vaapi_encoder::rate::reaches_firmware`); for each step also the frames until it showed, the
-//! largest 0.5 s in its first second against the new VBV, and the IDRs off the GOP grid (a step
-//! must cause none). It also says where Mesa's rate control GOP restarts (960 pictures with
+//! `vaapi_encoder::rate::reaches_firmware`); for each step also when it showed in the rate
+//! (against the stream's own rate in the second before it when going up, see
+//! `screen_capture::frame_stats::RateEffect`) and in the P frames' QP (`QpEffect`: the first
+//! one 2 or more from the second before, and whether an IDR came in between), the largest
+//! 0.5 s in its first second against the new VBV, and the IDRs off the GOP grid (a step must
+//! cause none). It also says where Mesa's rate control GOP restarts (960 pictures with
 //! this GOP; `vaapi_encoder::rate::mesa_rc_gop_frames`), to compare with the rates.
 //!
 //! Diagnostics build (`--features capture,diagnostics`):
@@ -854,7 +857,12 @@ fn report_frame_sizes(
     use screen_capture::frame_stats::{self, Frame, Sizes};
     let frames: Vec<Frame> = pictures
         .iter()
-        .map(|&(pts, idr, bytes, _)| Frame { pts, idr, bytes })
+        .map(|&(pts, idr, bytes, qp)| Frame {
+            pts,
+            idr,
+            bytes,
+            qp,
+        })
         .collect();
     // QP of the pictures from `from` (pts) until `to`: average, highest, how many read
     let qp_of = |from: Duration, to: Option<Duration>| {
@@ -1011,13 +1019,13 @@ fn report_frame_sizes(
     for (n, r) in reports.iter().enumerate() {
         let next = steps.get(n + 1).map(|&(at, _)| at);
         eprintln!(
-            "probe: step at {:.1} s, {} -> {} kbit/s: frames until it showed: {}; largest 0.5 s \
-             in its first second {:.0} kbit (new VBV {:.0} kbit); IDRs {} ({} off the GOP); {}",
+            "probe: step at {:.1} s, {} -> {} kbit/s: {}; {}; largest 0.5 s in its first second \
+             {:.0} kbit (new VBV {:.0} kbit); IDRs {} ({} off the GOP); {}",
             r.at.saturating_sub(origin).as_secs_f64(),
             r.from_bps / 1000,
             r.to_bps / 1000,
-            r.frames_to_effect
-                .map_or("not within the step".to_owned(), |n| n.to_string()),
+            rate_effect(r),
+            qp_effect(r.qp_effect),
             r.max_half_second_bits as f64 / 1000.0,
             r.vbv_bits as f64 / 1000.0,
             r.idrs,
@@ -1035,6 +1043,59 @@ fn report_frame_sizes(
         );
         eprintln!("probe:   {}", seconds_line(r.at, next));
         eprintln!("probe:   P sizes: {}", p_sizes(r.at, next));
+    }
+}
+
+/// A step's [`screen_capture::frame_stats::RateEffect`], for the step line.
+#[cfg(feature = "diagnostics")]
+fn rate_effect(r: &screen_capture::frame_stats::StepReport) -> String {
+    use screen_capture::frame_stats::RateEffect;
+    let kbit = |bits: usize| bits as f64 / 1000.0;
+    match r.rate_effect {
+        RateEffect::Shown(n) => format!("rate showed after {n} frames"),
+        RateEffect::SameRate => "rate kept".to_owned(),
+        RateEffect::AlreadyThere => "rate already under the new one before the step".to_owned(),
+        RateEffect::NotWithin {
+            threshold_bits,
+            closest_bits,
+        } if r.to_bps < r.from_bps => format!(
+            "rate never fit the new one within the step (0.5 s at most {:.0} kbit, lowest {:.0})",
+            kbit(threshold_bits),
+            kbit(closest_bits)
+        ),
+        RateEffect::NotWithin {
+            threshold_bits,
+            closest_bits,
+        } => format!(
+            "rate never above the stream's before the step (0.5 s over {:.0} kbit, highest {:.0})",
+            kbit(threshold_bits),
+            kbit(closest_bits)
+        ),
+    }
+}
+
+/// A step's [`screen_capture::frame_stats::QpEffect`], for the step line.
+#[cfg(feature = "diagnostics")]
+fn qp_effect(effect: screen_capture::frame_stats::QpEffect) -> String {
+    use screen_capture::frame_stats::{QP_MOVE, QpEffect};
+    match effect {
+        QpEffect::Moved {
+            frames,
+            after,
+            from,
+            to,
+            since_idr,
+        } => format!(
+            "P-frame QP {from} -> {to} after {frames} frames ({} ms), {}",
+            after.as_millis(),
+            since_idr.map_or("no IDR in between".to_owned(), |k| format!(
+                "{k} frames after the IDR that followed the step"
+            ))
+        ),
+        QpEffect::Stayed { qp } => {
+            format!("P-frame QP stayed within {} of {qp}", QP_MOVE - 1)
+        }
+        QpEffect::NotRead => "P-frame QP not read".to_owned(),
     }
 }
 
