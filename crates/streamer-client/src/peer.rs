@@ -385,6 +385,9 @@ async fn make_offer_with(
         payload_type: 102,
     };
 
+    // The video stream's: neither the RTCP about any other nor its packets are the rate
+    // controller's business
+    let ssrc = rand::random::<u32>();
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(video_codec.clone(), RtpCodecKind::Video)?;
     // Last in the chain: hands PLI/FIR to the session as track events, recording the NACKs and
@@ -394,11 +397,11 @@ async fn make_offer_with(
     let registry = interceptors(&mut media_engine, responder)?
         .with(
             Slot::from(FORWARDER_SLOT),
-            KeyframeRequestForwarder::with_link(Arc::clone(&link)),
+            KeyframeRequestForwarder::new(Arc::clone(&link), ssrc),
         )
         .with(
             Slot::from(RESEND_COUNTER_SLOT),
-            ResendCounter::new(Arc::clone(&link)),
+            ResendCounter::new(Arc::clone(&link), ssrc),
         );
 
     let (connected_tx, connected_rx) = channel::<()>(1);
@@ -421,7 +424,6 @@ async fn make_offer_with(
         .build()
         .await?;
 
-    let ssrc = rand::random::<u32>();
     // RTP track: the session packetizes and timestamps the frames itself (see `rtp`)
     let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
         "stream".to_string(),
@@ -480,6 +482,7 @@ async fn negotiated_payload_type(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
     use std::time::Duration;
     use tokio::sync::broadcast;
     use webrtc::media_stream::Track;
@@ -774,7 +777,8 @@ mod tests {
         relay
     }
 
-    /// The viewer's side: counts the RTP packets it gets.
+    /// The viewer's side: counts the RTP packets it gets, and asks for a keyframe of the first
+    /// one's stream, then of a stream there is not.
     struct Viewer {
         gathered: tokio::sync::mpsc::Sender<()>,
         packets: Arc<std::sync::atomic::AtomicU32>,
@@ -792,10 +796,20 @@ mod tests {
             use webrtc::media_stream::track_remote::TrackRemoteEvent;
             let packets = Arc::clone(&self.packets);
             tokio::spawn(async move {
+                let pli = |media_ssrc: u32| -> Vec<Box<dyn rtc::rtcp::Packet>> {
+                    vec![Box::new(PictureLossIndication {
+                        sender_ssrc: 1,
+                        media_ssrc,
+                    })]
+                };
                 while let Some(event) = track.poll().await {
                     match event {
-                        TrackRemoteEvent::OnRtpPacket(_) => {
-                            packets.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        TrackRemoteEvent::OnRtpPacket(packet) => {
+                            let ssrc = packet.header.ssrc;
+                            if packets.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                                let _ = track.write_rtcp(pli(ssrc)).await;
+                                let _ = track.write_rtcp(pli(ssrc.wrapping_add(1))).await;
+                            }
                         }
                         TrackRemoteEvent::OnEnded => break,
                         _ => {}
@@ -854,6 +868,7 @@ mod tests {
                     packets: Arc::clone(&packets),
                 }))
                 .with_udp_addrs(vec!["127.0.0.1:0"])
+                .with_interceptor_registry(configure_rtcp_reports(Registry::new()))
                 .build()
                 .await
                 .expect("viewer peer"),
@@ -958,6 +973,28 @@ mod tests {
             assert!(start.elapsed() < limit, "{what}: not within {limit:?}");
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_the_viewers_rtcp_about_the_video_is_recorded() {
+        // The SSRC the RTCP is filtered by is the one on the wire: over a real connection the
+        // viewer's reports come through, with an RTT, and so does the PLI for the stream it
+        // gets, but not the one for another stream
+        let (session, _relay, _packets, _frames, _failed, _viewer) = connected_session().await;
+        let link = Arc::clone(&session.link);
+        let mut rtt = None;
+        wait_until(
+            "a report with an RTT",
+            std::time::Duration::from_secs(10),
+            || {
+                let last = feedback::snapshot(&link).last_report;
+                rtt = rtt.or(last.and_then(|r| r.rtt));
+                rtt.is_some()
+            },
+        )
+        .await;
+        assert!(rtt < Some(std::time::Duration::from_millis(500)), "{rtt:?}");
+        assert_eq!(feedback::snapshot(&link).keyframe_requests, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]

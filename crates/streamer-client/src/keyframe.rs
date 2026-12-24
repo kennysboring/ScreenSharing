@@ -10,7 +10,8 @@
 //! `DeliverToApplication`; on the default chain it stops at the interceptors. The forwarder below
 //! marks PLI and FIR (and drops the rest, which the other interceptors already used), so they
 //! show up as `TrackLocalEvent::OnRtcpPacket` on the session's track. Before dropping it, it
-//! records what the NACKs and receiver reports say about the link (see `feedback`).
+//! records what the NACKs and receiver reports say about the link (see `feedback`). Both look
+//! only at what the browser says about the video stream, by its SSRC.
 
 use crate::feedback::{self, SharedLink, UniqueNacks, record_rtcp};
 use rtc::{
@@ -36,6 +37,19 @@ pub fn is_keyframe_request(packet: &dyn rtcp::Packet) -> bool {
     packet.is::<PictureLossIndication>() || packet.is::<FullIntraRequest>()
 }
 
+/// Whether an RTCP packet asks for a keyframe of the stream `ssrc`. A PLI names the stream in its
+/// header; a FIR in its entries (RFC 5104 4.3.1.2: the header's media SSRC is not used).
+fn asks_for_keyframe_of(packet: &dyn rtcp::Packet, ssrc: u32) -> bool {
+    let packet = packet.as_any();
+    if let Some(pli) = packet.downcast_ref::<PictureLossIndication>() {
+        pli.media_ssrc == ssrc
+    } else if let Some(fir) = packet.downcast_ref::<FullIntraRequest>() {
+        fir.fir.iter().any(|entry| entry.ssrc == ssrc)
+    } else {
+        false
+    }
+}
+
 /// Whether a compound RTCP packet contains a keyframe request.
 pub fn contains_keyframe_request(packets: &[Box<dyn rtcp::Packet>]) -> bool {
     packets
@@ -43,22 +57,26 @@ pub fn contains_keyframe_request(packets: &[Box<dyn rtcp::Packet>]) -> bool {
         .any(|packet| is_keyframe_request(packet.as_ref()))
 }
 
-/// Passes inbound PLI and FIR to the application and drops every other inbound RTCP packet.
-/// Outbound traffic goes through untouched.
-#[derive(Default)]
+/// Passes the video stream's inbound PLI and FIR to the application and drops every other
+/// inbound RTCP packet. Outbound traffic goes through untouched.
 pub struct KeyframeRequestForwarder {
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
     /// Where the NACKs and receiver reports are recorded
     link: SharedLink,
     unique_nacks: UniqueNacks,
+    /// The video stream's SSRC: RTCP about any other is not recorded nor passed on
+    video_ssrc: u32,
 }
 
 impl KeyframeRequestForwarder {
-    pub fn with_link(link: SharedLink) -> Self {
+    pub fn new(link: SharedLink, video_ssrc: u32) -> Self {
         Self {
+            read_queue: VecDeque::new(),
+            write_queue: VecDeque::new(),
             link,
-            ..Self::default()
+            unique_nacks: UniqueNacks::default(),
+            video_ssrc,
         }
     }
 }
@@ -72,10 +90,16 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for KeyframeRequestForwarder {
 
     fn handle_read(&mut self, mut msg: TaggedPacket) -> Result<(), Self::Error> {
         if let Packet::Rtcp(packets) = &msg.message.packet {
-            record_rtcp(&self.link, &mut self.unique_nacks, packets, msg.now);
+            record_rtcp(
+                &self.link,
+                self.video_ssrc,
+                &mut self.unique_nacks,
+                packets,
+                msg.now,
+            );
             let requests: Vec<Box<dyn rtcp::Packet>> = packets
                 .iter()
-                .filter(|packet| is_keyframe_request(packet.as_ref()))
+                .filter(|packet| asks_for_keyframe_of(packet.as_ref(), self.video_ssrc))
                 .cloned()
                 .collect();
             if requests.is_empty() {
@@ -115,21 +139,48 @@ impl Interceptor for KeyframeRequestForwarder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rtc::{interceptor::AttributedPacket, rtcp::receiver_report::ReceiverReport, rtp};
+    use rtc::{
+        interceptor::AttributedPacket,
+        rtcp::{payload_feedbacks::full_intra_request::FirEntry, receiver_report::ReceiverReport},
+        rtp,
+    };
 
-    fn pli() -> Box<dyn rtcp::Packet> {
+    /// The streams' SSRCs in these tests
+    const VIDEO: u32 = 2;
+    const AUDIO: u32 = 3;
+
+    fn forwarder() -> KeyframeRequestForwarder {
+        KeyframeRequestForwarder::new(SharedLink::default(), VIDEO)
+    }
+
+    fn pli_for(media_ssrc: u32) -> Box<dyn rtcp::Packet> {
         Box::new(PictureLossIndication {
             sender_ssrc: 1,
-            media_ssrc: 2,
+            media_ssrc,
+        })
+    }
+
+    fn pli() -> Box<dyn rtcp::Packet> {
+        pli_for(VIDEO)
+    }
+
+    /// As browsers send it: the header's media SSRC is 0, the streams are in the entries
+    fn fir_for(ssrcs: &[u32]) -> Box<dyn rtcp::Packet> {
+        Box::new(FullIntraRequest {
+            sender_ssrc: 1,
+            media_ssrc: 0,
+            fir: ssrcs
+                .iter()
+                .map(|&ssrc| FirEntry {
+                    ssrc,
+                    sequence_number: 1,
+                })
+                .collect(),
         })
     }
 
     fn fir() -> Box<dyn rtcp::Packet> {
-        Box::new(FullIntraRequest {
-            sender_ssrc: 1,
-            media_ssrc: 2,
-            fir: vec![],
-        })
+        fir_for(&[VIDEO])
     }
 
     fn receiver_report() -> Box<dyn rtcp::Packet> {
@@ -160,7 +211,7 @@ mod tests {
 
     #[test]
     fn test_forwarder_keeps_only_keyframe_requests_and_marks_them() {
-        let mut forwarder = KeyframeRequestForwarder::default();
+        let mut forwarder = forwarder();
         forwarder
             .handle_read(tagged(Packet::Rtcp(vec![receiver_report(), pli()])))
             .unwrap();
@@ -178,8 +229,42 @@ mod tests {
     }
 
     #[test]
+    fn test_forwarder_passes_only_the_videos_requests() {
+        // (what arrives, how many go on)
+        for (packets, kept) in [
+            (vec![pli_for(AUDIO)], 0),
+            (vec![fir_for(&[AUDIO])], 0),
+            (vec![fir_for(&[])], 0),
+            (vec![pli_for(AUDIO), pli()], 1),
+            (vec![pli(), pli_for(AUDIO)], 1),
+            (vec![fir_for(&[AUDIO, VIDEO])], 1),
+            (vec![fir()], 1),
+        ] {
+            let mut forwarder = forwarder();
+            forwarder
+                .handle_read(tagged(Packet::Rtcp(packets)))
+                .unwrap();
+            let passed = match forwarder.poll_read().map(|out| out.message.packet) {
+                Some(Packet::Rtcp(packets)) => {
+                    assert!(
+                        packets
+                            .iter()
+                            .all(|p| asks_for_keyframe_of(p.as_ref(), VIDEO))
+                    );
+                    packets.len()
+                }
+                Some(_) => panic!("expected RTCP"),
+                None => 0,
+            };
+            assert_eq!(passed, kept);
+            let counted = feedback::snapshot(&forwarder.link).keyframe_requests;
+            assert_eq!(counted, u64::from(kept > 0));
+        }
+    }
+
+    #[test]
     fn test_forwarder_drops_rtcp_without_keyframe_requests() {
-        let mut forwarder = KeyframeRequestForwarder::default();
+        let mut forwarder = forwarder();
         forwarder
             .handle_read(tagged(Packet::Rtcp(vec![receiver_report()])))
             .unwrap();
@@ -188,7 +273,7 @@ mod tests {
 
     #[test]
     fn test_forwarder_passes_rtp_through_unmarked() {
-        let mut forwarder = KeyframeRequestForwarder::default();
+        let mut forwarder = forwarder();
         forwarder
             .handle_read(tagged(Packet::Rtp(rtp::Packet::default())))
             .unwrap();

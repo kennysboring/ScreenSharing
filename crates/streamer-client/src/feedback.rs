@@ -175,10 +175,14 @@ pub fn jitter(units: u32) -> Duration {
     Duration::from_secs_f64(f64::from(units) / f64::from(VIDEO_CLOCK_RATE))
 }
 
-/// Takes what the RTCP in `packets` says about the link: NACKs and receiver reports. The
-/// sender report times are the wall clock, as webrtc-rs's sender reports use (`now` for when).
+/// Takes what the RTCP in `packets` says about the video stream, `video_ssrc`: its NACKs and its
+/// blocks of the receiver reports. What it says about any other stream of the session is left
+/// out: the rate controller, the resend interval and the backpressure follow the video alone.
+/// The sender report times are the wall clock, as webrtc-rs's sender reports use (`now` for
+/// when).
 pub fn record_rtcp(
     link: &SharedLink,
+    video_ssrc: u32,
     unique: &mut UniqueNacks,
     packets: &[Box<dyn rtcp::Packet>],
     now: Instant,
@@ -186,6 +190,9 @@ pub fn record_rtcp(
     for packet in packets {
         let packet = packet.as_any();
         if let Some(nack) = packet.downcast_ref::<TransportLayerNack>() {
+            if nack.media_ssrc != video_ssrc {
+                continue;
+            }
             let asked = packets_asked(nack);
             let fresh = unique.count(nack, now);
             update(link, |c| {
@@ -194,8 +201,8 @@ pub fn record_rtcp(
                 c.packets_asked_unique += fresh;
             });
         } else if let Some(report) = packet.downcast_ref::<ReceiverReport>()
-            // One outbound stream per session: its block is the only one
-            && let Some(block) = report.reports.first()
+            // One block per stream received, in any order, or in reports of their own
+            && let Some(block) = report.reports.iter().find(|b| b.ssrc == video_ssrc)
         {
             let measured = rtt(
                 ntp_middle(SystemTime::now()),
@@ -247,24 +254,27 @@ impl UniqueNacks {
     }
 }
 
-/// Counts the RTP packets that leave, telling new ones from retransmissions by sequence number
-/// (a packet not newer than the newest sent is a resend). Passes everything through.
+/// Counts the video stream's RTP packets that leave, telling new ones from retransmissions by
+/// sequence number (a packet not newer than the newest sent is a resend). Only the video's: the
+/// rate controller takes them as what the encoder sent, and compares them with the reports about
+/// the video. Passes everything through.
 pub struct ResendCounter {
     link: SharedLink,
-    newest: HashMap<u32, u16>,
-    /// Per stream: the RTP timestamp of the access unit being sent, and whether it is a
-    /// keyframe's
-    unit: HashMap<u32, (u32, bool)>,
+    video_ssrc: u32,
+    newest: Option<u16>,
+    /// The RTP timestamp of the access unit being sent, and whether it is a keyframe's
+    unit: Option<(u32, bool)>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }
 
 impl ResendCounter {
-    pub fn new(link: SharedLink) -> Self {
+    pub fn new(link: SharedLink, video_ssrc: u32) -> Self {
         Self {
             link,
-            newest: HashMap::new(),
-            unit: HashMap::new(),
+            video_ssrc,
+            newest: None,
+            unit: None,
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
         }
@@ -322,20 +332,18 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for ResendCounter {
     }
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
-        if let Packet::Rtp(packet) = &msg.message.packet {
+        if let Packet::Rtp(packet) = &msg.message.packet
+            && packet.header.ssrc == self.video_ssrc
+        {
             let seq = packet.header.sequence_number;
-            let newest = self.newest.get(&packet.header.ssrc).copied();
-            if newest.is_none_or(|newest| is_newer(seq, newest)) {
-                self.newest.insert(packet.header.ssrc, seq);
+            if self.newest.is_none_or(|newest| is_newer(seq, newest)) {
+                self.newest = Some(seq);
                 let bytes = packet.payload.len() as u64;
                 let idr = starts_idr(&packet.payload);
                 // A keyframe's access unit: every packet with its timestamp, from the first
                 // one that shows it (the STAP-A with the SPS comes first)
                 let timestamp = packet.header.timestamp;
-                let unit = self
-                    .unit
-                    .entry(packet.header.ssrc)
-                    .or_insert((timestamp, false));
+                let unit = self.unit.get_or_insert((timestamp, false));
                 if unit.0 != timestamp {
                     *unit = (timestamp, false);
                 }
@@ -478,10 +486,18 @@ mod tests {
         rtp,
     };
 
+    /// The streams' SSRCs in these tests
+    const VIDEO: u32 = 2;
+    const AUDIO: u32 = 3;
+
     fn nack(pairs: &[(u16, u16)]) -> Box<dyn rtcp::Packet> {
+        nack_for(VIDEO, pairs)
+    }
+
+    fn nack_for(media_ssrc: u32, pairs: &[(u16, u16)]) -> Box<dyn rtcp::Packet> {
         Box::new(TransportLayerNack {
             sender_ssrc: 1,
-            media_ssrc: 2,
+            media_ssrc,
             nacks: pairs
                 .iter()
                 .map(|&(packet_id, lost_packets)| NackPair {
@@ -543,6 +559,7 @@ mod tests {
         let now = Instant::now();
         record_rtcp(
             &link,
+            VIDEO,
             &mut UniqueNacks::default(),
             &[report, nack(&[(5, 1)])],
             now,
@@ -560,9 +577,112 @@ mod tests {
         assert_eq!(r.rtt, None, "the report echoes no sender report");
     }
 
+    /// A report block per stream, with values that tell them apart: the video's says 25% lost,
+    /// 5 ms of jitter and an RTT of 100 ms, the audio's 50%, 40 ms and 900 ms.
+    fn block(ssrc: u32) -> ReceptionReport {
+        let (fraction_lost, jitter, rtt_units, last_sequence_number, total_lost) = if ssrc == VIDEO
+        {
+            (64, 450, 6_554, 1_000, 7)
+        } else {
+            (128, 3_600, 58_982, 50, 90)
+        };
+        ReceptionReport {
+            ssrc,
+            fraction_lost,
+            jitter,
+            last_sender_report: ntp_middle(SystemTime::now()).wrapping_sub(rtt_units),
+            last_sequence_number,
+            total_lost,
+            ..Default::default()
+        }
+    }
+
+    fn report(ssrcs: &[u32]) -> Box<dyn rtcp::Packet> {
+        Box::new(ReceiverReport {
+            ssrc: 1,
+            reports: ssrcs.iter().map(|&ssrc| block(ssrc)).collect(),
+            ..Default::default()
+        })
+    }
+
+    #[test]
+    fn test_only_the_videos_report_block_is_recorded() {
+        // Both blocks in either order, the video's alone, and one report for each stream
+        for packets in [
+            vec![report(&[VIDEO, AUDIO])],
+            vec![report(&[AUDIO, VIDEO])],
+            vec![report(&[VIDEO])],
+            vec![report(&[VIDEO]), report(&[AUDIO])],
+            vec![report(&[AUDIO]), report(&[VIDEO])],
+        ] {
+            let link = SharedLink::default();
+            let now = Instant::now();
+            record_rtcp(&link, VIDEO, &mut UniqueNacks::default(), &packets, now);
+            let c = snapshot(&link);
+            assert_eq!(c.reports, 1);
+            let r = c.last_report.expect("the video's report");
+            assert_eq!(r.at, now);
+            assert!((r.fraction_lost - 0.25).abs() < 1e-9);
+            assert_eq!(r.jitter, Duration::from_millis(5));
+            assert_eq!((r.highest_seq, r.total_lost), (1_000, 7));
+            let rtt = r.rtt.expect("an RTT");
+            assert!(rtt >= Duration::from_millis(99) && rtt < Duration::from_millis(500));
+        }
+    }
+
+    #[test]
+    fn test_a_report_about_the_audio_alone_changes_nothing() {
+        let link = SharedLink::default();
+        let mut unique = UniqueNacks::default();
+        let now = Instant::now();
+        record_rtcp(&link, VIDEO, &mut unique, &[report(&[AUDIO])], now);
+        assert_eq!(snapshot(&link).reports, 0);
+        assert!(snapshot(&link).last_report.is_none());
+        // After a video report, that one stays the last: the audio's does not refresh the time
+        // the backpressure counts the session by, nor hide the RTT
+        record_rtcp(&link, VIDEO, &mut unique, &[report(&[VIDEO])], now);
+        let before = snapshot(&link).last_report;
+        let later = now + Duration::from_secs(1);
+        record_rtcp(&link, VIDEO, &mut unique, &[report(&[AUDIO])], later);
+        assert_eq!(snapshot(&link).reports, 1);
+        assert_eq!(snapshot(&link).last_report, before);
+    }
+
+    #[test]
+    fn test_only_the_videos_nacks_are_counted() {
+        let link = SharedLink::default();
+        let mut unique = UniqueNacks::default();
+        let now = Instant::now();
+        // The same sequence numbers in both streams: the audio's do not make the video's repeats
+        record_rtcp(
+            &link,
+            VIDEO,
+            &mut unique,
+            &[nack_for(AUDIO, &[(5, 0b11)])],
+            now,
+        );
+        let c = snapshot(&link);
+        assert_eq!(
+            (c.nacks, c.packets_asked, c.packets_asked_unique),
+            (0, 0, 0)
+        );
+        record_rtcp(
+            &link,
+            VIDEO,
+            &mut unique,
+            &[nack_for(AUDIO, &[(5, 1)]), nack(&[(5, 1)])],
+            now,
+        );
+        let c = snapshot(&link);
+        assert_eq!(
+            (c.nacks, c.packets_asked, c.packets_asked_unique),
+            (1, 2, 2)
+        );
+    }
+
     fn rtp_packet(seq: u16, payload: usize) -> TaggedPacket {
         let mut packet = rtp::Packet::default();
-        packet.header.ssrc = 7;
+        packet.header.ssrc = VIDEO;
         packet.header.sequence_number = seq;
         packet.payload = vec![0u8; payload].into();
         TaggedPacket {
@@ -575,7 +695,7 @@ mod tests {
     #[test]
     fn test_resend_counter_tells_resends_by_sequence_number() {
         let link = SharedLink::default();
-        let mut counter = ResendCounter::new(Arc::clone(&link));
+        let mut counter = ResendCounter::new(Arc::clone(&link), VIDEO);
         // New packets across the wraparound, then two resends of older ones
         for seq in [65_534, 65_535, 0, 1] {
             counter.handle_write(rtp_packet(seq, 1000)).unwrap();
@@ -594,6 +714,43 @@ mod tests {
         );
         // Everything goes on
         assert_eq!(std::iter::from_fn(|| counter.poll_write()).count(), 6);
+    }
+
+    #[test]
+    fn test_resend_counter_counts_only_the_video() {
+        let link = SharedLink::default();
+        let mut counter = ResendCounter::new(Arc::clone(&link), VIDEO);
+        let audio = |seq: u16, first: u8| {
+            let mut tagged = rtp_packet(seq, 240);
+            if let Packet::Rtp(packet) = &mut tagged.message.packet {
+                packet.header.ssrc = AUDIO;
+                // Opus bytes can look like an IDR's (0x65)
+                packet.payload = vec![first; 240].into();
+            }
+            tagged
+        };
+        // Audio before any video: nothing was sent, as far as the rate controller goes
+        counter.handle_write(audio(900, 0x65)).unwrap();
+        assert_eq!(snapshot(&link), LinkCounters::default());
+        // Between the video's packets, with numbers that would make those look like resends
+        counter.handle_write(rtp_packet(1, 1000)).unwrap();
+        counter.handle_write(audio(901, 0x65)).unwrap();
+        counter.handle_write(rtp_packet(2, 1000)).unwrap();
+        counter.handle_write(audio(900, 0x65)).unwrap();
+        let c = snapshot(&link);
+        assert_eq!(
+            (
+                c.packets_sent,
+                c.bytes_sent,
+                c.packets_resent,
+                c.bytes_resent,
+                c.keyframes_sent,
+                c.keyframe_bytes_sent
+            ),
+            (2, 2000, 0, 0, 0, 0)
+        );
+        // Everything goes on, the audio too
+        assert_eq!(std::iter::from_fn(|| counter.poll_write()).count(), 5);
     }
 
     #[test]
@@ -617,10 +774,10 @@ mod tests {
     #[test]
     fn test_resend_counter_counts_the_keyframes_access_unit_bytes() {
         let link = SharedLink::default();
-        let mut counter = ResendCounter::new(Arc::clone(&link));
+        let mut counter = ResendCounter::new(Arc::clone(&link), VIDEO);
         let packet = |seq: u16, timestamp: u32, payload: Vec<u8>| {
             let mut p = rtp::Packet::default();
-            p.header.ssrc = 7;
+            p.header.ssrc = VIDEO;
             p.header.sequence_number = seq;
             p.header.timestamp = timestamp;
             p.payload = payload.into();
@@ -682,7 +839,7 @@ mod tests {
     #[test]
     fn test_resend_counter_counts_idrs_once_and_not_their_resends() {
         let link = SharedLink::default();
-        let mut counter = ResendCounter::new(Arc::clone(&link));
+        let mut counter = ResendCounter::new(Arc::clone(&link), VIDEO);
         let mut idr_start = rtp_packet(10, 0);
         if let Packet::Rtp(p) = &mut idr_start.message.packet {
             p.payload = vec![0x7c, 0x85, 0x88].into();
@@ -703,7 +860,7 @@ mod tests {
         // 200 000 packets (three wraps of the u16 sequence number), every 100th resent right
         // away and every 1 000th resent again 3 000 packets later, across a wrap when it falls so
         let link = SharedLink::default();
-        let mut counter = ResendCounter::new(Arc::clone(&link));
+        let mut counter = ResendCounter::new(Arc::clone(&link), VIDEO);
         let (mut resends, mut late) = (0u64, 0u64);
         for n in 0u32..200_000 {
             let seq = n as u16;
@@ -728,7 +885,7 @@ mod tests {
     #[test]
     fn test_resend_counter_after_the_wrap_counts_a_pre_wrap_resend() {
         let link = SharedLink::default();
-        let mut counter = ResendCounter::new(Arc::clone(&link));
+        let mut counter = ResendCounter::new(Arc::clone(&link), VIDEO);
         for seq in [65_530, 65_535, 0, 2] {
             counter.handle_write(rtp_packet(seq, 1)).unwrap();
         }
@@ -818,6 +975,7 @@ mod tests {
         let rtt = |link: &SharedLink| snapshot(link).last_report.and_then(|r| r.rtt);
         record_rtcp(
             &link,
+            VIDEO,
             &mut UniqueNacks::default(),
             &[rr(lsr)],
             Instant::now(),
@@ -827,6 +985,7 @@ mod tests {
         // The next report, before a new sender report came: the same way out, no new RTT
         record_rtcp(
             &link,
+            VIDEO,
             &mut UniqueNacks::default(),
             &[rr(lsr)],
             Instant::now(),
@@ -836,6 +995,7 @@ mod tests {
         // A new sender report echoed: an RTT again
         record_rtcp(
             &link,
+            VIDEO,
             &mut UniqueNacks::default(),
             &[rr(lsr.wrapping_add(1))],
             Instant::now(),
