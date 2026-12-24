@@ -1,0 +1,8 @@
+[package]
+name = "audio-capture"
+version = "0.1.0"
+edition = "2024"
+
+# Only the exclusion rules so far (pure, no dependencies). The PipeWire capture will be a feature,
+# as in screen-capture, but without VA-API: it is tested without a GPU.
+[dependencies]
