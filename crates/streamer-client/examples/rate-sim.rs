@@ -20,6 +20,9 @@
 //! branch (a) alone. `--union` puts the rule as it is, (a) or (c), beside (a) alone and no rule
 //! over 200 seeds, with the triggers of each branch.
 //! `--resend-hold` evaluates holding a NACK's answer (item 48).
+//! `--wifi` puts this build beside the one before the first Wi-Fi session with a phone
+//! (`Tuning::before_wifi`, `Model::before_wifi`), 200 seeds: scenario W (that session) and every
+//! netem one, with a report a second and with the phone's five, A and E2 also for 4 minutes.
 //! `--model-before-52`, with any of these, is the model without item 52's corrections.
 //! `--ideal-ticks` puts the controller's ticks exactly 1 s apart (items 39-40); by default
 //! they are 20 ms early or late at most, as the serve loop's are on average. `--j-bad X`
@@ -158,6 +161,10 @@ fn main() {
         item_51(&model, if seeds == 1 { 20 } else { seeds });
         return;
     }
+    if args.iter().any(|a| a == "--wifi") {
+        wifi(&model, if seeds == 1 { 200 } else { seeds });
+        return;
+    }
     if args.iter().any(|a| a == "--union") {
         union(&model, if seeds == 1 { 200 } else { seeds });
         return;
@@ -242,6 +249,98 @@ impl Ctl {
                 Ctl::Without => Tuning::item_50(),
                 Ctl::Prev => Tuning::item_52(),
                 Ctl::Now => Tuning::default(),
+            }
+        }
+    }
+}
+
+/// `--wifi`: the mean, the worst tenth and the worst seed, before the Wi-Fi changes and now.
+fn wifi(model: &Model, seeds: u64) {
+    println!(
+        "{seeds} seeds; 5: five reports a second; L: 240 s; each: mean, worst tenth, worst\n\
+         scenario      | target >20 s, Mbit/s | stalls >= 1 s, s | dropped, %       | decreases, \
+         undone, probes, passed"
+    );
+    let long = |name: &str| Scenario {
+        duration: Duration::from_secs(240),
+        ..scenario(name)
+    };
+    let mut scenarios = vec![("W".to_owned(), Scenario::wifi())];
+    for name in ["A", "C", "E2", "F", "G", "H", "I1", "J"] {
+        scenarios.push((name.to_owned(), scenario(name)));
+    }
+    for name in ["A", "E2"] {
+        scenarios.push((format!("{name} L"), long(name)));
+    }
+    let builds = [
+        ("before", Tuning::before_wifi(), model.before_wifi()),
+        ("now", Tuning::default(), *model),
+    ];
+    for (name, scenario) in &scenarios {
+        for (cadence, five) in [(" ", false), ("5", true)] {
+            for (label, tuning, model) in &builds {
+                let model = if five {
+                    model.five_reports_a_second()
+                } else {
+                    *model
+                };
+                let runs: Vec<(Outcome, Summary)> = (1..=seeds)
+                    .map(|seed| {
+                        let mut control = Current::new(model.ceiling_bps, *tuning);
+                        let outcome = rate_sim::run(
+                            scenario,
+                            &mut control,
+                            &model,
+                            DEFAULT_PACER_FACTOR,
+                            seed,
+                        );
+                        let summary = summary(scenario, &outcome, &model);
+                        (outcome, summary)
+                    })
+                    .collect();
+                let mean = |f: &dyn Fn(&(Outcome, Summary)) -> f64| {
+                    runs.iter().map(f).sum::<f64>() / runs.len() as f64
+                };
+                // The mean, the value a tenth of the seeds is worse than, the worst
+                let spread = |f: &dyn Fn(&(Outcome, Summary)) -> f64, high_is_worse: bool| {
+                    let mut v: Vec<f64> = runs.iter().map(f).collect();
+                    v.sort_by(f64::total_cmp);
+                    if !high_is_worse {
+                        v.reverse();
+                    }
+                    let tenth = ((v.len() - 1) as f64 * 0.9).round() as usize;
+                    (mean(f), v[tenth], v[v.len() - 1])
+                };
+                let target = spread(
+                    &|(o, _)| {
+                        let after = o.seconds.iter().filter(|s| s.at > Duration::from_secs(20));
+                        let targets: Vec<f64> = after.map(|s| f64::from(s.target_bps)).collect();
+                        targets.iter().sum::<f64>() / targets.len().max(1) as f64 / 1e6
+                    },
+                    false,
+                );
+                let stalls = spread(&|(_, s)| s.stall_time.as_secs_f64(), true);
+                let drops = spread(&|(_, s)| s.dropped_share * 100.0, true);
+                let count = |f: &dyn Fn(&rate_sim::Second) -> bool| {
+                    mean(&|(o, _)| o.seconds.iter().filter(|s| f(s)).count() as f64)
+                };
+                println!(
+                    "{name:4}{cadence} {label:7} | {:5.2} {:5.2} {:5.2}    | {:4.2} {:4.1} {:4.1}   | \
+                     {:5.3} {:5.2} {:4.2} | {:.2} {:.2} {:.2} {:.2}",
+                    target.0,
+                    target.1,
+                    target.2,
+                    stalls.0,
+                    stalls.1,
+                    stalls.2,
+                    drops.0,
+                    drops.1,
+                    drops.2,
+                    count(&|s| s.decreased),
+                    count(&|s| s.note == "decrease undone"),
+                    count(&|s| s.probe == Some("start")),
+                    count(&|s| s.probe == Some("pass")),
+                );
             }
         }
     }

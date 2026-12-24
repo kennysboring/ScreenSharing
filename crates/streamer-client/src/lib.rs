@@ -6,3 +6,4 @@ pub mod rate_adapt;
 pub mod rate_sim;
 pub mod resend_rules;
 pub mod send_pacer;
+mod wifi_session;

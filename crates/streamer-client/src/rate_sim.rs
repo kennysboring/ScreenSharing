@@ -84,7 +84,10 @@
 //!   and in the netem run) kept both controllers at the floor the whole run (the goodput the
 //!   same: ~2.0 Mbit/s; 7490a6f's still does). Item 45: NACKs count only as far as the browser
 //!   loses by its own count (or with the RTT over its baseline by more than 50 ms), and I1
-//!   holds the ceiling with no decrease, ~4.2 Mbit/s of goodput from 20 s on. Every resend
+//!   holds the ceiling with no decrease, ~4.2 Mbit/s of goodput from 20 s on. Open, not looked
+//!   into: with the phone's 5 reports a second ([`Model::five_reports_a_second`]) the target's
+//!   mean from 20 s on falls from 4.00 to 3.54 Mbit/s, and did before the Wi-Fi changes
+//!   (9aa5527). Every resend
 //!   there is of a packet that arrived anyway: ~555 kbit/s, most of the resend budget (15% of
 //!   the 4 Mbit/s target, 600 kbit/s);
 //! - I2 (slots 20 ± 10 ms, in order): RTT spread 43 ms at most, no NACK, no decrease;
@@ -181,8 +184,9 @@ use crate::rate_adapt::{
     Action, Decision, FLOOR_1080P30_BPS, ProbeEvent, RateApplier, RateController, ReportPoint,
     Sample, Tuning,
 };
-use crate::resend_rules::{Budget, MAX_AGE, resend_interval};
+use crate::resend_rules::{BUDGET_DEPTH, Budget, MAX_AGE, resend_interval};
 use crate::send_pacer::{Pacing, TokenBucket, queue_limit};
+use crate::wifi_session;
 use std::{
     cmp::Ordering,
     collections::{BTreeMap, BinaryHeap, HashMap, VecDeque},
@@ -290,8 +294,14 @@ pub struct Model {
     pub pli_after_no_keyframe: Duration,
     /// ...unless a keyframe packet came this recently
     pub keyframe_arriving: Duration,
-    /// The receiver report interval (each one 0.5-1.5 times it)
+    /// The receiver report interval, each one this share shorter or longer at most
     pub rr_interval: Duration,
+    pub rr_spread: f64,
+    /// The reports a session keeps for the controller's next sample (`feedback::EARLIER_REPORTS`
+    /// and the last one)
+    pub reports_kept: usize,
+    /// The resend budget's depth (`resend_rules::BUDGET_DEPTH`)
+    pub resend_depth: Duration,
     pub sr_interval: Duration,
     /// The controller's tick, and the first one after the viewer joined (if not
     /// `first_tick_anywhere`)
@@ -317,7 +327,30 @@ pub struct Model {
     pub wake_lateness: Duration,
 }
 
+/// The reports a session keeps (`feedback::EARLIER_REPORTS` and the last one).
+const REPORTS_KEPT: usize = 12;
+
 impl Model {
+    /// The streamer's side as before the first Wi-Fi session (9aa5527): 4 reports kept, 100 ms of
+    /// resend budget at once (the controller's is `Tuning::before_wifi`).
+    pub fn before_wifi(self) -> Self {
+        Self {
+            reports_kept: 4,
+            resend_depth: 100 * MS,
+            ..self
+        }
+    }
+
+    /// A browser that sends its reports as the phone of 2026-12-23 did: one every 203 ms.
+    pub fn five_reports_a_second(self) -> Self {
+        Self {
+            rr_interval: 203 * MS,
+            rr_spread: 0.01,
+            sr_interval: 1_015 * MS,
+            ..self
+        }
+    }
+
     /// The streamer's start as at item 45 (0dc4d80): a session counts in the backpressure only
     /// once a receiver report came, and the first IDR starts the 1 s between forced ones. The
     /// world around it (the browser, the first encode) as now.
@@ -376,6 +409,9 @@ impl Default for Model {
             pli_after_no_keyframe: 200 * MS,
             keyframe_arriving: 200 * MS,
             rr_interval: Duration::from_secs(1),
+            rr_spread: 0.5,
+            reports_kept: REPORTS_KEPT,
+            resend_depth: BUDGET_DEPTH,
             sr_interval: Duration::from_secs(1),
             tick: Duration::from_secs(1),
             first_tick: 700 * MS,
@@ -433,6 +469,8 @@ pub struct Scenario {
     pub loss: Loss,
     pub delay: Delay,
     pub duration: Duration,
+    /// With the Wi-Fi session's content, bursts and RTTs ([`Self::wifi`])
+    pub wifi: bool,
 }
 
 impl Scenario {
@@ -447,6 +485,7 @@ impl Scenario {
             },
             delay: Delay::Fixed,
             duration: Duration::from_secs(60),
+            wifi: false,
         }
     }
 
@@ -494,6 +533,7 @@ impl Scenario {
                 loss: Loss::None,
                 delay: Delay::Fixed,
                 duration: Duration::from_secs(120),
+                wifi: false,
             },
             Self::fixed("E", 1_500_000, 0.0),
             Self::unlimited("I1", Delay::Jitter(20 * MS), Loss::None),
@@ -508,6 +548,34 @@ impl Scenario {
             Self::j(0.7),
             Self::unlimited("G", Delay::Fixed, Loss::Random(0.01)),
         ]
+    }
+
+    /// W: the first Wi-Fi session with a phone (`wifi_session`), on a link with room (50 Mbit/s) and
+    /// 2 ms each way: the content's rate, a burst of consecutive packets lost where packets were
+    /// NACKed, and each RTT late by a recorded rise (the report that brings it, on its way back;
+    /// whether the video waited too is not known). The session's values in blocks of 10 s, or 10
+    /// RTTs, from random places. Nothing here has a queue: every decrease for the RTT is for nothing.
+    /// Not in [`Self::all`]: the items' criteria are about the netem links.
+    pub fn wifi() -> Self {
+        Self {
+            duration: Duration::from_secs(206),
+            wifi: true,
+            ..Self::fixed("W", 50_000_000, 0.0)
+        }
+    }
+
+    /// The model this scenario runs with.
+    fn adapt(&self, model: &Model) -> Model {
+        if !self.wifi {
+            return *model;
+        }
+        Model {
+            one_way: 2 * MS,
+            // The content's rate is recorded against the target: nothing else sets it
+            qp_ceiling_bps: 0.0,
+            target_filled: 1.0,
+            ..*model
+        }
     }
 
     pub fn by_name(name: &str) -> Option<Scenario> {
@@ -1079,7 +1147,7 @@ struct Counters {
     too_old_at_report: u64,
     keyframe_requests: u64,
     /// The latest reports, the newest first (`feedback::LinkCounters`)
-    recent: [Option<ReportPoint>; 4],
+    recent: [Option<ReportPoint>; REPORTS_KEPT],
 }
 
 /// `feedback::sample_between`.
@@ -1247,9 +1315,80 @@ pub struct Outcome {
     pub held_for_a_repeat: u64,
 }
 
+/// Where scenario W is in the recorded session.
+struct Wifi {
+    /// The recorded second each second of the run takes, and the recorded RTT each new one does
+    seconds: Vec<usize>,
+    rtts: Vec<usize>,
+    next_rtt: usize,
+    /// The sender report last echoed, and when the last report arrives (they stay in order)
+    last_sr: Option<usize>,
+    back_at: Duration,
+    /// The second a burst is in, and its packets still to lose
+    burst: (usize, u32),
+}
+
+impl Wifi {
+    /// The recorded values in blocks of 10 from random places, enough for `duration`.
+    fn new(duration: Duration, seed: u64) -> Self {
+        const BLOCK: usize = 10;
+        let mut rng = Rng::new(seed ^ 0x31F1);
+        let mut blocks = |len: usize| -> Vec<usize> {
+            (0..=duration.as_secs() as usize / BLOCK)
+                .flat_map(|_| {
+                    let from = (rng.unit() * (len + 1 - BLOCK) as f64) as usize;
+                    from..from + BLOCK
+                })
+                .collect()
+        };
+        Self {
+            seconds: blocks(wifi_session::SECONDS.len()),
+            rtts: blocks(wifi_session::RTT_RISES.len()),
+            next_rtt: 0,
+            last_sr: None,
+            back_at: Duration::ZERO,
+            burst: (0, 0),
+        }
+    }
+
+    /// The recorded second at `t`: the content's rate, the packets lost, whether an RTT was seen.
+    fn second(&self, t: Duration) -> (f64, u32, bool) {
+        let i = self.seconds.get(t.as_secs() as usize);
+        i.map_or((1.0, 0, true), |&i| wifi_session::SECONDS[i])
+    }
+
+    /// Whether the packet leaving at `t` is lost: the second's burst starts 300 ms into it.
+    fn loses(&mut self, t: Duration) -> bool {
+        let second = t.as_secs() as usize;
+        if t.subsec_millis() < 300 {
+            return false;
+        }
+        if self.burst.0 != second {
+            self.burst = (second, self.second(t).1);
+        }
+        let lost = self.burst.1 > 0;
+        self.burst.1 = self.burst.1.saturating_sub(1);
+        lost
+    }
+
+    /// When a report due at `at` arrives: the first to echo a sender report late by an RTT's rise.
+    fn report_arrives(&mut self, at: Duration, sr: Option<usize>) -> Duration {
+        let mut at = at;
+        if sr.is_some() && sr != self.last_sr {
+            self.last_sr = sr;
+            let i = self.rtts[self.next_rtt % self.rtts.len()];
+            self.next_rtt += 1;
+            at += MS * wifi_session::RTT_RISES[i];
+        }
+        self.back_at = self.back_at.max(at);
+        self.back_at
+    }
+}
+
 /// The run: the streamer's parts, the link and the browser, on one event queue.
 struct Sim<'a> {
     model: Model,
+    wifi: Option<Wifi>,
     control: &'a mut dyn Control,
     pacer_factor: f64,
     base: Instant,
@@ -1379,7 +1518,13 @@ pub fn run(
     pacer_factor: f64,
     seed: u64,
 ) -> Outcome {
-    let mut sim = Sim::new(scenario, control, model, pacer_factor, seed);
+    let mut sim = Sim::new(
+        scenario,
+        control,
+        &scenario.adapt(model),
+        pacer_factor,
+        seed,
+    );
     sim.start(scenario);
     sim.run_until(scenario.duration);
     sim.finish()
@@ -1414,6 +1559,7 @@ impl<'a> Sim<'a> {
         pacer.request_keyframe_for(IdrReason::Join, Duration::ZERO);
         let proactive = ProactiveIdr::new(control.proactive_idr());
         Sim {
+            wifi: scenario.wifi.then(|| Wifi::new(scenario.duration, seed)),
             model: *model,
             control,
             pacer_factor,
@@ -1459,7 +1605,7 @@ impl<'a> Sim<'a> {
             held_order: VecDeque::new(),
             newest_sent: None,
             keyframe_start: None,
-            budget: Budget::default(),
+            budget: Budget::with_depth(model.resend_depth),
             sr_sent: Vec::new(),
             last_echoed: None,
             link_bps: scenario.link[0].1,
@@ -1561,7 +1707,7 @@ impl<'a> Sim<'a> {
             Duration::ZERO
         };
         self.push(first_sr, Ev::SenderReport);
-        let first_rr = m.rr_interval.mul_f64(self.rng_rtcp.around_one(0.5));
+        let first_rr = m.rr_interval.mul_f64(self.rng_rtcp.around_one(m.rr_spread));
         self.push(first_rr, Ev::ReceiverReport);
         self.push(m.nack_process, Ev::NackProcess);
         if m.first_tick_anywhere {
@@ -1749,7 +1895,9 @@ impl<'a> Sim<'a> {
             // The STAP-A with the SPS (20 bytes) and the PPS (8), with its header and lengths
             vec![(NalKind::Sps, 33), (NalKind::Idr, bytes as usize)]
         } else {
-            let rate = (f64::from(self.target_bps) * m.target_filled).max(m.qp_ceiling_bps);
+            let content = self.wifi.as_ref().map_or(1.0, |w| w.second(self.now).0);
+            let rate =
+                (f64::from(self.target_bps) * m.target_filled).max(m.qp_ceiling_bps) * content;
             let bytes = rate / f64::from(m.fps) / 8.0 * self.rng_size.around_one(m.p_spread);
             vec![(NalKind::P, bytes as usize)]
         };
@@ -2156,6 +2304,11 @@ impl<'a> Sim<'a> {
 
     /// netem's loss for the next packet.
     fn lost(&mut self) -> bool {
+        if let Some(wifi) = &mut self.wifi
+            && wifi.loses(self.now)
+        {
+            return true;
+        }
         match self.loss {
             Loss::None => false,
             Loss::Random(p) => self.rng_loss.unit() < p,
@@ -2232,7 +2385,10 @@ impl<'a> Sim<'a> {
 
     /// RTCP from the browser: 50 ms, no queue, no loss.
     fn send_back(&mut self, feedback: Feedback) {
-        let at = self.now + self.model.one_way;
+        let mut at = self.now + self.model.one_way;
+        if let (Some(wifi), Feedback::Report(report)) = (&mut self.wifi, &feedback) {
+            at = wifi.report_arrives(at, report.sr.map(|(id, _)| id));
+        }
         self.push(at, Ev::Feedback(feedback));
     }
 
@@ -2425,7 +2581,7 @@ impl<'a> Sim<'a> {
         let next = self
             .model
             .rr_interval
-            .mul_f64(self.rng_rtcp.around_one(0.5));
+            .mul_f64(self.rng_rtcp.around_one(self.model.rr_spread));
         self.push(t + next, Ev::ReceiverReport);
     }
 
@@ -2477,7 +2633,23 @@ impl<'a> Sim<'a> {
 
     fn tick(&mut self) {
         let t = self.now;
-        let current = self.counters;
+        let mut current = self.counters;
+        for report in current.recent.iter_mut().skip(self.model.reports_kept) {
+            *report = None;
+        }
+        // The session with 4 reports kept of 5 a second lost the RTT in runs of seconds, as the
+        // sender reports drifted against the ticks: as recorded, not as this clock would have it
+        if self.model.reports_kept < 5
+            && self.model.rr_interval * 5 < self.model.tick * 2
+            && let Some(wifi) = &self.wifi
+            && !wifi.second(t).2
+        {
+            current
+                .recent
+                .iter_mut()
+                .flatten()
+                .for_each(|report| report.rtt = None);
+        }
         let mut rtt = None;
         let mut counts = (0, 0, false);
         if current.packets_sent > 0 {
@@ -3345,6 +3517,44 @@ mod tests {
         for (what, tuning) in [("no decrease for the RTT", no_rtt), ("a late one", late)] {
             let worse = measure(what, tuning, 100);
             assert!(!holds(worse), "{what}: {worse}");
+        }
+    }
+
+    /// The first Wi-Fi session, 6 seeds: before, an RTT peak cost the rate for the rest of the run
+    /// (no queue is there); now the decrease is undone, a cap that comes anyway is probed, and the
+    /// bursts are resent in time.
+    #[test]
+    fn test_on_wifi_the_target_and_the_picture_hold_better() {
+        let sc = Scenario::wifi();
+        for five in [false, true] {
+            let runs = |tuning: Tuning, model: Model| {
+                let model = if five {
+                    model.five_reports_a_second()
+                } else {
+                    model
+                };
+                let (mut target, mut stalls, mut undone) = (0.0, 0.0, 0);
+                for seed in 1..=6 {
+                    let mut control = Current::new(model.ceiling_bps, tuning);
+                    let o = run(&sc, &mut control, &model, DEFAULT_PACER_FACTOR, seed);
+                    assert!(o.drops.is_empty(), "no queue here");
+                    let after = o.seconds.iter().filter(|s| s.at > 20 * S);
+                    target += after.map(|s| f64::from(s.target_bps)).sum::<f64>();
+                    stalls += o.summary(model.ceiling_bps, None).stall_time.as_secs_f64();
+                    undone += o
+                        .seconds
+                        .iter()
+                        .filter(|s| s.note == "decrease undone")
+                        .count();
+                }
+                (target / (6.0 * 186.0), stalls / 6.0, undone)
+            };
+            let before = runs(Tuning::before_wifi(), Model::default().before_wifi());
+            let now = runs(Tuning::default(), Model::default());
+            assert_eq!(before.2, 0);
+            assert!(now.2 >= 3, "{now:?}");
+            assert!(now.0 > before.0, "target: {before:?} {now:?}");
+            assert!(now.1 < before.1 / 1.5, "stalls: {before:?} {now:?}");
         }
     }
 
