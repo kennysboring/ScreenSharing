@@ -810,10 +810,11 @@ impl Control for Current {
                 }),
                 _ => None,
             },
-            probe: decision.probe.map(|p| match p {
-                ProbeEvent::Started { .. } => "start",
-                ProbeEvent::Passed { .. } => "pass",
-                ProbeEvent::Failed { .. } => "fail",
+            probe: decision.probe.and_then(|p| match p {
+                ProbeEvent::Started { .. } => Some("start"),
+                ProbeEvent::Passed { .. } => Some("pass"),
+                ProbeEvent::Failed { .. } => Some("fail"),
+                ProbeEvent::PutOff { .. } => None,
             }),
             note: match decision.probe {
                 Some(p) => format!("probe: {p:?}"),
@@ -847,6 +848,7 @@ impl Control for Current {
 fn note(action: &Action, hold: Option<String>) -> String {
     match action {
         Action::Decrease { signal, .. } => format!("decrease: {signal}"),
+        Action::Undone(_) => "decrease undone".to_owned(),
         Action::Increase => "increase".to_owned(),
         _ => hold.unwrap_or_default(),
     }

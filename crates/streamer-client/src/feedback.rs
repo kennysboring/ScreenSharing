@@ -100,9 +100,11 @@ pub struct LinkCounters {
     pub earlier_reports: [Option<ReportSample>; EARLIER_REPORTS],
 }
 
-/// With the last one, the reports a session keeps: the browser sends one every 0.5 s at most
-/// often, and the controller samples every second.
-const EARLIER_REPORTS: usize = 3;
+/// With the last one, the reports a session keeps: the controller samples every second, and a
+/// browser can send 5 of them in it (one on Android, 2026-12-23: with 4 kept, the RTT, which only
+/// the first report to echo a sender report brings, was lost in 129 of 226 seconds). Twice that and
+/// more, for a late tick.
+const EARLIER_REPORTS: usize = 11;
 
 impl LinkCounters {
     /// The latest receiver reports, the newest first.
@@ -949,11 +951,41 @@ mod tests {
         assert_eq!((s.reports, s.rtt, s.report_loss), (0, None, None));
         // More than are kept: the latest of them, and the cumulative counts over all
         let mut many = before;
-        for i in 1..=6 {
-            many.add_report(report(5_000 + i * 100, None, 0.0, 1_000 + 10 * i as u32, 0));
+        for i in 1..=14 {
+            many.add_report(report(5_000 + i * 50, None, 0.0, 1_000 + 10 * i as u32, 0));
         }
         let s = sample_between(&before, &many, ms(6_000), clock);
-        assert_eq!((s.reports, s.expected), (6, Some(60)));
+        assert_eq!((s.reports, s.expected), (14, Some(140)));
+    }
+
+    #[test]
+    fn test_the_rtt_of_the_first_of_five_reports_is_not_lost() {
+        // A phone's browser, 2026-12-23: a report every 203 ms; only the first to echo a sender
+        // report has an RTT, and with 4 kept it was gone by the tick
+        let clock = Instant::now();
+        let ms = Duration::from_millis;
+        let report = |at: u64, rtt: Option<u64>| ReportSample {
+            at: clock + ms(at),
+            fraction_lost: 0.0,
+            jitter: ms(20),
+            rtt: rtt.map(ms),
+            highest_seq: at as u32,
+            total_lost: 0,
+            sender_report: 0,
+            denied_age: 0,
+        };
+        let mut before = LinkCounters::default();
+        before.add_report(report(1_000, None));
+        for count in [5, 6, 10] {
+            let mut now = before;
+            now.add_report(report(1_020, Some(4)));
+            for i in 1..count {
+                now.add_report(report(1_020 + i * 90, None));
+            }
+            let s = sample_between(&before, &now, ms(2_000), clock);
+            assert_eq!((s.reports, s.rtt), (count as u32, Some(ms(4))), "{count}");
+            assert_eq!((s.rtt_age, s.rtt_from_earlier), (ms(980), true));
+        }
     }
 
     #[test]

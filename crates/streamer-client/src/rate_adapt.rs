@@ -113,6 +113,15 @@
 //! queue, corrects the target down to its measure at once (H, a link down from 6 to 2.5 Mbit/s:
 //! the first measure straddles the drop).
 //!
+//! One RTT alone (Wi-Fi, a phone on 2.4 GHz, 2026-12-23: one RTT in four is 50 ms or more over the
+//! baseline with nothing queued): the decrease applies at once, as for any other, but it is undone,
+//! target and capacity as they were, if the RTT before it was within 50 ms of the baseline and the
+//! next one, 3 s later at most, is too, with nothing lost ([`Action::Undone`]). Waiting for the
+//! second RTT before the decrease doubled E2's drops in the rate simulator. A decrease can relieve
+//! a real queue and look the same, so at most one is undone in 30 s: the next one stays. An RTT over
+//! 3 s old is no evidence of a queue (that session's first two capacities came with RTTs 5 and 8 s
+//! old).
+//!
 //! The cap holds until a probe moves it (item 44; item 40's aged out after 60 s, and H then
 //! stayed at 1.6 Mbit/s for the 30 s after its link came back to 6). After 10 s quiet at the
 //! cap (every viewer's RTT within 30 ms of its baseline, NACKs under 2%), a probe: the target
@@ -123,7 +132,10 @@
 //! target before the probe at once (not 0.85 of it), what got through recorded as the
 //! capacity, and the next probe after twice the quiet time (10, 20, 40 s at most; a probe that
 //! passed sets it back to 10). Between 30 and 50 ms, or no verdict in 5 s, the probe cannot
-//! pass: it ends the same way, with nothing recorded. In the rate simulator (10 seeds) a probe
+//! pass: it ends the same way, with nothing recorded. On that Wi-Fi link half the RTTs are 30 ms
+//! over, and 10 s without one hardly ever come: after 30 s at the cap without a decrease or a probe,
+//! a lenient one, that single RTT peaks neither put off nor fail
+//! ([`Tuning::lenient_probe_after`]). In the rate simulator (10 seeds) a probe
 //! that waited for the RTT over 50 ms filled E2's queue for up to 4 s: the RTT of a report
 //! echoes a sender report up to a second old, and the probe sends 1.125 times the link.
 //!
@@ -288,6 +300,20 @@ pub struct Tuning {
     /// as too old (`proactive_idr`; None: only on a PLI, as before). Not the controller's: the
     /// serve loop runs it beside it
     pub proactive_idr: Option<crate::proactive_idr::Rule>,
+    /// An RTT older than this is no evidence of a queue: for the capacity, the NACKs'
+    /// corroboration and the quiet before a probe (None: any age)
+    pub evidence_rtt_for: Option<Duration>,
+    /// A decrease for one RTT is undone if the RTT before it and the next one are under this over
+    /// the baseline, with nothing lost (None: never)...
+    pub undo_rtt_under: Option<Duration>,
+    /// ...but not within this long of the last one undone: that decrease stays
+    pub undo_apart: Duration,
+    /// This long at the capacity cap without a decrease or a probe, the next probe is lenient: a
+    /// single RTT peak neither restarts the quiet time nor fails it (None: never lenient)
+    pub lenient_probe_after: Option<Duration>,
+    /// A lenient probe fails on one RTT this far over the baseline; or on one over `rtt_rise_clean`
+    /// after one over `rtt_quiet`, or in a report that lost `nack_clean`
+    pub lenient_probe_fails: Duration,
 }
 
 impl Default for Tuning {
@@ -343,11 +369,27 @@ impl Default for Tuning {
             probe_timeout: Duration::from_secs(5),
             nack_needs_corroboration: true,
             proactive_idr: Some(crate::proactive_idr::Rule::default()),
+            evidence_rtt_for: Some(RTT_VALID_FOR),
+            undo_rtt_under: Some(Duration::from_millis(50)),
+            undo_apart: Duration::from_secs(30),
+            lenient_probe_after: Some(Duration::from_secs(30)),
+            lenient_probe_fails: Duration::from_millis(100),
         }
     }
 }
 
 impl Tuning {
+    /// As before the first Wi-Fi session (9aa5527): every decrease stays, an RTT of any age is
+    /// evidence of a queue, every probe strict. For the rate simulator's comparisons.
+    pub fn before_wifi() -> Self {
+        Self {
+            evidence_rtt_for: None,
+            undo_rtt_under: None,
+            lenient_probe_after: None,
+            ..Self::default()
+        }
+    }
+
     /// As at item 52 (49082ba): the IDR before the browser's PLI only at a loss of 10%, the climb
     /// stopped only by an RTT 50 ms over its baseline. For the rate simulator's comparisons.
     pub fn item_52() -> Self {
@@ -358,7 +400,7 @@ impl Tuning {
                 low_loss: None,
                 ..crate::proactive_idr::Rule::default()
             }),
-            ..Self::default()
+            ..Self::before_wifi()
         }
     }
 
@@ -631,6 +673,8 @@ struct Viewer {
     /// that a report brought, and when)
     last_rtt: Option<Duration>,
     last_rtt_at: Duration,
+    /// The latest two RTTs: the sample they came in, how far over the baseline (the older first)
+    rises: VecDeque<(Duration, Duration)>,
     last_jitter: Option<Duration>,
     last_report_loss: Option<f64>,
     /// The reports of the last 10 s: when, their RTT, the NACKed share then
@@ -667,6 +711,7 @@ impl Viewer {
             last_feedback: joined,
             last_rtt: None,
             last_rtt_at: Duration::ZERO,
+            rises: VecDeque::with_capacity(2),
             last_jitter: None,
             last_report_loss: None,
             reports: VecDeque::new(),
@@ -736,6 +781,11 @@ impl Viewer {
             if let Some(rtt) = sample.rtt {
                 self.rtt_base
                     .push(sample.at, rtt, tuning.rtt_baseline_window);
+                let base = self.rtt_base.min().unwrap_or(rtt);
+                if self.rises.len() == 2 {
+                    self.rises.pop_front();
+                }
+                self.rises.push_back((sample.at, rtt.saturating_sub(base)));
             }
             if let Some(jitter) = sample.jitter
                 && clean_report
@@ -791,8 +841,14 @@ impl Viewer {
         }
     }
 
-    /// How far the latest RTT is over its baseline (none without both).
-    fn rtt_over_base(&self) -> Option<Duration> {
+    /// How far the latest RTT is over its baseline (none without both, or with an RTT too old to
+    /// say anything: [`Tuning::evidence_rtt_for`]).
+    fn rtt_over_base(&self, tuning: &Tuning) -> Option<Duration> {
+        if let Some((kept, at)) = tuning.evidence_rtt_for.zip(self.last_at)
+            && at.saturating_sub(self.last_rtt_at) > kept
+        {
+            return None;
+        }
         self.last_rtt
             .zip(self.rtt_base.min())
             .map(|(rtt, base)| rtt.saturating_sub(base))
@@ -831,7 +887,7 @@ impl Viewer {
     /// queue that overflowed). Loss with the RTT at its baseline is not the link's capacity (J:
     /// bursts of loss on a link with room).
     fn queue_evidence(&self, tuning: &Tuning) -> bool {
-        self.rtt_over_base().is_some_and(|over| {
+        self.rtt_over_base(tuning).is_some_and(|over| {
             over > tuning.rtt_rise_clean
                 || (over > tuning.rtt_quiet && self.window_report_loss() >= tuning.nack_clean)
         })
@@ -853,7 +909,7 @@ impl Viewer {
         }
         let loss = self.settled_loss();
         let delay = self
-            .rtt_over_base()
+            .rtt_over_base(tuning)
             .is_some_and(|over| over > tuning.rtt_rise_clean);
         if loss >= tuning.nack_clean || delay {
             share
@@ -862,11 +918,73 @@ impl Viewer {
         }
     }
 
-    /// Quiet: the RTT within `rtt_quiet` of its baseline and NACKs under the clean share.
-    fn quiet(&self, tuning: &Tuning) -> bool {
-        self.rtt_over_base()
-            .is_some_and(|over| over <= tuning.rtt_quiet)
-            && self.nacks(tuning) < tuning.nack_clean
+    /// Quiet: NACKs under the clean share, and the RTT within `rtt_quiet` of its baseline (or too
+    /// old to say). `lenient`: only two RTTs in a row over `rtt_rise_clean` are not quiet.
+    fn quiet(&self, tuning: &Tuning, lenient: bool) -> bool {
+        let rtt = if lenient {
+            !self.two_high(tuning)
+        } else {
+            self.rtt_over_base(tuning)
+                .map_or(tuning.evidence_rtt_for.is_some(), |over| {
+                    over <= tuning.rtt_quiet
+                })
+        };
+        self.last_rtt.is_some() && rtt && self.nacks(tuning) < tuning.nack_clean
+    }
+
+    /// The latest two RTTs, 3 s apart at most, both `rtt_rise_clean` or more over the baseline.
+    fn two_high(&self, tuning: &Tuning) -> bool {
+        self.rises.len() == 2
+            && self.rises[1].0.saturating_sub(self.rises[0].0) <= RTT_VALID_FOR
+            && self.rises.iter().all(|r| r.1 >= tuning.rtt_rise_clean)
+            && self.rtt_over_base(tuning).is_some()
+    }
+
+    /// No sign of trouble, for another viewer's decrease to be undone: not congested, a recent RTT
+    /// under `under` over the baseline, losses and NACKs under the clean share.
+    fn calm(&self, under: Duration, now: Duration, tuning: &Tuning) -> bool {
+        self.condition(now, tuning).0 != Condition::Congested
+            && self.rtt_over_base(tuning).is_none_or(|over| over < under)
+            && self.window_report_loss() < tuning.nack_clean
+            && self.nack_share() < tuning.nack_clean
+    }
+
+    /// Whether the RTT that lowers the rate stands alone: the one before it under `under` over the
+    /// baseline, and no loss reported in the NACK window.
+    fn lone_peak(&self, under: Duration, tuning: &Tuning) -> bool {
+        (self.rises.len() < 2 || self.rises[0].1 < under)
+            && self.window_report_loss() < tuning.nack_clean
+    }
+
+    /// Whether the reports since a lenient probe started (their RTTs and NACKs) show a queue.
+    fn probe_queue(&self, since: &[(Option<Duration>, f64)], tuning: &Tuning) -> Option<Signal> {
+        let base = self.rtt_base.min()?;
+        let rtts: Vec<Duration> = since.iter().filter_map(|&(rtt, _)| rtt).collect();
+        let over = |rtt: Duration, rise: Duration| rtt >= base + rise;
+        let lossy = self
+            .last_report_loss
+            .is_some_and(|l| l >= tuning.nack_clean);
+        let queued = |i: usize| {
+            over(rtts[i], tuning.lenient_probe_fails)
+                || (over(rtts[i], tuning.rtt_rise_clean)
+                    && ((i > 0 && over(rtts[i - 1], tuning.rtt_quiet))
+                        || (i + 1 == rtts.len() && lossy)))
+        };
+        let i = (0..rtts.len()).find(|&i| queued(i))?;
+        Some(Signal::Rtt {
+            now: rtts[i],
+            baseline: base,
+        })
+    }
+
+    /// Why it is not quiet, for the log.
+    fn loudness(&self, tuning: &Tuning) -> Option<Signal> {
+        let nacks = self.nacks(tuning);
+        if nacks >= tuning.nack_clean {
+            return Some(Signal::Nacks(nacks));
+        }
+        let (now, baseline) = self.last_rtt.zip(self.rtt_base.min())?;
+        Some(Signal::Rtt { now, baseline })
     }
 
     /// Whether the stream without its keyframes sends 5% or more over what got through (the
@@ -999,7 +1117,7 @@ impl Viewer {
             Some(kept) => {
                 now.saturating_sub(self.last_rtt_at) > kept
                     || self
-                        .rtt_over_base()
+                        .rtt_over_base(tuning)
                         .is_none_or(|over| over < tuning.rtt_quiet)
             }
             None => self.rtt_is_clean(tuning),
@@ -1063,6 +1181,8 @@ pub enum Action {
         viewer: u32,
         signal: Signal,
     },
+    /// The last decrease undone: one RTT alone was high, and this one is not
+    Undone(Undone),
     /// Raised the target (every viewer clean)
     Increase,
     /// A decrease was due but the last one is too recent
@@ -1080,13 +1200,34 @@ pub enum Action {
     Hold,
 }
 
-/// A probe past the capacity cap (item 44): started, passed (the cap moves up), failed.
+/// A decrease for one RTT, undone ([`Tuning::undo_rtt_under`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Undone {
+    pub viewer: u32,
+    /// The RTT that lowered the rate, the next one, and the baseline
+    pub peak: Duration,
+    pub next: Duration,
+    pub baseline: Duration,
+    /// How long after the decrease, and the target it had left
+    pub after: Duration,
+    pub from_bps: f64,
+}
+
+/// A probe past the capacity cap (item 44): started, passed (the cap moves up), failed, put off.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ProbeEvent {
-    /// After `quiet` at the cap, the target from `from_bps` to `to_bps`
+    /// After `quiet` at the cap, the target from `from_bps` to `to_bps`; `lenient`: single RTT
+    /// peaks did not count, and will not
     Started {
         from_bps: f64,
         to_bps: f64,
+        quiet: Duration,
+        lenient: bool,
+    },
+    /// The quiet time at the cap starts again after `quiet` of it ([`PUT_OFF_REPORTED`] or more),
+    /// because of this viewer's signal (none: the target is no longer at the cap)
+    PutOff {
+        cause: Option<(u32, Signal)>,
         quiet: Duration,
     },
     /// Every viewer quiet in its reports since, at `to_bps` (the viewers got `delivered_bps`,
@@ -1103,12 +1244,30 @@ pub enum ProbeEvent {
     },
 }
 
+/// A quiet time shorter than this that starts again is not reported.
+pub const PUT_OFF_REPORTED: Duration = Duration::from_secs(5);
+
 /// A probe under way.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Probe {
     started: Duration,
     from: f64,
     to: f64,
+    lenient: bool,
+}
+
+/// What a decrease that may be undone replaced.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Undoable {
+    viewer: u32,
+    at: Duration,
+    peak: Duration,
+    target_bps: f64,
+    capacity: Option<(f64, Duration)>,
+    last_decrease: Option<Duration>,
+    undisturbed_since: Duration,
+    /// With a lenient probe waiting: a peak alone does not break its quiet time
+    quiet_at_cap_since: Option<Duration>,
 }
 
 /// What the viewers' reports since a probe started say.
@@ -1275,8 +1434,10 @@ pub struct Decision {
     pub silence: Option<SilenceEvent>,
     /// Set on the tick a decrease for congestion measured the link (capacity memory)
     pub capacity: Option<CapacityEstimate>,
-    /// Set on the tick a probe starts, passes or fails
+    /// Set on the tick a probe starts, passes, fails or is put off
     pub probe: Option<ProbeEvent>,
+    /// Set on a decrease for one RTT alone that stays for another having been undone this long ago
+    pub stays: Option<Duration>,
     /// The target is at the floor or the ceiling
     pub at_limit: bool,
 }
@@ -1290,7 +1451,7 @@ pub struct CapacityEstimate {
     /// This decrease's measure: the rate sent over the last 2 s and the share lost
     pub sent_bps: f64,
     pub lost: f64,
-    /// The target the climb stops at for the next 60 s
+    /// The target the climb stops at, until a probe passes or a congestion measures the link again
     pub cap_bps: f64,
 }
 
@@ -1338,6 +1499,11 @@ pub struct RateController {
     probe: Option<Probe>,
     probe_wait: Duration,
     quiet_at_cap_since: Option<Duration>,
+    /// Since when without a decrease, a probe that ended, or a time without a cap
+    undisturbed_since: Duration,
+    /// The last decrease, while it may be undone, and when one last was
+    undoable: Option<Undoable>,
+    last_undone: Option<Duration>,
 }
 
 impl RateController {
@@ -1370,6 +1536,9 @@ impl RateController {
             probe: None,
             probe_wait: tuning.probe_wait,
             quiet_at_cap_since: None,
+            undisturbed_since: Duration::ZERO,
+            undoable: None,
+            last_undone: None,
         }
     }
 
@@ -1443,6 +1612,7 @@ impl RateController {
             }
         }
         let silence = self.silence_event();
+        let undone = self.undo(now);
         let worst = self
             .viewers
             .iter()
@@ -1458,10 +1628,12 @@ impl RateController {
         let mut hold = None;
         let mut capacity = None;
         let mut probe_event = None;
+        let mut stays = None;
         // A probe under way: its verdict comes before anything else (a failure goes back to
         // where the target was, not 0.85 of the probe)
         let verdict = self.probe.map(|p| (p, self.probe_verdict(p, now)));
         let mut action = match verdict {
+            _ if undone.is_some() => undone.map_or(Action::Hold, Action::Undone),
             Some((_, ProbeVerdict::Continue)) => {
                 hold = Some(HoldReason::Probing);
                 Action::Hold
@@ -1538,6 +1710,7 @@ impl RateController {
                         {
                             lower = lower.min(peak * tuning.decrease_factor);
                         }
+                        (self.undoable, stays) = self.undoable(viewer, signal, now);
                         // A congestion (not a silence) measured the link: what the viewer got. The
                         // target goes no higher than what sends 0.9 of it, however far that is
                         if !matches!(signal, Signal::Silent(_)) {
@@ -1647,13 +1820,30 @@ impl RateController {
                 _ => Action::Hold,
             },
         };
-        // Quiet at the capacity cap long enough: a probe past it
-        let at_cap = matches!(hold, Some(HoldReason::Capacity { .. }));
-        let quiet = self
+        // Quiet at the capacity cap long enough: a probe past it. A long time there without one: only
+        // a queue, not a single RTT peak (which also holds the climb), breaks the quiet
+        if matches!(action, Action::Decrease { .. } | Action::ProbeEnded) || self.capacity.is_none()
+        {
+            self.undisturbed_since = now;
+        }
+        let lenient = self.lenient(now);
+        let at_cap = match hold {
+            Some(HoldReason::Capacity { .. }) => true,
+            Some(HoldReason::NotClean {
+                signal: Signal::Rtt { .. },
+                ..
+            }) if lenient => self
+                .capacity
+                .is_some_and(|(estimate, _)| self.target_bps >= self.capacity_cap(estimate) * 0.99),
+            _ => false,
+        };
+        let loud = self
             .viewers
-            .values()
-            .filter(|v| !v.ignored)
-            .all(|v| v.quiet(&tuning));
+            .iter()
+            .filter(|(_, v)| !v.ignored && !v.quiet(&tuning, lenient))
+            .map(|(&id, _)| id)
+            .min();
+        let quiet = loud.is_none();
         if tuning.probe && self.probe.is_none() && at_cap && quiet {
             let since = *self.quiet_at_cap_since.get_or_insert(now);
             if now.saturating_sub(since) >= self.probe_wait && self.target_bps < self.ceiling_bps {
@@ -1664,18 +1854,33 @@ impl RateController {
                     started: now,
                     from,
                     to,
+                    lenient,
                 });
                 self.quiet_at_cap_since = None;
                 probe_event = Some(ProbeEvent::Started {
                     from_bps: from,
                     to_bps: to,
                     quiet: now.saturating_sub(since),
+                    lenient,
                 });
                 hold = None;
                 action = Action::Probe;
             }
-        } else {
-            self.quiet_at_cap_since = None;
+        } else if undone.is_some() {
+            // As before the decrease: the quiet time goes on from there
+        } else if let Some(since) = self.quiet_at_cap_since.take()
+            && now.saturating_sub(since) >= PUT_OFF_REPORTED
+            && probe_event.is_none()
+            && !matches!(action, Action::Decrease { .. })
+        {
+            let cause = match hold {
+                Some(HoldReason::NotClean { viewer, signal }) => Some((viewer, signal)),
+                _ => loud.and_then(|id| Some((id, self.viewers[&id].loudness(&tuning)?))),
+            };
+            probe_event = Some(ProbeEvent::PutOff {
+                cause,
+                quiet: now.saturating_sub(since),
+            });
         }
         let floor = self.track_floor(now, worst);
         Decision {
@@ -1687,8 +1892,97 @@ impl RateController {
             silence,
             capacity,
             probe: probe_event,
+            stays,
             at_limit: self.target_bps <= self.floor_bps || self.target_bps >= self.ceiling_bps,
         }
+    }
+
+    /// Whether the next probe is a lenient one ([`Tuning::lenient_probe_after`]).
+    fn lenient(&self, now: Duration) -> bool {
+        self.tuning
+            .lenient_probe_after
+            .is_some_and(|after| now.saturating_sub(self.undisturbed_since) >= after)
+    }
+
+    /// What to go back to if the RTT behind this decrease turns out to be a lone peak; or, if one
+    /// was undone under [`Tuning::undo_apart`] ago, how long ago (this decrease stays).
+    fn undoable(
+        &self,
+        viewer: u32,
+        signal: Signal,
+        now: Duration,
+    ) -> (Option<Undoable>, Option<Duration>) {
+        let peak = match signal {
+            Signal::Rtt { now, .. } | Signal::RttStep { to: now, .. } => now,
+            _ => return (None, None),
+        };
+        let lone = self
+            .tuning
+            .undo_rtt_under
+            .zip(self.viewers.get(&viewer))
+            .is_some_and(|(under, v)| v.lone_peak(under, &self.tuning));
+        if !lone {
+            return (None, None);
+        }
+        let since = self.last_undone.map(|at| now.saturating_sub(at));
+        if let Some(since) = since.filter(|&since| since < self.tuning.undo_apart) {
+            return (None, Some(since));
+        }
+        let before = Undoable {
+            viewer,
+            at: now,
+            peak,
+            target_bps: self.target_bps,
+            capacity: self.capacity,
+            last_decrease: self.last_decrease,
+            undisturbed_since: self.undisturbed_since,
+            quiet_at_cap_since: self.quiet_at_cap_since.filter(|_| self.lenient(now)),
+        };
+        (Some(before), None)
+    }
+
+    /// Undoes the last decrease if it may be and its viewer's next RTT came, low, with nothing
+    /// lost nor NACKed: target and capacity as before it. Loss, another high RTT, 3 s without one, or
+    /// any other viewer with a sign of trouble meanwhile ([`Viewer::calm`]): it stays, and what the
+    /// others say goes its usual way.
+    fn undo(&mut self, now: Duration) -> Option<Undone> {
+        let (before, under) = self.undoable.zip(self.tuning.undo_rtt_under)?;
+        let others_calm = self
+            .viewers
+            .iter()
+            .filter(|&(&id, v)| id != before.viewer && !v.ignored)
+            .all(|(_, v)| v.calm(under, now, &self.tuning));
+        let waiting = others_calm && now.saturating_sub(before.at) <= RTT_VALID_FOR;
+        let clean = self.viewers.get(&before.viewer).filter(|v| {
+            waiting
+                && v.window_report_loss() < self.tuning.nack_clean
+                && v.nack_share() < self.tuning.nack_clean
+        });
+        let Some(v) = clean else {
+            self.undoable = None;
+            return None;
+        };
+        let &(_, over) = v.rises.back().filter(|&&(at, _)| at > before.at)?;
+        let (next, baseline) = (v.last_rtt?, v.rtt_base.min()?);
+        self.undoable = None;
+        if over >= under {
+            return None;
+        }
+        let undone = Undone {
+            viewer: before.viewer,
+            peak: before.peak,
+            next,
+            baseline,
+            after: now.saturating_sub(before.at),
+            from_bps: self.target_bps,
+        };
+        self.target_bps = before.target_bps;
+        self.capacity = before.capacity;
+        self.last_decrease = before.last_decrease;
+        self.undisturbed_since = before.undisturbed_since;
+        self.quiet_at_cap_since = before.quiet_at_cap_since;
+        self.last_undone = Some(now);
+        Some(undone)
     }
 
     /// A decrease for `viewer`'s `signal`: if a delay (RTT, jitter), its report has been acted
@@ -1791,7 +2085,9 @@ impl RateController {
     /// by more than `rtt_rise_clean`, NACKs at the congested share or a viewer gone silent
     /// fail it; the last `probe_reports` reports with an RTT of every viewer quiet (RTT within
     /// `rtt_quiet`, NACKs under the clean share), `probe_min` after the start, pass it; no
-    /// verdict by `probe_timeout`, it gives up.
+    /// verdict by `probe_timeout`, it gives up. A lenient probe ([`Tuning::lenient_probe_after`])
+    /// takes a single peak: see [`Tuning::lenient_probe_fails`]; it passes with as many quiet RTTs
+    /// in all, the latest one among them (a queue that grows brings none).
     fn probe_verdict(&self, p: Probe, now: Duration) -> ProbeVerdict {
         let tuning = &self.tuning;
         let mut ids: Vec<u32> = self
@@ -1811,8 +2107,18 @@ impl RateController {
                 .filter(|&&(at, _, _)| at > p.started)
                 .map(|&(_, rtt, nacks)| (rtt, nacks))
                 .collect();
+            if p.lenient
+                && let Some(signal) = v.probe_queue(&since, tuning)
+            {
+                return ProbeVerdict::Failed {
+                    viewer: id,
+                    signal: Some(signal),
+                    queue: true,
+                };
+            }
             for &(rtt, _) in &since {
-                if let (Some(rtt), Some(base)) = (rtt, base)
+                if !p.lenient
+                    && let (Some(rtt), Some(base)) = (rtt, base)
                     && rtt > base + tuning.rtt_quiet
                 {
                     // Over the clean rise: a queue, measured. Between the quiet and the clean
@@ -1848,16 +2154,25 @@ impl RateController {
                 .iter()
                 .filter_map(|&(rtt, nacks)| rtt.map(|r| (r, nacks)))
                 .collect();
-            let passed = with_rtt.len() >= tuning.probe_reports
-                && base.is_some_and(|base| {
-                    with_rtt
-                        .iter()
-                        .rev()
-                        .take(tuning.probe_reports)
-                        .all(|&(rtt, nacks)| {
-                            rtt <= base + tuning.rtt_quiet && nacks < tuning.nack_clean
-                        })
-                });
+            let is_quiet = |&(rtt, _): &(Duration, f64)| {
+                base.is_some_and(|base| rtt <= base + tuning.rtt_quiet)
+            };
+            let passed = if p.lenient {
+                with_rtt.iter().filter(|r| is_quiet(r)).count() >= tuning.probe_reports
+                    && with_rtt.last().is_some_and(is_quiet)
+                    && nacks < tuning.nack_clean
+            } else {
+                with_rtt.len() >= tuning.probe_reports
+                    && base.is_some_and(|base| {
+                        with_rtt
+                            .iter()
+                            .rev()
+                            .take(tuning.probe_reports)
+                            .all(|&(rtt, nacks)| {
+                                rtt <= base + tuning.rtt_quiet && nacks < tuning.nack_clean
+                            })
+                    })
+            };
             if !passed {
                 pending = pending.or(Some(id));
             }
@@ -2149,6 +2464,16 @@ impl RateApplier {
         match decision.action {
             Action::Decrease { viewer, signal } => {
                 self.reason = format!("viewer {viewer}: {signal}")
+            }
+            Action::Undone(u) => {
+                self.reason = format!(
+                    "the last decrease undone: viewer {}: {}",
+                    u.viewer,
+                    Signal::Rtt {
+                        now: u.next,
+                        baseline: u.baseline
+                    }
+                )
             }
             Action::Increase => self.reason = "the links are clean".to_owned(),
             Action::Probe => self.reason = "probe past the capacity cap".to_owned(),
@@ -2642,6 +2967,399 @@ mod tests {
         panic!("no probe: {d:?}");
     }
 
+    /// A second of the phone on Wi-Fi: 2.8 Mbit/s, all of it got through, this RTT (4 ms at rest).
+    fn on_wifi(rtt_ms: u64) -> Sample {
+        Sample {
+            received: Some((290, S)),
+            expected: Some(290),
+            rtt: Some(Duration::from_millis(rtt_ms)),
+            ..at_rate(2_800_000)
+        }
+    }
+
+    /// At 3 Mbit/s with a 4 ms RTT until t=2.
+    fn three_mbit_on_wifi(tuning: Tuning) -> RateController {
+        let mut c = RateController::new(FLOOR_1080P30_BPS, 4_000_000, tuning);
+        c.target_bps = 3_000_000.0;
+        // (a decrease long ago: the climb is the ordinary one)
+        run(&mut c, 0, [on_wifi(4); 3]);
+        c.target_bps = 3_000_000.0;
+        c
+    }
+
+    #[test]
+    fn test_a_lone_rtt_peak_lowers_the_rate_and_the_next_rtt_undoes_it() {
+        // The session of 2026-12-23 at 107 s: 164.5 ms, 4.3 at rest, nothing lost, then 25 ms
+        let mut c = three_mbit_on_wifi(Tuning::default());
+        let d = run(&mut c, 3, [on_wifi(165), on_wifi(25)]);
+        assert!(matches!(d[0].action, Action::Decrease { .. }), "{d:?}");
+        assert!(
+            d[0].target_bps < 2_000_000 && d[0].capacity.is_some(),
+            "{d:?}"
+        );
+        let Action::Undone(u) = d[1].action else {
+            panic!("{:?}", d[1]);
+        };
+        assert_eq!((u.viewer, u.after), (1, S));
+        assert_eq!((u.peak, u.next, u.baseline), (165 * MS, 25 * MS, 4 * MS));
+        assert_eq!(d[1].target_bps, 3_000_000);
+        assert_eq!(c.capacity, None, "nor a capacity");
+        // And it climbs on at once: the 2 s after a decrease are not kept either
+        assert_eq!(run(&mut c, 5, [on_wifi(4)])[0].action, Action::Increase);
+        // Before: the decrease and its cap stayed
+        let mut c = three_mbit_on_wifi(Tuning::before_wifi());
+        let d = run(&mut c, 3, [on_wifi(165), on_wifi(25)]);
+        assert_eq!(d[1].target_bps, d[0].target_bps);
+        assert!(c.capacity.is_some());
+    }
+
+    /// Two viewers on Wi-Fi at 3 Mbit/s: a second for each pair of samples from t=3 on.
+    fn two_on_wifi(pairs: &[(Sample, Sample)]) -> (RateController, Vec<Decision>) {
+        let mut c = RateController::new(FLOOR_1080P30_BPS, 4_000_000, Tuning::default());
+        let second = |c: &mut RateController, t: u32, pair: &(Sample, Sample)| {
+            for (viewer, mut s) in [(1, pair.0), (2, pair.1)] {
+                s.at = S * t;
+                c.observe(viewer, s);
+            }
+            c.tick(S * t)
+        };
+        for t in 0..3 {
+            second(&mut c, t, &(on_wifi(4), on_wifi(4)));
+        }
+        c.target_bps = 3_000_000.0;
+        let d = pairs.iter().zip(3..).map(|(p, t)| second(&mut c, t, p));
+        let d = d.collect();
+        (c, d)
+    }
+
+    #[test]
+    fn test_a_decrease_stays_while_another_viewer_is_in_trouble() {
+        let lossy = Sample {
+            report_loss: Some(0.03),
+            ..on_wifi(4)
+        };
+        let nacked = Sample {
+            packets_asked: 20,
+            ..on_wifi(4)
+        };
+        for (why, at_cut, after) in [
+            (
+                "both rose, only the first is back",
+                on_wifi(165),
+                on_wifi(165),
+            ),
+            ("the second congested after it", on_wifi(4), on_wifi(165)),
+            (
+                "the second 60 ms over, under the signal",
+                on_wifi(4),
+                on_wifi(64),
+            ),
+            ("the second loses packets", on_wifi(4), lossy),
+            ("the second asks for packets again", on_wifi(4), nacked),
+        ] {
+            let pairs = [
+                (on_wifi(165), at_cut),
+                (on_wifi(5), after),
+                (on_wifi(5), on_wifi(4)),
+            ];
+            let (_, d) = two_on_wifi(&pairs);
+            assert!(
+                matches!(d[0].action, Action::Decrease { .. }),
+                "{why}: {d:?}"
+            );
+            assert!(
+                d.iter().all(|d| !matches!(d.action, Action::Undone(_))),
+                "{why}: {d:?}"
+            );
+            assert!(d[2].target_bps <= d[0].target_bps, "{why}: {d:?}");
+        }
+        // The second's own signal lowers the rate once the wait is over
+        let pairs = [
+            (on_wifi(165), on_wifi(4)),
+            (on_wifi(5), on_wifi(4)),
+            (on_wifi(5), on_wifi(165)),
+        ];
+        let (_, d) = two_on_wifi(&pairs);
+        assert!(matches!(d[1].action, Action::Undone(_)), "{d:?}");
+        assert!(
+            matches!(d[2].action, Action::Decrease { viewer: 2, .. }),
+            "{d:?}"
+        );
+    }
+
+    #[test]
+    fn test_a_decrease_is_undone_with_the_other_viewer_calm() {
+        let (c, d) = two_on_wifi(&[(on_wifi(165), on_wifi(4)), (on_wifi(5), on_wifi(20))]);
+        assert!(
+            matches!(d[1].action, Action::Undone(Undone { viewer: 1, .. })),
+            "{d:?}"
+        );
+        assert_eq!((d[1].target_bps, c.capacity), (3_000_000, None));
+        // A viewer left out for its silence does not count
+        let mut c = three_mbit_on_wifi(Tuning::default());
+        let mut gone = on_wifi(4);
+        gone.at = 2 * S;
+        c.observe(2, gone);
+        c.viewers.get_mut(&2).unwrap().ignored = true;
+        c.viewers.get_mut(&2).unwrap().last_report_loss = Some(0.5);
+        c.viewers
+            .get_mut(&2)
+            .unwrap()
+            .rises
+            .push_back((2 * S, 200 * MS));
+        let d = run(&mut c, 3, [on_wifi(165), on_wifi(5)]);
+        assert!(matches!(d[1].action, Action::Undone(_)), "{d:?}");
+    }
+
+    #[test]
+    fn test_the_rtt_may_take_3_s_to_undo_a_decrease_no_more() {
+        let blank = Sample {
+            rtt: None,
+            ..on_wifi(4)
+        };
+        let undone = |blanks: usize| {
+            let mut c = three_mbit_on_wifi(Tuning::default());
+            run(&mut c, 3, [on_wifi(165)]);
+            let mut after = vec![blank; blanks];
+            after.push(on_wifi(5));
+            let d = run(&mut c, 4, after);
+            matches!(d[blanks].action, Action::Undone(_))
+        };
+        assert!(undone(2), "3 s after");
+        assert!(!undone(3), "4 s after");
+    }
+
+    #[test]
+    fn test_a_second_decrease_within_30_s_of_one_undone_stays() {
+        let mut c = three_mbit_on_wifi(Tuning::default());
+        let d = run(&mut c, 3, [on_wifi(165), on_wifi(5)]);
+        assert!(matches!(d[1].action, Action::Undone(_)), "{d:?}");
+        // 29 s after the one undone at t=4
+        run(&mut c, 5, [on_wifi(5); 28]);
+        let d = run(&mut c, 33, [on_wifi(165), on_wifi(5), on_wifi(5)]);
+        assert!(matches!(d[0].action, Action::Decrease { .. }), "{d:?}");
+        assert_eq!(d[0].stays, Some(29 * S), "and the log says why");
+        assert!(d[0].capacity.is_some());
+        assert!(
+            d[1..]
+                .iter()
+                .all(|d| !matches!(d.action, Action::Undone(_))),
+            "{d:?}"
+        );
+        assert!(c.capacity.is_some(), "the capacity recorded");
+        // The one after the 30 s may be undone again
+        run(&mut c, 36, [on_wifi(5)]);
+        let d = run(&mut c, 37, [on_wifi(165), on_wifi(5)]);
+        assert_eq!(d[0].stays, None);
+        assert!(matches!(d[1].action, Action::Undone(_)), "{d:?}");
+    }
+
+    #[test]
+    fn test_a_decrease_with_a_queue_behind_it_stays() {
+        let lossy = Sample {
+            report_loss: Some(0.03),
+            ..on_wifi(5)
+        };
+        let nacked = Sample {
+            packets_asked: 20,
+            ..on_wifi(5)
+        };
+        for (before, next, why) in [
+            (4, on_wifi(60), "the next RTT is high too"),
+            (4, lossy, "the next report lost packets"),
+            (4, nacked, "packets are asked for again"),
+            (60, on_wifi(5), "the RTT before it was already high"),
+        ] {
+            let mut c = three_mbit_on_wifi(Tuning::default());
+            run(&mut c, 3, [on_wifi(before)]);
+            let d = run(&mut c, 4, [on_wifi(165), next, on_wifi(5)]);
+            assert!(
+                matches!(d[0].action, Action::Decrease { .. }),
+                "{why}: {d:?}"
+            );
+            assert_eq!(d[0].stays, None);
+            assert!(
+                d[1..]
+                    .iter()
+                    .all(|d| !matches!(d.action, Action::Undone(_))),
+                "{why}: {d:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_an_rtt_over_3_s_old_is_no_evidence_of_a_queue() {
+        // The session of 2026-12-23 at 78 s: a burst of loss, the last RTT 75 ms and 5 s old
+        let at_loss = |tuning: Tuning, age: u32| {
+            let mut c = three_mbit_on_wifi(tuning);
+            let blank = Sample {
+                rtt: None,
+                ..on_wifi(4)
+            };
+            run(&mut c, 3, [on_wifi(75)]);
+            run(&mut c, 4, vec![blank; age as usize - 1]);
+            let burst = Sample {
+                packets_asked: 60,
+                report_loss: Some(0.15),
+                received: Some((250, S)),
+                ..blank
+            };
+            let d = run(&mut c, 3 + age, [burst, burst]);
+            d.iter()
+                .find(|d| matches!(d.action, Action::Decrease { .. }))
+                .copied()
+                .expect("the loss lowers the rate in any case")
+        };
+        assert!(at_loss(Tuning::default(), 2).capacity.is_some(), "2 s old");
+        assert!(at_loss(Tuning::default(), 5).capacity.is_none(), "5 s old");
+        assert!(at_loss(Tuning::before_wifi(), 5).capacity.is_some());
+        // Nor does it keep a probe waiting: quiet without it
+        let mut c = three_mbit_on_wifi(Tuning::default());
+        run(&mut c, 3, [on_wifi(75)]);
+        assert!(!c.viewers[&1].quiet(&c.tuning, false));
+        let blank = Sample {
+            rtt: None,
+            ..on_wifi(4)
+        };
+        run(&mut c, 4, [blank; 4]);
+        assert!(c.viewers[&1].quiet(&c.tuning, false));
+    }
+
+    /// At the capacity cap from t=6, a second in three with a lone RTT peak, `peak` ms over the 100
+    /// at rest: the decisions, one a second, until a probe ends (or 90 s).
+    fn at_the_cap_with_peaks(tuning: Tuning, peak: u64) -> Vec<Decision> {
+        let mut c = eight_mbit_after_a_clean_6();
+        c.tuning = tuning;
+        run(&mut c, 5, [at_6_mbit(63, 500)]);
+        let mut d = Vec::new();
+        for t in 6..96 {
+            let s = Sample {
+                rtt: Some(Duration::from_millis(
+                    100 + if t % 3 == 0 { peak } else { 0 },
+                )),
+                ..quiet_at_cap()
+            };
+            let decision = run(&mut c, t, [s])[0];
+            d.push(decision);
+            if matches!(
+                decision.probe,
+                Some(ProbeEvent::Passed { .. } | ProbeEvent::Failed { .. })
+            ) {
+                break;
+            }
+        }
+        d
+    }
+
+    #[test]
+    fn test_a_probe_comes_out_with_lone_rtt_peaks_after_30_s_at_the_cap() {
+        let started = |d: &[Decision]| {
+            d.iter()
+                .position(|d| matches!(d.probe, Some(ProbeEvent::Started { .. })))
+        };
+        let d = at_the_cap_with_peaks(Tuning::default(), 60);
+        let at = started(&d).expect("a probe");
+        let Some(ProbeEvent::Started { lenient, .. }) = d[at].probe else {
+            unreachable!();
+        };
+        // The cap since t=5: lenient from t=35, and 10 s quiet by its rule
+        assert!(lenient && (30..=42).contains(&at), "at {at}: {:?}", d[at]);
+        // It passes over a peak of its own
+        assert!(
+            matches!(d.last().unwrap().probe, Some(ProbeEvent::Passed { .. })),
+            "{:?}",
+            &d[at..]
+        );
+        // Before, never
+        let d = at_the_cap_with_peaks(Tuning::before_wifi(), 60);
+        assert_eq!(started(&d), None);
+    }
+
+    #[test]
+    fn test_a_peak_undone_at_the_cap_does_not_put_the_lenient_probe_off() {
+        // At the cap from t=6 with a peak every third second, so no strict probe; at `peak_at` one of
+        // 120 ms over the baseline, that lowers the rate, undone a second later. When the probe starts
+        let probe_at = |peak_at: Option<u32>| {
+            let mut c = eight_mbit_after_a_clean_6();
+            run(&mut c, 5, [at_6_mbit(63, 500)]);
+            let mut undone = 0;
+            for t in 6..96 {
+                let over = match t {
+                    _ if Some(t) == peak_at => 120,
+                    _ if t % 3 == 0 && Some(t) != peak_at.map(|p| p + 1) => 40,
+                    _ => 0,
+                };
+                let s = Sample {
+                    rtt: Some(Duration::from_millis(100 + over)),
+                    ..quiet_at_cap()
+                };
+                let d = run(&mut c, t, [s])[0];
+                undone += u32::from(matches!(d.action, Action::Undone(_)));
+                if matches!(d.probe, Some(ProbeEvent::Started { .. })) {
+                    assert_eq!(undone, u32::from(peak_at.is_some()), "at {t}");
+                    return t;
+                }
+            }
+            panic!("no probe");
+        };
+        let without = probe_at(None);
+        assert!((35..=47).contains(&without), "{without}");
+        // Before the 30 s at the cap, and in the 10 s of quiet after them
+        assert_eq!(probe_at(Some(20)), without);
+        assert_eq!(probe_at(Some(without - 4)), without);
+    }
+
+    #[test]
+    fn test_a_lenient_probe_still_fails_on_a_queue() {
+        let v = |rises: &[u64], lost: f64| {
+            let mut c = three_mbit_on_wifi(Tuning::default());
+            let since: Vec<Sample> = rises
+                .iter()
+                .map(|&over| Sample {
+                    report_loss: Some(lost),
+                    ..on_wifi(4 + over)
+                })
+                .collect();
+            run(&mut c, 3, since);
+            let v = &c.viewers[&1];
+            let since: Vec<_> = v
+                .reports
+                .iter()
+                .filter(|(at, _, _)| *at > 2 * S)
+                .map(|&(_, rtt, nacks)| (rtt, nacks))
+                .collect();
+            v.probe_queue(&since, &c.tuning).is_some()
+        };
+        assert!(!v(&[60, 5, 60, 5], 0.0), "lone peaks");
+        assert!(!v(&[40, 40], 0.0), "two under 50 ms");
+        assert!(v(&[5, 100], 0.0), "one of 100 ms");
+        assert!(v(&[35, 55], 0.0), "a rise that goes on");
+        assert!(v(&[5, 55], 0.03), "a peak in a report that lost packets");
+    }
+
+    #[test]
+    fn test_a_probe_put_off_says_why_and_after_how_long() {
+        let mut c = eight_mbit_after_a_clean_6();
+        run(&mut c, 5, [at_6_mbit(63, 500)]);
+        run(&mut c, 6, [quiet_at_cap(); 8]);
+        let peak = Sample {
+            rtt: Some(140 * MS),
+            ..quiet_at_cap()
+        };
+        let d = run(&mut c, 14, [peak, quiet_at_cap(), quiet_at_cap(), peak]);
+        let Some(ProbeEvent::PutOff {
+            cause: Some((1, Signal::Rtt { now, .. })),
+            quiet,
+        }) = d[0].probe
+        else {
+            panic!("{:?}", d[0]);
+        };
+        assert_eq!(now, 140 * MS);
+        assert!((5 * S..10 * S).contains(&quiet), "{quiet:?}");
+        // Two seconds of quiet are not worth a line
+        assert!(d[1..].iter().all(|d| d.probe.is_none()), "{d:?}");
+    }
+
     fn quiet_at_cap() -> Sample {
         Sample {
             received: Some((450, S)),
@@ -2692,6 +3410,8 @@ mod tests {
     #[test]
     fn test_a_probe_with_the_rtt_over_50_ms_goes_back_records_and_doubles_the_wait() {
         let (mut c, d, cap) = capped_until_a_probe();
+        // The strict probe's rules: 40 s of waiting would make the third one lenient
+        c.tuning.lenient_probe_after = None;
         let mut t = 6 + d.len() as u32;
         let queued = Sample {
             rtt: Some(170 * MS),
@@ -3854,6 +4574,7 @@ mod tests {
             silence: None,
             capacity: None,
             probe: None,
+            stays: None,
             at_limit: false,
         }
     }
@@ -4255,6 +4976,7 @@ mod tests {
     /// (received + lost); the RTT from the streamer's 10 s "video: retransmission:" lines, held
     /// from each line on (coarse: none for the first ~10 s).
     ///   SS_REPLAY_DIR=<results dir> cargo test -p streamer-client replay -- --ignored --nocapture
+    /// With SS_REPLAY_BEFORE_WIFI set, the controller as [`Tuning::before_wifi`].
     /// It ends with the decreases: how many, the first one's time and how many came from the
     /// jitter.
     #[test]
@@ -4303,7 +5025,12 @@ mod tests {
             .or(recorded.map(|k| k * 1000))
             .unwrap_or(4_000_000);
         println!("ceiling {} kbit/s", ceiling / 1000);
-        let mut c = RateController::new(FLOOR_1080P30_BPS, ceiling, Tuning::default());
+        let tuning = if std::env::var_os("SS_REPLAY_BEFORE_WIFI").is_some() {
+            Tuning::before_wifi()
+        } else {
+            Tuning::default()
+        };
+        let mut c = RateController::new(FLOOR_1080P30_BPS, ceiling, tuning);
         // (time, decision) of every tick
         let mut decisions: Vec<(f64, Decision)> = Vec::new();
         let header = "  t(s)  sent kbit/s  nack%  jitter   RTT   RRloss  target  jbase  cap   IDR  \

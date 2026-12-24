@@ -784,11 +784,30 @@ impl Adaptation {
         if let Some(c) = decision.capacity {
             println!(
                 "rate: capacity: viewer got {:.0} kbit/s (sent {:.0}, {:.1}% lost over 2 s); the \
-                 climb stops at {:.0} kbit/s for 60 s",
+                 climb stops at {:.0} kbit/s until a probe passes or a congestion measures it again",
                 c.delivered_bps / 1000.0,
                 c.sent_bps / 1000.0,
                 c.lost * 100.0,
                 c.cap_bps / 1000.0
+            );
+        }
+        if let rate_adapt::Action::Undone(u) = decision.action {
+            println!(
+                "rate: decrease undone after {:.1} s: viewer {}: the RTT of {} ms stood alone, the \
+                 next is {} ms (lowest {} ms), nothing lost: {:.0} -> {} kbit/s, the capacity as before",
+                u.after.as_secs_f64(),
+                u.viewer,
+                u.peak.as_millis(),
+                u.next.as_millis(),
+                u.baseline.as_millis(),
+                u.from_bps / 1000.0,
+                decision.target_bps / 1000
+            );
+        }
+        if let Some(ago) = decision.stays {
+            println!(
+                "rate: this decrease stays whatever the next RTT: another was undone {:.0} s ago",
+                ago.as_secs_f64()
             );
         }
         match decision.probe {
@@ -796,11 +815,24 @@ impl Adaptation {
                 from_bps,
                 to_bps,
                 quiet,
+                lenient,
             }) => println!(
-                "rate: probe: {:.0} -> {:.0} kbit/s, after {:.0} s quiet at the capacity cap",
+                "rate: probe: {:.0} -> {:.0} kbit/s, after {:.0} s quiet at the capacity cap{}",
                 from_bps / 1000.0,
                 to_bps / 1000.0,
-                quiet.as_secs_f64()
+                quiet.as_secs_f64(),
+                if lenient {
+                    " (lenient: too long at the cap, single RTT peaks do not count)"
+                } else {
+                    ""
+                }
+            ),
+            Some(rate_adapt::ProbeEvent::PutOff { cause, quiet }) => println!(
+                "rate: probe put off after {:.0} s quiet at the capacity cap: {}",
+                quiet.as_secs_f64(),
+                cause.map_or("no longer at the cap".to_owned(), |(viewer, signal)| {
+                    format!("viewer {viewer}: {signal}")
+                })
             ),
             Some(rate_adapt::ProbeEvent::Passed {
                 to_bps,
