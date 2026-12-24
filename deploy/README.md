@@ -9,6 +9,9 @@ path, the Elastic IP). Steps marked **(AWS)** are the only ones that depend on A
 Nothing here creates AWS resources: do that in the console, in the order below. No file here
 holds a secret; secrets are generated on the instance and live only in `/etc/credstore`.
 
+[RUNBOOK.md](RUNBOOK.md) has the same setup as blocks to paste, as it was done on EC2 in two
+stages: the web server first, coturn later. This file has the reasons and the measurements.
+
 ## Files
 
 | File | Goes to |
@@ -17,6 +20,7 @@ holds a secret; secrets are generated on the instance and live only in `/etc/cre
 | `systemd/signaling.env.example` | `/etc/screensharing/signaling.env` (fill in SERVER_NAME) |
 | `systemd/cert-expiry-check.{service,timer}` | `/etc/systemd/system/` |
 | `systemd/traffic-cutoff.{service,timer}` | `/etc/systemd/system/` (set `TRAFFIC_IFACE`) |
+| `systemd/resolved-screensharing.conf` | `/etc/systemd/resolved.conf.d/screensharing.conf` |
 | `coturn/turnserver.conf.template` | `/etc/coturn/turnserver.conf.template` (fill in the IPs) |
 | `coturn/coturn-screensharing.conf` | `/etc/systemd/system/coturn.service.d/screensharing.conf` |
 | `scripts/*.sh` | `/usr/local/lib/screensharing/` (mode 0755, owner root) |
@@ -165,7 +169,7 @@ In `/etc/letsencrypt/renewal/ELASTIC_IP.conf` set `renew_before_expiry = 4 days`
 2. **(AWS)** In the console: the instance, an Elastic IP associated with it, IMDSv2 required,
    and a security group with only the step-2 rules of the table (443, 80, 22). On a VPS: the
    same rules in its firewall. Domain path: the A record (TTL 300).
-3. On the machine, as root:
+3. On the machine, in a root shell (`sudo -i`), as every step below that runs there:
    ```sh
    useradd --system --no-create-home --shell /usr/sbin/nologin screensharing
    install -d -m 0755 /etc/screensharing /var/lib/screensharing/acme /usr/local/lib/screensharing
@@ -192,6 +196,14 @@ In `/etc/letsencrypt/renewal/ELASTIC_IP.conf` set `renew_before_expiry = 4 days`
    `install -o root -g turnserver -m 0640 turnserver.conf.template /etc/coturn/`. Set
    `TRAFFIC_IFACE` (`ip -br link`). Compare `systemctl cat coturn` with the drop-in, then
    `systemctl daemon-reload`.
+
+   Before coturn ever starts, turn off LLMNR and mDNS: on Debian 13's AWS image systemd-resolved
+   listens for LLMNR on 0.0.0.0:5355, which relayed clients can reach (step 10). On a machine
+   without systemd-resolved, skip the restart.
+   ```sh
+   install -D -m 0644 resolved-screensharing.conf /etc/systemd/resolved.conf.d/screensharing.conf
+   systemctl restart systemd-resolved
+   ```
 6. certbot (above): the distribution's package for a domain, the snap for an IP.
 7. The first certificate, by domain or by IP (above), while port 80 is still free. No service
    runs yet: the deploy hook only copies the files, to `/etc/screensharing/tls` and
@@ -208,29 +220,39 @@ In `/etc/letsencrypt/renewal/ELASTIC_IP.conf` set `renew_before_expiry = 4 days`
    fail with port 80 taken. Check that `/etc/letsencrypt/renewal/SERVER_NAME.conf` says
    `authenticator = webroot`. The deploy hook of step 7 stays; giving `--deploy-hook` again
    would only make certbot ask whether to run it in the dry run.
-9. coturn, last, with the certificate already in place:
+9. coturn, last, with the certificate already in place, and the traffic cutoff before it:
    ```sh
+   systemctl enable --now traffic-cutoff.timer
    systemctl unmask coturn
    systemctl enable --now coturn
    ```
+   RUNBOOK.md, 2.3, also tests that the cutoff stops coturn.
 10. Check coturn on the machine before opening its ports:
-    - `systemctl is-active coturn`: `active`;
-    - `ss -lntup | grep turnserver`: 3478 (UDP and TCP) and TCP 5349 on PRIVATE_IP, nothing on
-      5766;
-    - `journalctl -u coturn -b | grep -iE 'certificate|TLS'`: the certificate files found, no
-      "cannot find" or "listeners are disabled";
-    - `ls -l /run/coturn-screensharing/`: `turnserver.conf`, `-rw-------`, owner turnserver;
-    - `ss -Hlunp`: the UDP sockets on 0.0.0.0, `[::]` or PRIVATE_IP. coturn lets relayed
-      clients reach the machine's own private address (see "TURN: what coturn does"), so
-      anything listening there besides turnserver is reachable through the relay: know what
-      each one is, and stop or rebind to loopback what does not need the network.
+    ```sh
+    /usr/local/lib/screensharing/coturn-check.sh SERVER_NAME    # ends with "coturn-check: OK"
+    ```
+    It exits 1 at the first of these that fails:
+    - coturn and `traffic-cutoff.timer` are running;
+    - coturn listens on PRIVATE_IP only: TCP 3478 and 5349, UDP 3478 (it also opens UDP 5349,
+      DTLS, which stays closed in the firewall), and nothing listens on the CLI's 5766;
+    - no other UDP socket listens outside loopback, but the DHCP client's (port 68). coturn lets
+      relayed clients reach the machine's own private address (see "TURN: what coturn does"), so
+      anything listening there would be reachable through the relay: stop it or bind it to
+      loopback;
+    - the running configuration has `no-cli`, mode 0600 and owner turnserver;
+    - the certificate on TCP 5349 is valid for SERVER_NAME;
+    - a TURN client is refused (403) for peers in five of the `denied-peer-ip` ranges, and
+      accepted for the machine's own address.
+
+    It ends by restarting coturn, which drops active relays. Run it again after installing
+    anything else on the machine.
 
     Then open UDP 3478, TCP 5349 and UDP 49160-49200 (security group, or the commented
     nftables lines), and from outside: `turnutils_stunclient SERVER_NAME` answers, and
     `openssl s_client -connect SERVER_NAME:5349 -verify_hostname SERVER_NAME
     -verify_return_error </dev/null` (`-verify_ip` on the IP path) ends with
     `Verify return code: 0 (ok)`.
-11. `systemctl enable --now cert-expiry-check.timer traffic-cutoff.timer`.
+11. `systemctl enable --now cert-expiry-check.timer`.
 12. Test from a phone on mobile data, then watch the first month's bill.
 
 ## TLS reload: what coturn and the hook do (measured)
@@ -272,7 +294,7 @@ them.
 - **Except the machine's own private address:** coturn allows it as a peer ("Whitelisting
   external-ip private part" at start, from `external-ip=ELASTIC_IP/PRIVATE_IP`), while its
   neighbours stay 403. A relayed client can send UDP to whatever listens on that address or on
-  0.0.0.0; step 10 lists those sockets.
+  0.0.0.0; the check of step 10 fails if anything else does.
 - **`max-bps`** limits each allocation **in each direction**: offered 2 MB/s, one delivered
   1.07 MB/s (1.9 MB/s with no limit); on 4.6.1, offered 2 MB/s both ways at once, 1.00 MB/s to
   the client and 1.02 MB/s to the peer. What goes over it is dropped.

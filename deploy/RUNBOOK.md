@@ -1,0 +1,320 @@
+# Runbook: the two stages, as executed
+
+How this deploy was set up on EC2 (sa-east-1, `t3.micro`, Debian 13, amd64) in December 2026, in
+the order it was run: stage 1 is the web server alone, stage 2 adds coturn. The reasons and the
+measurements are in the [README](README.md).
+
+`SERVER_NAME` stands for the domain. Five things differ from what was typed on the day:
+
+- The LLMNR fix (`resolved-screensharing.conf`) is in step 2.2. It was found at step 2.5 and
+  applied by hand, after coturn had started but with its ports still closed.
+- Step 2.5 is now `coturn-check.sh`. It was a pasted block that only listed the other UDP
+  sockets.
+- Step 1.9 keeps a room secret that already exists.
+- Step 1.9 stops at the first error. It was a plain list of commands.
+- The blocks' messages are in English. They were in Portuguese.
+
+**Every server block needs a root shell.** Run `sudo -i` first, on its own, and paste the block
+once the root prompt shows; pasted together, the block may not reach the new shell. Without root
+the blocks fail.
+
+The blocks in parentheses stop at the first error; go on only when the last line is
+`BLOCK ... OK`. Where a block starts with `D=SERVER_NAME`, change only that line. The stage-2
+blocks can be repeated and keep existing secrets. Step 1.9 is for a new machine: repeated after
+stage 2, it turns TURN off.
+
+## Stage 1: the web server, without coturn
+
+1. **AWS console:** a zero-spend budget and a monthly one, with e-mail alerts. Region sa-east-1.
+2. **PC:** an SSH key with a passphrase:
+   `ssh-keygen -t ed25519 -f ~/.ssh/screensharing -C screensharing`
+3. **AWS console:** EC2, Key Pairs, Import: only `~/.ssh/screensharing.pub`.
+4. **AWS console:** a security group with inbound TCP 22 from "My IP", TCP 80 and TCP 443 from
+   0.0.0.0/0, and nothing else.
+5. **AWS console:** the instance: Debian 13, 64-bit (x86), `t3.micro`, that key and security
+   group, no automatic public IP. Advanced details: Metadata version "V2 only", Credit
+   specification "Standard" (T3 defaults to Unlimited).
+6. **AWS console:** an Elastic IP, associated with the instance.
+7. **registro.br:** DNS in advanced mode, an A record for the name with the Elastic IP, no AAAA.
+   registro.br documents up to 1 hour for a change to show, and up to 3 to switch modes.
+
+### 1.8 PC: copy the files
+
+Once `dig` shows the Elastic IP. The binary: README, "Build".
+
+```sh
+dig +short SERVER_NAME @1.1.1.1
+ssh -i ~/.ssh/screensharing admin@SERVER_NAME mkdir -p screensharing
+scp -i ~/.ssh/screensharing target/release/signaling-server deploy/scripts/*.sh \
+  deploy/systemd/* admin@SERVER_NAME:screensharing/
+ssh -i ~/.ssh/screensharing admin@SERVER_NAME
+```
+
+### 1.9 Server: install, with TURN commented out
+
+```sh
+(
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+apt-get update
+apt-get -y upgrade
+apt-get -y install certbot openssl
+cd /home/admin/screensharing
+id screensharing >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin screensharing
+install -d -m 0755 /etc/screensharing /var/lib/screensharing/acme /usr/local/lib/screensharing
+install -d -m 0750 -g screensharing /etc/screensharing/tls
+install -d -m 0700 /etc/credstore
+[ -s /etc/credstore/screensharing-room-secret ] ||
+  (umask 077; openssl rand -base64 33 | tr -d '\n' > /etc/credstore/screensharing-room-secret)
+install -m 0755 signaling-server /usr/local/bin/
+install -m 0755 certbot-deploy-hook.sh cert-expiry-check.sh /usr/local/lib/screensharing/
+install -m 0644 signaling-server.service cert-expiry-check.service cert-expiry-check.timer /etc/systemd/system/
+install -m 0644 signaling.env.example /etc/screensharing/signaling.env
+# No TURN in this stage: the server refuses to start with the URLs and no secret
+sed -i '/^SCREENSHARING_TURN_URLS=/s/^/#/' /etc/screensharing/signaling.env
+sed -i '/turn-secret/s/^/#/' /etc/systemd/system/signaling-server.service
+sed -i 's# /etc/coturn/tls/fullchain.pem$##' /etc/systemd/system/cert-expiry-check.service
+systemctl daemon-reload
+echo "BLOCK 1.9 OK"
+)
+```
+
+### 1.10 Server: the certificate
+
+The second command only if the dry run passed.
+
+```sh
+certbot certonly --dry-run --standalone -d SERVER_NAME
+certbot certonly --standalone -d SERVER_NAME \
+  --deploy-hook /usr/local/lib/screensharing/certbot-deploy-hook.sh
+```
+
+On the day, the first real request failed with "No such authorization", a passing error at Let's
+Encrypt: the same command, repeated minutes later with nothing changed, worked.
+
+### 1.11 Server: start, and renew through the webroot
+
+```sh
+systemctl enable --now signaling-server cert-expiry-check.timer
+systemctl status signaling-server --no-pager
+certbot reconfigure --cert-name SERVER_NAME --webroot \
+  --webroot-path /var/lib/screensharing/acme
+certbot renew --dry-run
+systemctl start cert-expiry-check.service && systemctl --failed
+```
+
+### 1.12 PC: the room secret, and the test
+
+`curl` prints 200. Then open the room link on a phone, on Wi-Fi first; on mobile data the direct
+connection may fail, which is what stage 2 is for.
+
+```sh
+mkdir -p ~/.config/screensharing
+(umask 077; ssh -i ~/.ssh/screensharing admin@SERVER_NAME \
+  sudo cat /etc/credstore/screensharing-room-secret > ~/.config/screensharing/room-secret-stream)
+curl -sS -o /dev/null -w '%{http_code}\n' https://SERVER_NAME/health
+SCREENSHARING_ROOM_SECRET_FILE=~/.config/screensharing/room-secret-stream \
+  target/release/streamer-client https://SERVER_NAME --source file
+```
+
+## Stage 2: coturn
+
+With nobody watching: steps 2.3 to 2.5 restart services.
+
+### 2.1 PC: copy the files
+
+```sh
+ssh -i ~/.ssh/screensharing admin@SERVER_NAME mkdir -p screensharing
+scp -i ~/.ssh/screensharing deploy/scripts/*.sh deploy/systemd/* deploy/coturn/* \
+  admin@SERVER_NAME:screensharing/
+ssh -i ~/.ssh/screensharing admin@SERVER_NAME
+```
+
+### 2.2 Server: install and configure coturn, still masked
+
+apt complaining that `coturn.service is masked` is expected. The deploy hook, run by hand, copies
+the certificate of stage 1; it issues nothing.
+
+```sh
+(
+set -euo pipefail
+D=SERVER_NAME
+[[ $D == *.* ]] || { echo "ERROR: put the domain in D="; exit 1; }
+cd /home/admin/screensharing
+export DEBIAN_FRONTEND=noninteractive
+state=$(dpkg-query -W -f='${db:Status-Status}' coturn 2>/dev/null || true)
+[ "$state" = installed ] || systemctl mask coturn
+apt-get update
+apt-get -y install coturn curl
+
+# LLMNR and mDNS off, before coturn ever runs: the relay reaches what listens on this machine
+install -D -m 0644 resolved-screensharing.conf /etc/systemd/resolved.conf.d/screensharing.conf
+if systemctl is-active --quiet systemd-resolved; then systemctl restart systemd-resolved; fi
+
+# The TURN secret: only if there is none
+[ -s /etc/credstore/screensharing-turn-secret ] ||
+  (umask 077; openssl rand -base64 33 | tr -d '\n' > /etc/credstore/screensharing-turn-secret)
+
+# Both IPs come from the instance itself (IMDSv2)
+T=$(curl -fsS -X PUT -H 'X-aws-ec2-metadata-token-ttl-seconds: 60' http://169.254.169.254/latest/api/token)
+meta() { curl -fsS -H "X-aws-ec2-metadata-token: $T" "http://169.254.169.254/latest/meta-data/$1"; }
+PRIV=$(meta local-ipv4)
+PUB=$(meta public-ipv4)
+[ "$(getent ahostsv4 $D | awk 'NR==1 {print $1}')" = "$PUB" ] || { echo "ERROR: the DNS does not point here"; exit 1; }
+
+install -d -m 0755 /etc/coturn
+sed "s/ELASTIC_IP/$PUB/g; s/PRIVATE_IP/$PRIV/g" turnserver.conf.template > /run/turnserver.template
+install -o root -g turnserver -m 0640 /run/turnserver.template /etc/coturn/turnserver.conf.template
+rm /run/turnserver.template
+install -D -m 0644 coturn-screensharing.conf /etc/systemd/system/coturn.service.d/screensharing.conf
+install -m 0755 coturn-config.sh coturn-check.sh certbot-deploy-hook.sh traffic-cutoff.sh /usr/local/lib/screensharing/
+systemctl daemon-reload
+
+# The certificate that already exists
+RENEWED_LINEAGE=/etc/letsencrypt/live/$D /usr/local/lib/screensharing/certbot-deploy-hook.sh
+cmp /etc/letsencrypt/live/$D/fullchain.pem /etc/coturn/tls/fullchain.pem
+cmp /etc/letsencrypt/live/$D/privkey.pem /etc/coturn/tls/privkey.pem
+echo "BLOCK 2.2 OK"
+)
+```
+
+### 2.3 Server: the traffic cutoff, tested on coturn
+
+With a limit of 0 GB the cutoff must stop coturn; then the limit goes back to 90 GB. The month's
+count starts here: what was sent earlier in the month is not in it.
+
+```sh
+(
+set -euo pipefail
+cd /home/admin/screensharing
+IFACE=$(ip -o -4 route show default | awk 'NR==1 {print $5}')
+[ -e "/sys/class/net/$IFACE/statistics/tx_bytes" ]
+sed "s/^Environment=TRAFFIC_IFACE=.*/Environment=TRAFFIC_IFACE=$IFACE/" traffic-cutoff.service > /etc/systemd/system/traffic-cutoff.service
+install -m 0644 traffic-cutoff.timer /etc/systemd/system/
+systemctl daemon-reload
+# Repeated runs would hit systemd's start limit
+clear_limits() { systemctl reset-failed coturn.service traffic-cutoff.service traffic-cutoff.timer 2>/dev/null || true; }
+cutoff() { clear_limits; systemctl start traffic-cutoff.service; }
+cutoff
+systemctl enable traffic-cutoff.timer
+
+systemctl unmask coturn
+systemctl enable coturn
+clear_limits
+systemctl restart coturn
+systemctl is-active coturn
+
+# The test: a limit of 0 GB
+X=/run/systemd/system/traffic-cutoff.service.d
+restore() { rm -rf $X; systemctl daemon-reload; clear_limits; systemctl restart traffic-cutoff.timer; }
+trap restore EXIT
+systemctl stop traffic-cutoff.timer
+mkdir -p $X
+printf '[Service]\nEnvironment=TRAFFIC_LIMIT_GB=0\n' > $X/test.conf
+systemctl daemon-reload
+cutoff
+[ "$(systemctl is-active coturn || true)" = inactive ] || { echo "ERROR: the cutoff did not stop coturn"; exit 1; }
+
+# Back to 90 GB: coturn must stay up
+restore
+systemctl start coturn
+cutoff
+systemctl is-active coturn traffic-cutoff.timer
+systemctl show traffic-cutoff.service -p Environment | grep 'TRAFFIC_LIMIT_GB=90'
+echo "BLOCK 2.3 OK"
+)
+```
+
+### 2.4 Server: turn TURN on in the signaling server
+
+Restarts the signaling server: open rooms are lost.
+
+```sh
+(
+set -euo pipefail
+D=SERVER_NAME
+[[ $D == *.* ]] || { echo "ERROR: put the domain in D="; exit 1; }
+E=/etc/screensharing/signaling.env
+U=/etc/systemd/system
+# Touch the signaling server only with coturn already up
+systemctl is-active coturn
+[ -s /etc/credstore/screensharing-turn-secret ]
+sed -i -E "s/^#+(SCREENSHARING_TURN_URLS=)/\1/; /^SCREENSHARING_TURN_URLS=/s/SERVER_NAME/$D/g" $E
+sed -i -E 's/^#+(LoadCredential=turn-secret:|Environment=SCREENSHARING_TURN_SECRET_FILE=)/\1/' $U/signaling-server.service
+sed -i '/^ExecStart=/{/coturn/!s#$# /etc/coturn/tls/fullchain.pem#}' $U/cert-expiry-check.service
+grep "^SCREENSHARING_TURN_URLS=turn:$D:3478?transport=udp,turns:$D:5349?transport=tcp\$" $E
+grep '^LoadCredential=turn-secret:' $U/signaling-server.service
+grep '^Environment=SCREENSHARING_TURN_SECRET_FILE=' $U/signaling-server.service
+grep '^ExecStart=.*/etc/screensharing/tls/fullchain.pem /etc/coturn/tls/fullchain.pem$' $U/cert-expiry-check.service
+systemctl daemon-reload
+systemctl restart signaling-server
+sleep 2
+curl -fsS -o /dev/null -w 'health %{http_code}\n' --resolve $D:443:127.0.0.1 https://$D/health
+systemctl start cert-expiry-check.service
+echo "BLOCK 2.4 OK"
+)
+```
+
+### 2.5 Server: check coturn, ports still closed
+
+Must end with `coturn-check: OK`. Do not open the ports otherwise.
+
+```sh
+/usr/local/lib/screensharing/coturn-check.sh SERVER_NAME
+```
+
+### 2.6 AWS console: open coturn's ports
+
+Three inbound rules, each from 0.0.0.0/0: UDP 3478, TCP 5349, UDP 49160-49200. Not TCP 3478 nor
+UDP 5349: coturn listens there, but no client is told to use them.
+
+### 2.7 The final test
+
+PC (`Verify return code: 0 (ok)`, then the file video):
+
+```sh
+openssl s_client -connect SERVER_NAME:5349 \
+  -verify_hostname SERVER_NAME -verify_return_error </dev/null 2>/dev/null | grep 'Verify return'
+SCREENSHARING_ROOM_SECRET_FILE=~/.config/screensharing/room-secret-stream \
+  target/release/streamer-client https://SERVER_NAME --source file
+```
+
+Server, what the machine sends (Ctrl+C to leave):
+
+```sh
+F=/sys/class/net/$(ip -o -4 route show default | awk 'NR==1 {print $5}')/statistics/tx_bytes
+while sleep 5; do a=${b:-$(<$F)}; b=$(<$F); echo "sending: $(( (b-a)*8/5000 )) kbit/s"; done
+```
+
+Phone, on mobile data: the room link ending in `#relay,stats`, then in `#relay-tls,stats`
+(reload the page after changing it). The `path:` line shows `local relay (udp)` and
+`local relay (tls)`; the rate above rises with the video and falls when the page closes. Both
+worked on 2026-12-24. For a proof, `systemctl stop coturn` must stop the `#relay` video.
+
+### Turning it off
+
+Server, coturn only; it stays off across reboots, and direct viewers go on:
+
+```sh
+systemctl disable --now coturn; systemctl mask coturn; systemctl is-active coturn
+```
+
+Then remove the three rules of 2.6 in the AWS console (not instead: connections already open may
+outlive the rules). Back to stage 1, on the server:
+
+```sh
+(
+set -euo pipefail
+sed -i -E 's/^(SCREENSHARING_TURN_URLS=)/#\1/' /etc/screensharing/signaling.env
+sed -i -E 's/^(LoadCredential=turn-secret:|Environment=SCREENSHARING_TURN_SECRET_FILE=)/#\1/' /etc/systemd/system/signaling-server.service
+sed -i 's# /etc/coturn/tls/fullchain.pem$##' /etc/systemd/system/cert-expiry-check.service
+systemctl daemon-reload
+systemctl restart signaling-server
+sleep 2
+systemctl is-active signaling-server
+echo "BLOCK OFF OK"
+)
+```
+
+Without SSH, or to stop everything: "Stop instance" in the AWS console (the Elastic IP stays
+associated, and billed). To turn coturn on again: 2.3, 2.4, 2.5, then 2.6.
