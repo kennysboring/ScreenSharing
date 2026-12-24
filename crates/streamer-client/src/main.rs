@@ -791,6 +791,19 @@ impl Adaptation {
                 c.cap_bps / 1000.0
             );
         }
+        if let Some(d) = decision.discarded {
+            println!(
+                "rate: capacity discarded: viewer {}: the next RTT is {} ms (lowest {} ms), no queue \
+                 behind the decrease: {}",
+                d.viewer,
+                d.next.as_millis(),
+                d.baseline.as_millis(),
+                d.cap_bps.map_or("no cap".to_owned(), |cap| format!(
+                    "the climb stops at {:.0} kbit/s, as before",
+                    cap / 1000.0
+                ))
+            );
+        }
         if let rate_adapt::Action::Undone(u) = decision.action {
             println!(
                 "rate: decrease undone after {:.1} s: viewer {}: the RTT of {} ms stood alone, the \

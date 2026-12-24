@@ -122,6 +122,18 @@
 //! 3 s old is no evidence of a queue (that session's first two capacities came with RTTs 5 and 8 s
 //! old).
 //!
+//! A capacity is provisional: if the next RTT of the viewer behind it, 3 s later at most, is within
+//! 50 ms of the baseline, no queue was there, and the capacity is discarded; the decrease stays
+//! ([`Tuning::capacity_provisional`]). A real queue usually takes longer to drain: that RTT still
+//! shows it (E2, H and A, 400 ms of buffer, keep theirs in the rate simulator). One of 60 or 100 ms
+//! may be gone by then, and its link fills again within seconds: so at most one capacity is discarded
+//! in 30 s, the next one stays ([`Tuning::discard_apart`]). In the second Wi-Fi session (2026-12-24) the RTT
+//! was 50 ms over for seconds in a row, bursts of loss met it by chance, and caps with nothing behind
+//! them held the target for 98 s. Asking for two or three high RTTs *before* recording costs E2 and H
+//! up to twice the drop: the capacity also makes the first decrease deep enough. And nothing is
+//! recorded while the stream sends under half the target: that session's 1.2 Mbit/s of content
+//! became a cap of 1.5 ([`Tuning::capacity_needs_filling`]).
+//!
 //! The cap holds until a probe moves it (item 44; item 40's aged out after 60 s, and H then
 //! stayed at 1.6 Mbit/s for the 30 s after its link came back to 6). After 10 s quiet at the
 //! cap (every viewer's RTT within 30 ms of its baseline, NACKs under 2%), a probe: the target
@@ -314,6 +326,16 @@ pub struct Tuning {
     /// A lenient probe fails on one RTT this far over the baseline; or on one over `rtt_rise_clean`
     /// after one over `rtt_quiet`, or in a report that lost `nack_clean`
     pub lenient_probe_fails: Duration,
+    /// The capacity a decrease records is discarded if its viewer's next RTT, [`RTT_VALID_FOR`]
+    /// later at most, is under `rtt_rise_clean` over the baseline: no queue was there (false: it
+    /// stays)...
+    pub capacity_provisional: bool,
+    /// ...but not within this long of the last one discarded: that capacity stays until a probe
+    /// passes or a congestion measures the link again
+    pub discard_apart: Duration,
+    /// Nothing is recorded with the peak sent (without keyframes) under `app_limited_share` of the
+    /// target: what got through is what the content needed, not what the link carries
+    pub capacity_needs_filling: bool,
 }
 
 impl Default for Tuning {
@@ -374,6 +396,9 @@ impl Default for Tuning {
             undo_apart: Duration::from_secs(30),
             lenient_probe_after: Some(Duration::from_secs(30)),
             lenient_probe_fails: Duration::from_millis(100),
+            capacity_provisional: true,
+            discard_apart: Duration::from_secs(30),
+            capacity_needs_filling: true,
         }
     }
 }
@@ -386,6 +411,16 @@ impl Tuning {
             evidence_rtt_for: None,
             undo_rtt_under: None,
             lenient_probe_after: None,
+            ..Self::before_wifi_2()
+        }
+    }
+
+    /// As before the second Wi-Fi session (aa7c515): a capacity recorded stays until a probe passes.
+    /// For the rate simulator's comparisons.
+    pub fn before_wifi_2() -> Self {
+        Self {
+            capacity_provisional: false,
+            capacity_needs_filling: false,
             ..Self::default()
         }
     }
@@ -1270,6 +1305,25 @@ struct Undoable {
     quiet_at_cap_since: Option<Duration>,
 }
 
+/// A capacity that its viewer's next RTT may discard ([`Tuning::capacity_provisional`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Provisional {
+    viewer: u32,
+    at: Duration,
+    /// The capacity before it
+    before: Option<(f64, Duration)>,
+}
+
+/// A capacity discarded: the RTT that showed no queue, and the baseline.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Discarded {
+    pub viewer: u32,
+    pub next: Duration,
+    pub baseline: Duration,
+    /// The cap in force again, if there was one
+    pub cap_bps: Option<f64>,
+}
+
 /// What the viewers' reports since a probe started say.
 enum ProbeVerdict {
     Continue,
@@ -1434,6 +1488,8 @@ pub struct Decision {
     pub silence: Option<SilenceEvent>,
     /// Set on the tick a decrease for congestion measured the link (capacity memory)
     pub capacity: Option<CapacityEstimate>,
+    /// Set on the tick the last decrease's capacity turned out to have no queue behind it
+    pub discarded: Option<Discarded>,
     /// Set on the tick a probe starts, passes, fails or is put off
     pub probe: Option<ProbeEvent>,
     /// Set on a decrease for one RTT alone that stays for another having been undone this long ago
@@ -1503,6 +1559,9 @@ pub struct RateController {
     undisturbed_since: Duration,
     /// The last decrease, while it may be undone, and when one last was
     undoable: Option<Undoable>,
+    /// The last decrease's capacity, while it may be discarded, and when one last was
+    provisional: Option<Provisional>,
+    last_discarded: Option<Duration>,
     last_undone: Option<Duration>,
 }
 
@@ -1538,6 +1597,8 @@ impl RateController {
             quiet_at_cap_since: None,
             undisturbed_since: Duration::ZERO,
             undoable: None,
+            provisional: None,
+            last_discarded: None,
             last_undone: None,
         }
     }
@@ -1613,6 +1674,7 @@ impl RateController {
         }
         let silence = self.silence_event();
         let undone = self.undo(now);
+        let discarded = self.discard_capacity(now);
         let worst = self
             .viewers
             .iter()
@@ -1714,7 +1776,20 @@ impl RateController {
                         // A congestion (not a silence) measured the link: what the viewer got. The
                         // target goes no higher than what sends 0.9 of it, however far that is
                         if !matches!(signal, Signal::Silent(_)) {
+                            let before = self.capacity;
                             capacity = self.remember_capacity(viewer, now);
+                            if tuning.capacity_provisional && capacity.is_some() {
+                                // (one still waiting for its RTT never held: back to what it replaced)
+                                let before = self.provisional.map_or(before, |p| p.before);
+                                let too_soon = self.last_discarded.is_some_and(|at| {
+                                    now.saturating_sub(at) < tuning.discard_apart
+                                });
+                                self.provisional = (!too_soon).then_some(Provisional {
+                                    viewer,
+                                    at: now,
+                                    before,
+                                });
+                            }
                         }
                         if let Some(c) = capacity {
                             lower = lower.min(c.cap_bps);
@@ -1891,6 +1966,7 @@ impl RateController {
             hold,
             silence,
             capacity,
+            discarded,
             probe: probe_event,
             stays,
             at_limit: self.target_bps <= self.floor_bps || self.target_bps >= self.ceiling_bps,
@@ -1947,12 +2023,8 @@ impl RateController {
     /// others say goes its usual way.
     fn undo(&mut self, now: Duration) -> Option<Undone> {
         let (before, under) = self.undoable.zip(self.tuning.undo_rtt_under)?;
-        let others_calm = self
-            .viewers
-            .iter()
-            .filter(|&(&id, v)| id != before.viewer && !v.ignored)
-            .all(|(_, v)| v.calm(under, now, &self.tuning));
-        let waiting = others_calm && now.saturating_sub(before.at) <= RTT_VALID_FOR;
+        let waiting = self.others_calm(before.viewer, under, now)
+            && now.saturating_sub(before.at) <= RTT_VALID_FOR;
         let clean = self.viewers.get(&before.viewer).filter(|v| {
             waiting
                 && v.window_report_loss() < self.tuning.nack_clean
@@ -1982,7 +2054,54 @@ impl RateController {
         self.undisturbed_since = before.undisturbed_since;
         self.quiet_at_cap_since = before.quiet_at_cap_since;
         self.last_undone = Some(now);
+        self.provisional = None;
         Some(undone)
+    }
+
+    /// Whether every viewer but `viewer` is [`Viewer::calm`].
+    fn others_calm(&self, viewer: u32, under: Duration, now: Duration) -> bool {
+        self.viewers
+            .iter()
+            .filter(|&(&id, v)| id != viewer && !v.ignored)
+            .all(|(_, v)| v.calm(under, now, &self.tuning))
+    }
+
+    /// Discards the last decrease's capacity ([`Tuning::capacity_provisional`]) if its viewer's next
+    /// RTT shows no queue: the decrease stays, the climb goes on as before it. A high one, 3 s without
+    /// one, another viewer in trouble or a discard under [`Tuning::discard_apart`] before the
+    /// decrease: the capacity stays.
+    fn discard_capacity(&mut self, now: Duration) -> Option<Discarded> {
+        let p = self.provisional?;
+        let clean = self.tuning.rtt_rise_clean;
+        let waiting = now.saturating_sub(p.at) <= RTT_VALID_FOR;
+        let v = self.viewers.get(&p.viewer);
+        let Some(v) = v.filter(|_| waiting && self.others_calm(p.viewer, clean, now)) else {
+            self.provisional = None;
+            return None;
+        };
+        let &(_, over) = v.rises.back().filter(|&&(at, _)| at > p.at)?;
+        let (next, baseline) = (v.last_rtt?, v.rtt_base.min()?);
+        self.provisional = None;
+        if over >= clean {
+            return None;
+        }
+        self.capacity = p.before;
+        self.last_discarded = Some(now);
+        Some(Discarded {
+            viewer: p.viewer,
+            next,
+            baseline,
+            cap_bps: p.before.map(|(estimate, _)| self.capacity_cap(estimate)),
+        })
+    }
+
+    /// Whether the stream sends far less than the target allows ([`Tuning::capacity_needs_filling`]).
+    fn far_from_filling(&self, now: Duration) -> bool {
+        let tuning = &self.tuning;
+        tuning.capacity_needs_filling
+            && self
+                .peak_sent(now, tuning.decrease_peak_window, true)
+                .is_some_and(|peak| peak < self.target_bps * tuning.app_limited_share)
     }
 
     /// A decrease for `viewer`'s `signal`: if a delay (RTT, jitter), its report has been acted
@@ -2008,7 +2127,7 @@ impl RateController {
     /// if its window lost packets (the link overflowed: what got through is the link); without
     /// loss it measures a stream already slowed down, under the link.
     fn remember_capacity(&mut self, viewer: u32, now: Duration) -> Option<CapacityEstimate> {
-        if !self.tuning.capacity_memory {
+        if !self.tuning.capacity_memory || self.far_from_filling(now) {
             return None;
         }
         let v = self.viewers.get(&viewer)?;
@@ -2043,7 +2162,7 @@ impl RateController {
     /// branch of [`Self::tick`]); it becomes the estimate.
     fn capacity_correction(&mut self, viewer: u32, now: Duration) -> Option<CapacityEstimate> {
         let since = self.last_decrease?;
-        if !self.tuning.capacity_memory {
+        if !self.tuning.capacity_memory || self.far_from_filling(now) {
             return None;
         }
         let v = self.viewers.get(&viewer)?;
@@ -2806,6 +2925,11 @@ mod tests {
         assert_eq!(base(&c), Some(180 * MS));
     }
 
+    /// The next RTT still showed the queue behind the last decrease: its capacity stays.
+    fn queue_confirmed(c: &mut RateController) {
+        assert!(c.provisional.take().is_some());
+    }
+
     /// A controller at 8 Mbit/s with an 8 Mbit/s ceiling (room above the 1.5 floor for the
     /// capacity numbers), after 5 s of 6 Mbit/s that all got through.
     fn eight_mbit_after_a_clean_6() -> RateController {
@@ -2955,6 +3079,7 @@ mod tests {
     fn capped_until_a_probe() -> (RateController, Vec<Decision>, f64) {
         let mut c = eight_mbit_after_a_clean_6();
         run(&mut c, 5, [at_6_mbit(63, 500)]);
+        queue_confirmed(&mut c);
         let cap = c.target_bps;
         let mut d = Vec::new();
         for t in 6..60 {
@@ -3111,6 +3236,133 @@ mod tests {
         assert!(matches!(d[1].action, Action::Undone(_)), "{d:?}");
     }
 
+    /// A second of a burst: 36 of 290 packets lost and NACKed, the RTT at `rtt_ms`.
+    fn burst_on_wifi(rtt_ms: u64) -> Sample {
+        Sample {
+            packets_asked: 36,
+            report_loss: Some(0.14),
+            ..on_wifi(rtt_ms)
+        }
+    }
+
+    #[test]
+    fn test_a_capacity_with_no_queue_at_the_next_rtt_is_discarded() {
+        // The session of 2026-12-24 at 103 s: a burst while the RTTs were at 72, 55, 60 and 104 ms
+        let after = |tuning: Tuning, next: &[u64]| {
+            let mut c = three_mbit_on_wifi(tuning);
+            run(&mut c, 3, [on_wifi(55), on_wifi(60)]);
+            let d = run(&mut c, 5, [burst_on_wifi(80)]);
+            assert!(matches!(d[0].action, Action::Decrease { .. }), "{d:?}");
+            assert!(d[0].capacity.is_some(), "{d:?}");
+            let d = run(&mut c, 6, next.iter().map(|&rtt| on_wifi(rtt)));
+            (c, d)
+        };
+        let (c, d) = after(Tuning::default(), &[40]);
+        let gone = d[0].discarded.expect("discarded");
+        assert_eq!((gone.viewer, gone.cap_bps), (1, None));
+        assert_eq!(c.capacity, None);
+        assert!(d[0].target_bps < 3_000_000, "the decrease stays: {d:?}");
+        // A queue still there keeps it, whatever comes later
+        let (c, d) = after(Tuning::default(), &[90, 10]);
+        assert!(d.iter().all(|d| d.discarded.is_none()), "{d:?}");
+        assert!(c.capacity.is_some());
+        // As at aa7c515
+        let (c, _) = after(Tuning::before_wifi_2(), &[40]);
+        assert!(c.capacity.is_some());
+    }
+
+    #[test]
+    fn test_at_most_one_capacity_is_discarded_in_30_s() {
+        // The first at t=4; a burst `after` seconds later, the next RTT low again
+        let second = |after: u32| {
+            let mut c = three_mbit_on_wifi(Tuning::default());
+            let d = run(&mut c, 3, [burst_on_wifi(80), on_wifi(20)]);
+            assert!(d[1].discarded.is_some() && c.capacity.is_none(), "{d:?}");
+            run(&mut c, 5, vec![on_wifi(5); after as usize - 1]);
+            let d = run(&mut c, 4 + after, [burst_on_wifi(80), on_wifi(20)]);
+            assert!(d[0].capacity.is_some(), "{d:?}");
+            (c, d[1].discarded.is_some())
+        };
+        let (c, discarded) = second(30);
+        assert!(discarded && c.capacity.is_none(), "30 s after");
+        let (c, discarded) = second(29);
+        assert!(!discarded && c.capacity.is_some(), "29 s after");
+
+        // It stays until a probe passes...
+        let mut probed = c.clone();
+        let kept = c.capacity;
+        let d = (35..95)
+            .map(|t| {
+                let held = probed.capacity;
+                let d = run(&mut probed, t, [on_wifi(5)])[0];
+                (held, d)
+            })
+            .find(|(_, d)| matches!(d.probe, Some(ProbeEvent::Passed { .. })));
+        let (held, _) = d.expect("a probe that passes");
+        assert_eq!((held, probed.capacity), (kept, None));
+
+        // ...or a congestion measures the link again
+        let mut again = c;
+        run(&mut again, 35, [on_wifi(5); 4]);
+        assert_eq!(again.capacity, kept);
+        let d = run(&mut again, 39, [burst_on_wifi(80)]);
+        assert!(d[0].capacity.is_some(), "{d:?}");
+        assert_ne!(again.capacity, kept);
+    }
+
+    #[test]
+    fn test_a_capacity_discarded_leaves_the_one_before_it() {
+        let mut c = three_mbit_on_wifi(Tuning::default());
+        let before = Some((3_500_000.0, Duration::ZERO));
+        c.capacity = before;
+        run(&mut c, 3, [burst_on_wifi(80)]);
+        assert_ne!(c.capacity, before);
+        let d = run(&mut c, 4, [on_wifi(20)]);
+        let cap = d[0].discarded.expect("discarded").cap_bps.expect("a cap");
+        assert_eq!(c.capacity, before);
+        assert_eq!(cap, c.capacity_cap(3_500_000.0));
+    }
+
+    #[test]
+    fn test_a_capacity_stays_without_an_rtt_in_3_s_or_with_another_viewer_in_trouble() {
+        let blank = Sample {
+            rtt: None,
+            ..on_wifi(4)
+        };
+        let mut c = three_mbit_on_wifi(Tuning::default());
+        run(&mut c, 3, [burst_on_wifi(80), blank, blank, blank, blank]);
+        let d = run(&mut c, 8, [on_wifi(4)]);
+        assert!(d[0].discarded.is_none() && c.capacity.is_some(), "{d:?}");
+        let (c, d) = two_on_wifi(&[
+            (burst_on_wifi(80), on_wifi(4)),
+            (on_wifi(5), on_wifi(165)),
+            (on_wifi(5), on_wifi(165)),
+        ]);
+        assert!(d.iter().all(|d| d.discarded.is_none()), "{d:?}");
+        assert!(c.capacity.is_some());
+    }
+
+    #[test]
+    fn test_content_far_under_the_target_measures_no_capacity() {
+        // The session of 2026-12-24 at 334 s: 1.25 Mbit/s of content under a target of 4, a burst with
+        // the RTT 80 ms over; the target went to 1.5 Mbit/s, and stayed
+        let burst = |tuning: Tuning| {
+            let mut c = RateController::new(FLOOR_1080P30_BPS, 4_000_000, tuning);
+            let light = |s: Sample| Sample {
+                bytes_sent: 1_250_000 / 8,
+                ..s
+            };
+            run(&mut c, 0, [light(on_wifi(4)); 3]);
+            c.target_bps = 4_000_000.0;
+            run(&mut c, 3, [light(on_wifi(4)); 6]);
+            let d = run(&mut c, 9, [light(burst_on_wifi(84))]);
+            assert!(matches!(d[0].action, Action::Decrease { .. }), "{d:?}");
+            (d[0].target_bps, d[0].capacity.is_some())
+        };
+        assert_eq!(burst(Tuning::default()), (3_400_000, false));
+        assert_eq!(burst(Tuning::before_wifi_2()), (1_500_000, true));
+    }
+
     #[test]
     fn test_the_rtt_may_take_3_s_to_undo_a_decrease_no_more() {
         let blank = Sample {
@@ -3146,7 +3398,10 @@ mod tests {
                 .all(|d| !matches!(d.action, Action::Undone(_))),
             "{d:?}"
         );
-        assert!(c.capacity.is_some(), "the capacity recorded");
+        assert!(
+            d[2].target_bps < 3_000_000 && d[1].discarded.is_some() && c.capacity.is_none(),
+            "the decrease stays, its capacity does not: {d:?}"
+        );
         // The one after the 30 s may be undone again
         run(&mut c, 36, [on_wifi(5)]);
         let d = run(&mut c, 37, [on_wifi(165), on_wifi(5)]);
@@ -3231,6 +3486,9 @@ mod tests {
         let mut c = eight_mbit_after_a_clean_6();
         c.tuning = tuning;
         run(&mut c, 5, [at_6_mbit(63, 500)]);
+        if tuning.capacity_provisional {
+            queue_confirmed(&mut c);
+        }
         let mut d = Vec::new();
         for t in 6..96 {
             let s = Sample {
@@ -3282,6 +3540,7 @@ mod tests {
         let probe_at = |peak_at: Option<u32>| {
             let mut c = eight_mbit_after_a_clean_6();
             run(&mut c, 5, [at_6_mbit(63, 500)]);
+            queue_confirmed(&mut c);
             let mut undone = 0;
             for t in 6..96 {
                 let over = match t {
@@ -3341,6 +3600,7 @@ mod tests {
     fn test_a_probe_put_off_says_why_and_after_how_long() {
         let mut c = eight_mbit_after_a_clean_6();
         run(&mut c, 5, [at_6_mbit(63, 500)]);
+        queue_confirmed(&mut c);
         run(&mut c, 6, [quiet_at_cap(); 8]);
         let peak = Sample {
             rtt: Some(140 * MS),
@@ -4574,6 +4834,7 @@ mod tests {
             silence: None,
             capacity: None,
             probe: None,
+            discarded: None,
             stays: None,
             at_limit: false,
         }
@@ -4976,7 +5237,8 @@ mod tests {
     /// (received + lost); the RTT from the streamer's 10 s "video: retransmission:" lines, held
     /// from each line on (coarse: none for the first ~10 s).
     ///   SS_REPLAY_DIR=<results dir> cargo test -p streamer-client replay -- --ignored --nocapture
-    /// With SS_REPLAY_BEFORE_WIFI set, the controller as [`Tuning::before_wifi`].
+    /// With SS_REPLAY_BEFORE_WIFI set, the controller as [`Tuning::before_wifi`]; with
+    /// SS_REPLAY_BEFORE_WIFI_2, as [`Tuning::before_wifi_2`].
     /// It ends with the decreases: how many, the first one's time and how many came from the
     /// jitter.
     #[test]
@@ -5027,6 +5289,8 @@ mod tests {
         println!("ceiling {} kbit/s", ceiling / 1000);
         let tuning = if std::env::var_os("SS_REPLAY_BEFORE_WIFI").is_some() {
             Tuning::before_wifi()
+        } else if std::env::var_os("SS_REPLAY_BEFORE_WIFI_2").is_some() {
+            Tuning::before_wifi_2()
         } else {
             Tuning::default()
         };

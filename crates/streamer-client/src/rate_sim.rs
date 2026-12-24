@@ -471,6 +471,8 @@ pub struct Scenario {
     pub duration: Duration,
     /// With the Wi-Fi session's content, bursts and RTTs ([`Self::wifi`])
     pub wifi: bool,
+    /// ...or the second one's ([`Self::wifi_2`])
+    pub wifi_2: bool,
 }
 
 impl Scenario {
@@ -486,6 +488,7 @@ impl Scenario {
             delay: Delay::Fixed,
             duration: Duration::from_secs(60),
             wifi: false,
+            wifi_2: false,
         }
     }
 
@@ -534,6 +537,7 @@ impl Scenario {
                 delay: Delay::Fixed,
                 duration: Duration::from_secs(120),
                 wifi: false,
+                wifi_2: false,
             },
             Self::fixed("E", 1_500_000, 0.0),
             Self::unlimited("I1", Delay::Jitter(20 * MS), Loss::None),
@@ -561,6 +565,18 @@ impl Scenario {
             duration: Duration::from_secs(206),
             wifi: true,
             ..Self::fixed("W", 50_000_000, 0.0)
+        }
+    }
+
+    /// W2: the second session, as W but with the bursts and the RTTs where they were in it, in blocks
+    /// of 30 s: unlike W's, a high RTT there often follows another (27% against 7). It checks what
+    /// was chosen on W: no threshold comes from it.
+    pub fn wifi_2() -> Self {
+        Self {
+            name: "W2",
+            duration: Duration::from_secs(240),
+            wifi_2: true,
+            ..Self::wifi()
         }
     }
 
@@ -1317,6 +1333,7 @@ pub struct Outcome {
 
 /// Where scenario W is in the recorded session.
 struct Wifi {
+    second_session: bool,
     /// The recorded second each second of the run takes, and the recorded RTT each new one does
     seconds: Vec<usize>,
     rtts: Vec<usize>,
@@ -1330,19 +1347,24 @@ struct Wifi {
 
 impl Wifi {
     /// The recorded values in blocks of 10 from random places, enough for `duration`.
-    fn new(duration: Duration, seed: u64) -> Self {
-        const BLOCK: usize = 10;
+    fn new(duration: Duration, seed: u64, second_session: bool) -> Self {
+        let block: usize = if second_session { 30 } else { 10 };
         let mut rng = Rng::new(seed ^ 0x31F1);
         let mut blocks = |len: usize| -> Vec<usize> {
-            (0..=duration.as_secs() as usize / BLOCK)
+            (0..=duration.as_secs() as usize / block)
                 .flat_map(|_| {
-                    let from = (rng.unit() * (len + 1 - BLOCK) as f64) as usize;
-                    from..from + BLOCK
+                    let from = (rng.unit() * (len + 1 - block) as f64) as usize;
+                    from..from + block
                 })
                 .collect()
         };
         Self {
-            seconds: blocks(wifi_session::SECONDS.len()),
+            second_session,
+            seconds: blocks(if second_session {
+                wifi_session::SECONDS_2.len()
+            } else {
+                wifi_session::SECONDS.len()
+            }),
             rtts: blocks(wifi_session::RTT_RISES.len()),
             next_rtt: 0,
             last_sr: None,
@@ -1354,7 +1376,38 @@ impl Wifi {
     /// The recorded second at `t`: the content's rate, the packets lost, whether an RTT was seen.
     fn second(&self, t: Duration) -> (f64, u32, bool) {
         let i = self.seconds.get(t.as_secs() as usize);
-        i.map_or((1.0, 0, true), |&i| wifi_session::SECONDS[i])
+        i.map_or((1.0, 0, true), |&i| {
+            if self.second_session {
+                let (rate, asked, _) = wifi_session::SECONDS_2[i];
+                (rate, asked, true)
+            } else {
+                wifi_session::SECONDS[i]
+            }
+        })
+    }
+
+    /// The P frames' rate at `t`: a share of `target`, or what the content needs.
+    fn rate(&self, t: Duration, target: f64, ceiling: f64) -> f64 {
+        let share = self.second(t).0;
+        let limited = self.second_session
+            && (self.seconds.get(t.as_secs() as usize))
+                .is_some_and(|i| wifi_session::LIMITED_2.contains(i));
+        if limited {
+            (ceiling * share).min(target)
+        } else {
+            target * share
+        }
+    }
+
+    /// How late the next new RTT's report is, at `t`, ms.
+    fn rise(&mut self, t: Duration) -> u32 {
+        if self.second_session {
+            let i = self.seconds.get(t.as_secs() as usize);
+            return i.map_or(0, |&i| wifi_session::SECONDS_2[i].2);
+        }
+        let i = self.rtts[self.next_rtt % self.rtts.len()];
+        self.next_rtt += 1;
+        wifi_session::RTT_RISES[i]
     }
 
     /// Whether the packet leaving at `t` is lost: the second's burst starts 300 ms into it.
@@ -1376,9 +1429,7 @@ impl Wifi {
         let mut at = at;
         if sr.is_some() && sr != self.last_sr {
             self.last_sr = sr;
-            let i = self.rtts[self.next_rtt % self.rtts.len()];
-            self.next_rtt += 1;
-            at += MS * wifi_session::RTT_RISES[i];
+            at += MS * self.rise(at);
         }
         self.back_at = self.back_at.max(at);
         self.back_at
@@ -1559,7 +1610,9 @@ impl<'a> Sim<'a> {
         pacer.request_keyframe_for(IdrReason::Join, Duration::ZERO);
         let proactive = ProactiveIdr::new(control.proactive_idr());
         Sim {
-            wifi: scenario.wifi.then(|| Wifi::new(scenario.duration, seed)),
+            wifi: scenario
+                .wifi
+                .then(|| Wifi::new(scenario.duration, seed, scenario.wifi_2)),
             model: *model,
             control,
             pacer_factor,
@@ -1895,9 +1948,9 @@ impl<'a> Sim<'a> {
             // The STAP-A with the SPS (20 bytes) and the PPS (8), with its header and lengths
             vec![(NalKind::Sps, 33), (NalKind::Idr, bytes as usize)]
         } else {
-            let content = self.wifi.as_ref().map_or(1.0, |w| w.second(self.now).0);
-            let rate =
-                (f64::from(self.target_bps) * m.target_filled).max(m.qp_ceiling_bps) * content;
+            let target = (f64::from(self.target_bps) * m.target_filled).max(m.qp_ceiling_bps);
+            let ceiling = f64::from(m.ceiling_bps);
+            let rate = (self.wifi.as_ref()).map_or(target, |w| w.rate(self.now, target, ceiling));
             let bytes = rate / f64::from(m.fps) / 8.0 * self.rng_size.around_one(m.p_spread);
             vec![(NalKind::P, bytes as usize)]
         };
@@ -3518,6 +3571,53 @@ mod tests {
             let worse = measure(what, tuning, 100);
             assert!(!holds(worse), "{what}: {worse}");
         }
+    }
+
+    /// A real queue that drains before the next report: 2.5 Mbit/s, 25 ms each way, 100 ms of buffer,
+    /// five reports a second, 4 minutes. The capacity is right there, and discarding it lets the link
+    /// fill again: over 200 seeds the drop and the stalls stay within 20% of aa7c515's, and do not
+    /// without the 30 s between two discards (`Tuning::discard_apart`).
+    #[test]
+    fn test_a_short_real_queue_keeps_its_capacity() {
+        let sc = Scenario {
+            duration: Duration::from_secs(240),
+            ..Scenario::fixed("short queue", 2_500_000, 0.0)
+        };
+        let model = Model {
+            one_way: 25 * MS,
+            tbf_latency: 100 * MS,
+            tbf_burst: 0,
+            ..Model::default()
+        }
+        .five_reports_a_second();
+        let measure = |what: &str, tuning: Tuning| {
+            let runs = over_seeds(200, |seed| {
+                let mut control = Current::new(model.ceiling_bps, tuning);
+                let o = run(&sc, &mut control, &model, DEFAULT_PACER_FACTOR, seed);
+                let s = o.summary(model.ceiling_bps, None);
+                (s.dropped_share * 100.0, s.stall_time.as_secs_f64())
+            });
+            let mean =
+                |f: fn(&(f64, f64)) -> f64| runs.iter().map(f).sum::<f64>() / runs.len() as f64;
+            let (drop, stall) = (mean(|r| r.0), mean(|r| r.1));
+            println!("{what}: {drop:.3}% dropped, {stall:.2} s stalled");
+            (drop, stall)
+        };
+        let before = measure("aa7c515", Tuning::before_wifi_2());
+        let now = measure("now", Tuning::default());
+        let any = Tuning {
+            discard_apart: Duration::ZERO,
+            ..Tuning::default()
+        };
+        let any = measure("without the 30 s", any);
+        assert!(
+            now.0 <= before.0 * 1.2 && now.1 <= before.1 * 1.2,
+            "{before:?} {now:?}"
+        );
+        assert!(
+            any.0 > before.0 * 1.2 && any.1 > before.1 * 1.2,
+            "{before:?} {any:?}"
+        );
     }
 
     /// The first Wi-Fi session, 6 seeds: before, an RTT peak cost the rate for the rest of the run

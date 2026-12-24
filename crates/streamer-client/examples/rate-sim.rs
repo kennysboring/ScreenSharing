@@ -20,8 +20,9 @@
 //! branch (a) alone. `--union` puts the rule as it is, (a) or (c), beside (a) alone and no rule
 //! over 200 seeds, with the triggers of each branch.
 //! `--resend-hold` evaluates holding a NACK's answer (item 48).
-//! `--wifi` puts this build beside the one before the first Wi-Fi session with a phone
-//! (`Tuning::before_wifi`, `Model::before_wifi`), 200 seeds: scenario W (that session) and every
+//! `--wifi` puts this build beside the ones before the first Wi-Fi session with a phone
+//! (`Tuning::before_wifi`, `Model::before_wifi`) and before the second (`first`:
+//! `Tuning::before_wifi_2`), 200 seeds: scenarios W and W2 (those sessions) and every
 //! netem one, with a report a second and with the phone's five, A and E2 also for 4 minutes.
 //! `--model-before-52`, with any of these, is the model without item 52's corrections.
 //! `--ideal-ticks` puts the controller's ticks exactly 1 s apart (items 39-40); by default
@@ -254,7 +255,8 @@ impl Ctl {
     }
 }
 
-/// `--wifi`: the mean, the worst tenth and the worst seed, before the Wi-Fi changes and now.
+/// `--wifi`: the mean, the worst tenth and the worst seed, before the Wi-Fi changes, with those of
+/// the first session, and now.
 fn wifi(model: &Model, seeds: u64) {
     println!(
         "{seeds} seeds; 5: five reports a second; L: 240 s; each: mean, worst tenth, worst\n\
@@ -265,7 +267,10 @@ fn wifi(model: &Model, seeds: u64) {
         duration: Duration::from_secs(240),
         ..scenario(name)
     };
-    let mut scenarios = vec![("W".to_owned(), Scenario::wifi())];
+    let mut scenarios = vec![
+        ("W".to_owned(), Scenario::wifi()),
+        ("W2".to_owned(), Scenario::wifi_2()),
+    ];
     for name in ["A", "C", "E2", "F", "G", "H", "I1", "J"] {
         scenarios.push((name.to_owned(), scenario(name)));
     }
@@ -274,6 +279,7 @@ fn wifi(model: &Model, seeds: u64) {
     }
     let builds = [
         ("before", Tuning::before_wifi(), model.before_wifi()),
+        ("first", Tuning::before_wifi_2(), *model),
         ("now", Tuning::default(), *model),
     ];
     for (name, scenario) in &scenarios {
@@ -284,20 +290,28 @@ fn wifi(model: &Model, seeds: u64) {
                 } else {
                     *model
                 };
-                let runs: Vec<(Outcome, Summary)> = (1..=seeds)
-                    .map(|seed| {
-                        let mut control = Current::new(model.ceiling_bps, *tuning);
-                        let outcome = rate_sim::run(
-                            scenario,
-                            &mut control,
-                            &model,
-                            DEFAULT_PACER_FACTOR,
-                            seed,
-                        );
-                        let summary = summary(scenario, &outcome, &model);
-                        (outcome, summary)
-                    })
-                    .collect();
+                let one = |seed: u64| {
+                    let mut control = Current::new(model.ceiling_bps, *tuning);
+                    let outcome =
+                        rate_sim::run(scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed);
+                    let summary = summary(scenario, &outcome, &model);
+                    (outcome, summary)
+                };
+                let cores = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+                let runs: Vec<(Outcome, Summary)> = std::thread::scope(|scope| {
+                    let one = &one;
+                    let each: Vec<_> = (1..=cores)
+                        .map(|first| {
+                            scope.spawn(move || {
+                                let mine = (first..=seeds).step_by(cores as usize);
+                                mine.map(one).collect::<Vec<_>>()
+                            })
+                        })
+                        .collect();
+                    each.into_iter()
+                        .flat_map(|h| h.join().expect("a run"))
+                        .collect()
+                });
                 let mean = |f: &dyn Fn(&(Outcome, Summary)) -> f64| {
                     runs.iter().map(f).sum::<f64>() / runs.len() as f64
                 };
