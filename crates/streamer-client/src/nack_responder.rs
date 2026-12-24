@@ -491,22 +491,22 @@ mod tests {
     #[test]
     fn test_with_a_target_the_budget_is_the_targets_even_after_a_higher_rate() {
         // Target 1 Mbit/s, but the second before sent 3.98 (a decrease just came): the budget
-        // is 15% of the target, 18_750 B/s and 1_875 B deep, one packet at once; 15% of the
-        // rate sent would have let 6 through into the link the decrease was for
+        // is 15% of the target, 18_750 B/s and 5_625 B deep, four packets at once; 15% of the
+        // rate sent would have let 18 through into the link the decrease was for
         let (mut r, link) = responder(Some(1_000_000));
         let t0 = Instant::now();
         for seq in 0..410 {
             send(&mut r, p_slice(seq, 0), t0);
         }
-        let asked: Vec<u16> = (100..110).collect();
-        assert_eq!(ask(&mut r, nack_for(&asked), t0).len(), 1);
-        assert_eq!(denials(&link), (0, 0, 0, 9));
+        let asked: Vec<u16> = (100..130).collect();
+        assert_eq!(ask(&mut r, nack_for(&asked), t0).len(), 4);
+        assert_eq!(denials(&link), (0, 0, 0, 26));
     }
 
     #[test]
     fn test_the_budget_runs_out_and_refills() {
-        // Target 1 Mbit/s, nothing much sent: 15% = 18_750 B/s, 1_875 B deep: one 1212-byte
-        // packet at once, then 1212 B every ~65 ms
+        // Target 1 Mbit/s, nothing much sent: 15% = 18_750 B/s, 5_625 B deep: four 1212-byte
+        // packets at once, then 1212 B every ~65 ms
         let (mut r, link) = responder(Some(1_000_000));
         let t0 = Instant::now();
         for seq in 0..10 {
@@ -514,37 +514,37 @@ mod tests {
         }
         // 10 packets held (12_120 B): the sent rate is 97 kbit/s, under the target
         let all: Vec<u16> = (0..10).collect();
-        assert_eq!(ask(&mut r, nack_for(&all), t0), [0]);
-        assert_eq!(denials(&link), (0, 0, 0, 9));
-        // 70 ms later: 663 B left + 1312 B refilled covers one more
+        assert_eq!(ask(&mut r, nack_for(&all), t0), [0, 1, 2, 3]);
+        assert_eq!(denials(&link), (0, 0, 0, 6));
+        // 70 ms later: 777 B left + 1312 B refilled covers one more
         assert_eq!(
-            ask(&mut r, nack_for(&all[1..]), t0 + Duration::from_millis(70)),
-            [1]
+            ask(&mut r, nack_for(&all[4..]), t0 + Duration::from_millis(70)),
+            [4]
         );
-        assert_eq!(denials(&link), (0, 0, 0, 17));
+        assert_eq!(denials(&link), (0, 0, 0, 11));
     }
 
     #[test]
     fn test_without_a_target_the_budget_follows_the_rate_sent() {
-        // No target (the test file); 0.5 s of 40 packets: 1212 * 40 * 8 = 388 kbit/s held, so
-        // 15% = 7_272 B/s and 727 B deep: under one packet, nothing is resent
+        // No target (the test file); 20 packets: 1212 * 20 * 8 = 194 kbit/s held, so
+        // 15% = 3_636 B/s and 1_091 B deep: under one packet, nothing is resent
         let (mut r, link) = responder(None);
         let t0 = Instant::now();
-        for seq in 0..40 {
+        for seq in 0..20 {
             send(&mut r, p_slice(seq, 0), t0);
         }
         assert!(ask(&mut r, nack_for(&[5]), t0).is_empty());
         assert_eq!(denials(&link), (0, 0, 0, 1));
-        // 410 packets in the last second: 3.98 Mbit/s, so 74_538 B/s and 7_454 B deep. The
-        // bucket refills at that rate (it does not jump to the new depth): 100 ms later it is
-        // full again, a burst of 6
-        for seq in 40..410 {
+        // 410 packets in the last second: 3.98 Mbit/s, so 74_538 B/s and 22_361 B deep. The
+        // bucket refills at that rate (it does not jump to the new depth): 300 ms later it is
+        // full again, a burst of 18
+        for seq in 20..410 {
             send(&mut r, p_slice(seq, 0), t0);
         }
-        let asked: Vec<u16> = (100..110).collect();
-        let later = t0 + Duration::from_millis(100);
-        assert_eq!(ask(&mut r, nack_for(&asked), later).len(), 6);
-        assert_eq!(denials(&link), (0, 0, 0, 5));
+        let asked: Vec<u16> = (100..130).collect();
+        let later = t0 + Duration::from_millis(300);
+        assert_eq!(ask(&mut r, nack_for(&asked), later).len(), 18);
+        assert_eq!(denials(&link), (0, 0, 0, 13));
     }
 
     #[test]

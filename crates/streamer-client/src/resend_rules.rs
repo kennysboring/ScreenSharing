@@ -27,22 +27,41 @@ pub fn resend_interval(
 
 /// Resends may use this share of the target (the rate sent over the last second without one)...
 pub const BUDGET_SHARE: f64 = 0.15;
-/// ...with this much of it at once.
-pub const BUDGET_DEPTH: Duration = Duration::from_millis(100);
+/// ...with this much of it at once. At 100 ms, until 2026-12-23, a burst of 43 packets lost on Wi-Fi
+/// at a 4 Mbit/s target had 6 resent at once and the rest over 0.6 s, the picture frozen meanwhile;
+/// 300 ms halves the stalls of that session's model, with 0.02-0.04 points more dropped on a link
+/// that is full (E2, A and H in the rate simulator).
+pub const BUDGET_DEPTH: Duration = Duration::from_millis(300);
 
 /// The resend budget: a bucket of bytes refilled at [`BUDGET_SHARE`] of the reference rate,
 /// [`BUDGET_DEPTH`] deep.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Budget {
+    depth: Duration,
     tokens: Option<f64>,
     at: Option<Instant>,
 }
 
+impl Default for Budget {
+    fn default() -> Self {
+        Self::with_depth(BUDGET_DEPTH)
+    }
+}
+
 impl Budget {
+    /// With another depth, for the rate simulator's comparisons.
+    pub fn with_depth(depth: Duration) -> Self {
+        Self {
+            depth,
+            tokens: None,
+            at: None,
+        }
+    }
+
     /// Takes `bytes` if the budget at `now` holds them, for a reference rate of `bps`.
     pub fn take(&mut self, bytes: usize, bps: f64, now: Instant) -> bool {
         let rate = bps / 8.0 * BUDGET_SHARE;
-        let depth = rate * BUDGET_DEPTH.as_secs_f64();
+        let depth = rate * self.depth.as_secs_f64();
         let elapsed = self
             .at
             .map_or(Duration::ZERO, |at| now.saturating_duration_since(at));
@@ -64,6 +83,20 @@ impl Budget {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_burst_of_19_packets_is_resent_at_once_at_4_mbit() {
+        let now = Instant::now();
+        let at_once = |mut budget: Budget| (0..43).filter(|_| budget.take(1_169, 4e6, now)).count();
+        assert_eq!(at_once(Budget::default()), 19);
+        assert_eq!(at_once(Budget::with_depth(Duration::from_millis(100))), 6);
+        // The share is the same: 75 kB/s once it is spent, so 64 packets in the second after
+        let mut budget = Budget::default();
+        while budget.take(1_169, 4e6, now) {}
+        let later =
+            (1..=1_000).filter(|&ms| budget.take(1_169, 4e6, now + Duration::from_millis(ms)));
+        assert!((63..=65).contains(&later.count()));
+    }
 
     #[test]
     fn test_the_interval_is_the_newest_valid_rtt_100_ms_at_least() {

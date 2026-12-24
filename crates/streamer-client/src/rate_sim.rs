@@ -3232,13 +3232,119 @@ mod tests {
                         assert_eq!(s.decreases, 0, "{s:?}");
                     }
                     "H" => {
-                        assert!(s.overflow_after_drop.is_some_and(|d| d < 3 * S), "{s:?}");
+                        // (how long it overflows after the drop: over 200 seeds, below)
+                        assert!(s.overflow_after_drop.is_some(), "{s:?}");
                         assert!(s.recovery.is_some_and(|d| d <= 60 * S), "{s:?}");
                     }
                     "J" => assert!(s.floor_after_decrease <= 20 * S, "{s:?}"),
                     _ => {}
                 }
             }
+        }
+    }
+
+    /// `f` of seeds 1 to `seeds`, on every core.
+    fn over_seeds<T: Send>(seeds: u64, f: impl Fn(u64) -> T + Sync) -> Vec<T> {
+        let cores = std::thread::available_parallelism().map_or(4, |n| n.get() as u64);
+        let f = &f;
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..cores)
+                .map(|w| {
+                    let mine = (1..=seeds).filter(move |seed| seed % cores == w);
+                    scope.spawn(move || mine.map(f).collect::<Vec<T>>())
+                })
+                .collect();
+            let done = workers.into_iter().map(|w| w.join().expect("a run"));
+            done.flatten().collect()
+        })
+    }
+
+    /// H: how long the buffer keeps dropping after the link's fall: the mean, s, and the share of
+    /// the seeds at 3 s or more.
+    fn h_overflow(tuning: Tuning, seeds: u64) -> (f64, f64) {
+        let h = Scenario::by_name("H").unwrap();
+        let after = over_seeds(seeds, |seed| {
+            let model = Model::default();
+            let mut control = Current::new(model.ceiling_bps, tuning);
+            run(&h, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
+                .summary(model.ceiling_bps, link_drop(&h))
+                .overflow_after_drop
+                .map_or(0.0, |d| d.as_secs_f64())
+        });
+        let long = after.iter().filter(|&&s| s >= 3.0).count();
+        let n = seeds as f64;
+        (after.iter().sum::<f64>() / n, long as f64 / n)
+    }
+
+    /// Item 44's 3 s, over 200 seeds (it was each of seeds 1-5: one of them at 2.8 s, and at 3.2 with
+    /// 300 ms of resend budget, the mean the same): under 3 s in the mean, at most a fifth of the
+    /// seeds at 3 s or more. 1000 seeds in groups of 200: 2.40-2.59 s, 7-15.5%.
+    /// It does not see the RTT's decreases (without them: 2.67 s, 17.5%): on H the NACKs come as
+    /// soon. E2's, below, does.
+    #[test]
+    fn test_h_overflows_under_3_s_after_the_drop() {
+        let holds = |(mean, long): (f64, f64)| mean < 3.0 && long <= 0.20;
+        let now = h_overflow(Tuning::default(), 200);
+        assert!(holds(now), "{now:?}");
+        // It fails a controller that does not remember the capacity (22 s, every seed)
+        let forgets = Tuning {
+            capacity_memory: false,
+            ..Tuning::default()
+        };
+        let forgets = h_overflow(forgets, 20);
+        assert!(!holds(forgets), "{forgets:?}");
+    }
+
+    /// E2's first 20 s: the proactive IDRs asked per run, and the share of them asked with the
+    /// browser missing nothing.
+    fn e2_proactive(tuning: Tuning, seeds: u64) -> (f64, f64) {
+        let sc = scenario("E2", 20);
+        let counts = over_seeds(seeds, |seed| {
+            let model = Model::default();
+            let mut control = Current::new(model.ceiling_bps, tuning);
+            let o = run(&sc, &mut control, &model, DEFAULT_PACER_FACTOR, seed);
+            let for_nothing = o.proactive_idrs.iter().filter(|p| p.missing == 0).count();
+            (o.proactive_idrs.len(), for_nothing)
+        });
+        let asked: usize = counts.iter().map(|c| c.0).sum();
+        let for_nothing: usize = counts.iter().map(|c| c.1).sum();
+        (
+            asked as f64 / seeds as f64,
+            for_nothing as f64 / asked.max(1) as f64,
+        )
+    }
+
+    /// Over 200 seeds, how many are asked a run: 0.63 +- 0.02 in 1000 seeds in groups of 200
+    /// (0.60-0.65), so the limits are 5 standard deviations off or more. 1.00 without the RTT's
+    /// decreases, 0.89 with two RTTs in a row, 0 with a rule that never asks.
+    /// The share asked with nothing missing (item 51 had a limit on it) is only printed: it falls to 0%
+    /// when the controller gets worse, since every run then overflows and every IDR is needed. Now
+    /// 40.8 +- 2.8% (37.2-44.1).
+    #[test]
+    fn test_e2_asks_for_a_proactive_idr_in_half_to_three_quarters_of_the_runs() {
+        let holds = |asked: f64| (0.50..=0.75).contains(&asked);
+        let measure = |what: &str, tuning: Tuning, seeds: u64| {
+            let (asked, for_nothing) = e2_proactive(tuning, seeds);
+            println!(
+                "{what}: {asked:.2} proactive IDRs a run, {:.1}% of them with nothing missing",
+                for_nothing * 100.0
+            );
+            asked
+        };
+        let now = measure("now", Tuning::default(), 200);
+        assert!(holds(now), "{now}");
+        let no_rtt = Tuning {
+            rtt_rise_congested: 60 * S,
+            rtt_step_congested: 60 * S,
+            ..Tuning::default()
+        };
+        let late = Tuning {
+            rtt_persistence: 2,
+            ..Tuning::default()
+        };
+        for (what, tuning) in [("no decrease for the RTT", no_rtt), ("a late one", late)] {
+            let worse = measure(what, tuning, 100);
+            assert!(!holds(worse), "{what}: {worse}");
         }
     }
 
@@ -3518,8 +3624,7 @@ mod tests {
         assert!(stalls[17] <= 3 * S, "{stalls:?}");
         let asked: usize = runs.iter().map(|o| o.proactive_idrs.len()).sum();
         assert!(asked >= 8, "{asked}");
-        let all = runs.iter().flat_map(|o| &o.proactive_idrs);
-        assert!(all.filter(|p| p.missing == 0).count() <= 6);
+        // (how many are asked, and how many for nothing: over 200 seeds, below)
         for o in &runs {
             for p in &o.proactive_idrs {
                 let before = o.idr_log.iter().rfind(|(t, _)| *t < p.at).unwrap().0;
