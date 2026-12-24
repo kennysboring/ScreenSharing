@@ -10,8 +10,10 @@ import vm from 'node:vm';
 const page = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const block = page.match(/\/\/ viewer-stats: begin[^\n]*\n([\s\S]*?)\/\/ viewer-stats: end/);
 assert.ok(block, 'the page has the viewer-stats block');
-const { inboundVideo, createStatsRecorder, statsText, statsFileName, STATS_FIELDS } = new Function(
-  `${block[1]}\nreturn { inboundVideo, createStatsRecorder, statsText, statsFileName, STATS_FIELDS };`,
+const { inboundVideo, selectedPath, createStatsRecorder, statsText, statsFileName, STATS_FIELDS,
+  PATH_FIELDS } = new Function(
+  `${block[1]}\nreturn { inboundVideo, selectedPath, createStatsRecorder, statsText, statsFileName,
+    STATS_FIELDS, PATH_FIELDS };`,
 )();
 
 const video = (n, extra = {}) => ({
@@ -67,7 +69,7 @@ test('a reconnection sums the counters over the generations, not the gauges', ()
   assert.deepEqual(r.rows.map((row) => row.generation), [1, 1, 1, 2]);
   assert.deepEqual(r.rows.map((row) => row.jitter), [0.004, 0.004, null, 0.010]);
   const csv = r.csv().trim().split('\n');
-  assert.equal(csv[0], ['wall', 'generation', ...STATS_FIELDS].join(','));
+  assert.equal(csv[0], ['wall', 'generation', ...STATS_FIELDS, ...PATH_FIELDS].join(','));
   assert.equal(csv.length, 5);
   assert.ok(csv[3].startsWith('101.000,1,60,60,'), csv[3]);
   assert.ok(csv[3].endsWith(',,'), 'no gauges without video');
@@ -82,6 +84,72 @@ test('nothing is kept before the first video, and a counter the browser never ga
   assert.equal(r.rows[0].freezeCount, null);
   assert.match(r.csv().split('\n')[1], /^2\.000,1,30,30,0,1,,,0,/);
   assert.match(statsText(r), /freezes - \(- s\)/);
+  // A browser that gives neither frames nor losses: no zeros in the overlay
+  r.add(2.5, inboundVideo([video(2, { framesDecoded: undefined, packetsLost: undefined })]));
+  const s = createStatsRecorder();
+  s.newGeneration();
+  for (const w of [1, 1.5]) s.add(w, inboundVideo([{ type: 'inbound-rtp', kind: 'video' }]));
+  assert.match(statsText(s), /^decoded -\/s, - fps/);
+  assert.match(statsText(s), /lost - now, - of -/);
+  assert.equal(s.csv().split('\n')[1], `1.000,1${','.repeat(STATS_FIELDS.length + PATH_FIELDS.length)}`);
+});
+
+const candidates = (local, remote) => [
+  ['L', { id: 'L', type: 'local-candidate', address: '100.64.9.9', ...local }],
+  ['R', { id: 'R', type: 'remote-candidate', address: '100.64.1.2', ...remote }],
+];
+const PAIR = { type: 'candidate-pair', localCandidateId: 'L', remoteCandidateId: 'R' };
+
+test('selectedPath gives the types of both ends, and relayProtocol only for a local relay', () => {
+  const report = (local, remote) => new Map([
+    ['other', { ...PAIR, id: 'other', localCandidateId: 'R', nominated: true, state: 'succeeded' }],
+    ['P', { ...PAIR, id: 'P' }],
+    ['T', { id: 'T', type: 'transport', selectedCandidatePairId: 'P' }],
+    ...candidates(local, remote),
+  ]);
+  assert.deepEqual(
+    selectedPath(report({ candidateType: 'relay', relayProtocol: 'tls' }, { candidateType: 'srflx' })),
+    { localCandidateType: 'relay', remoteCandidateType: 'srflx', relayProtocol: 'tls' },
+  );
+  // The streamer's relay: its protocol is not ours to know, whatever the report says
+  assert.deepEqual(
+    selectedPath(report({ candidateType: 'host' }, { candidateType: 'relay', relayProtocol: 'udp' })),
+    { localCandidateType: 'host', remoteCandidateType: 'relay', relayProtocol: null },
+  );
+  // Only the known words pass: anything else, an address included, is empty
+  assert.deepEqual(
+    selectedPath(report({ candidateType: '100.64.9.9' }, {})),
+    { localCandidateType: null, remoteCandidateType: null, relayProtocol: null },
+  );
+});
+
+test('selectedPath without transport stats: the selected flag, then the nominated pair', () => {
+  const ends = candidates({ candidateType: 'srflx' }, { candidateType: 'prflx' });
+  const want = { localCandidateType: 'srflx', remoteCandidateType: 'prflx', relayProtocol: null };
+  const wrong = { ...PAIR, localCandidateId: 'R' };
+  assert.deepEqual(selectedPath(new Map([
+    ['a', { ...wrong, nominated: true, state: 'succeeded' }], ['b', { ...PAIR, selected: true }], ...ends,
+  ])), want);
+  assert.deepEqual(selectedPath(new Map([
+    ['a', { ...wrong, nominated: true, state: 'succeeded', bytesReceived: 10 }],
+    ['b', { ...PAIR, nominated: true, state: 'succeeded', bytesReceived: 999 }],
+    ['c', { ...wrong, state: 'in-progress', bytesReceived: 9999 }], ...ends,
+  ])), want);
+  assert.equal(selectedPath(new Map(ends)), null);
+  assert.equal(selectedPath(new Map([['a', { ...PAIR, state: 'waiting' }], ...ends])), null);
+});
+
+test('the path follows the sample, empty without a connection, and shows in the overlay', () => {
+  const r = createStatsRecorder();
+  r.newGeneration();
+  const relay = { localCandidateType: 'relay', remoteCandidateType: 'prflx', relayProtocol: 'udp' };
+  r.add(1, inboundVideo([video(1)]), relay);
+  assert.match(statsText(r), /path: local relay \(udp\), remote prflx/);
+  r.add(1.5, null, null);
+  const lines = r.csv().trim().split('\n');
+  assert.ok(lines[1].endsWith(',relay,prflx,udp'), lines[1]);
+  assert.ok(lines[2].endsWith(',,,,,'), lines[2]);
+  assert.match(statsText(r), /path: local -, remote -/);
 });
 
 test('sampling stops at the limit, and the overlay says so', () => {
@@ -108,7 +176,7 @@ test('the file name has the local time and nothing else', () => {
 const SCRIPT = page.match(/<script>([\s\S]*?)<\/script>/)[1];
 
 function fakeBrowser(hash) {
-  const seen = { getStats: 0, created: [], intervals: [], sent: [], fetch: 0, blobs: [], clicked: [] };
+  const seen = { getStats: 0, created: [], intervals: [], sent: [], fetch: 0, timeouts: 0, blobs: [], clicked: [] };
   class Element {
     constructor(tag) {
       this.tag = tag;
@@ -155,11 +223,15 @@ function fakeBrowser(hash) {
     send(message) {
       seen.sent.push(message);
     }
-    close() {}
+    close() {
+      this.closed = true;
+      this.onclose({ code: 1005 });
+    }
   }
   FakeWebSocket.OPEN = 1;
   class FakePeer {
-    constructor() {
+    constructor(config) {
+      this.config = config;
       this.samples = 0;
       peers.push(this);
     }
@@ -176,7 +248,10 @@ function fakeBrowser(hash) {
       seen.getStats += 1;
       this.samples += 1;
       return new Map([
-        ['remote', { type: 'remote-candidate', address: '100.64.1.2' }],
+        ['remote', { type: 'remote-candidate', candidateType: 'relay', address: '100.64.1.2' }],
+        ['local', { type: 'local-candidate', candidateType: 'host', address: '100.64.9.9', port: 5 }],
+        ['pair', { type: 'candidate-pair', localCandidateId: 'local', remoteCandidateId: 'remote' }],
+        ['transport', { type: 'transport', selectedCandidatePairId: 'pair' }],
         ['video', video(this.samples)],
       ]);
     }
@@ -205,7 +280,10 @@ function fakeBrowser(hash) {
     MediaStream: class {
       addTrack() {}
     },
-    setTimeout: () => 0,
+    setTimeout: () => {
+      seen.timeouts += 1;
+      return 1;
+    },
     clearTimeout() {},
     setInterval: (f, ms) => {
       seen.intervals.push({ f, ms });
@@ -247,7 +325,9 @@ function fakeBrowser(hash) {
     });
     for (let i = 0; i < 5; i++) await flush();
   };
-  return { seen, elements, controls, sockets, peers, offer };
+  const turn = (servers) =>
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'iceServers', servers }) });
+  return { seen, elements, controls, sockets, peers, offer, turn };
 }
 
 test('without #stats the page never calls getStats nor creates the overlay', async () => {
@@ -298,10 +378,75 @@ test('with #stats it samples every 500 ms, shows the overlay and saves a CSV, se
   const lines = csv.trim().split('\n');
   assert.equal(lines.length, 4);
   assert.deepEqual(lines.slice(1).map((l) => Number(l.split(',')[3])), [30, 60, 90]);
+  for (const line of lines.slice(1)) assert.ok(line.endsWith(',host,relay,'), line);
+  assert.ok(!overlay.textContent.includes('100.64'));
   for (const secret of ['room-abc-123', 'ts.net', '100.64', 'offer', 'answer']) {
     assert.ok(!csv.includes(secret), `${secret} in the CSV`);
   }
   // Only the two answers went out on the WebSocket, and no request was made
   assert.equal(b.seen.fetch, 0);
   assert.deepEqual(b.seen.sent.map((m) => JSON.parse(m).message.type), ['answer', 'answer']);
+});
+
+// --- #relay and #relay-tls on the whole page ---
+
+const TURN = {
+  urls: ['turn:turn.example:3478?transport=udp', 'turns:turn.example:5349?transport=tcp'],
+  username: '1:fake-user',
+  credential: 'fake-password',
+};
+
+test('without a relay option the connection is as before: STUN, TURN and no policy', async () => {
+  for (const hash of ['', '#stats']) {
+    const b = fakeBrowser(hash);
+    b.sockets[0].onopen();
+    b.turn([TURN]);
+    await b.offer();
+    const config = JSON.parse(JSON.stringify(b.peers[0].config));
+    assert.deepEqual(Object.keys(config), ['iceServers']);
+    assert.equal(config.iceServers.length, 2);
+    assert.match(config.iceServers[0].urls, /^stun:/);
+    assert.deepEqual(config.iceServers[1], TURN);
+  }
+});
+
+test('#stats,relay forces the relay and samples; #relay-tls uses only turns:', async () => {
+  const b = fakeBrowser('#stats,relay');
+  b.sockets[0].onopen();
+  b.turn([TURN]);
+  await b.offer();
+  assert.equal(b.seen.intervals.length, 1, 'stats on too');
+  assert.deepEqual(JSON.parse(JSON.stringify(b.peers[0].config)),
+    { iceServers: [TURN], iceTransportPolicy: 'relay' });
+  await b.seen.intervals[0].f();
+  b.controls.children[0].listeners.click();
+  for (const secret of ['fake-user', 'fake-password', 'turn.example']) {
+    assert.ok(!b.seen.blobs[0].parts[0].includes(secret));
+    assert.ok(!b.elements.videoContainer.children[0].textContent.includes(secret));
+  }
+  const tls = fakeBrowser('#relay-tls');
+  tls.sockets[0].onopen();
+  tls.turn([TURN]);
+  await tls.offer();
+  assert.equal(tls.seen.intervals.length, 0, 'no stats');
+  assert.deepEqual(JSON.parse(JSON.stringify(tls.peers[0].config)),
+    { iceServers: [{ ...TURN, urls: [TURN.urls[1]] }], iceTransportPolicy: 'relay' });
+});
+
+test('a relay option the server cannot serve: a clear error, no connection, no retry', async () => {
+  const udpOnly = { ...TURN, urls: [TURN.urls[0]] };
+  for (const [hash, servers, want] of [
+    ['#relay', null, 'relay: this server offers no TURN server'],
+    ['#relay-tls', [udpOnly], 'relay-tls: this server offers no TURN over TLS (turns:)'],
+  ]) {
+    const b = fakeBrowser(hash);
+    b.sockets[0].onopen();
+    if (servers) b.turn(servers);
+    await b.offer();
+    assert.equal(b.peers.length, 0);
+    assert.equal(b.elements.statusText.textContent, want);
+    assert.equal(b.sockets[0].closed, true, 'the place in the room is free');
+    assert.equal(b.seen.timeouts, 0, 'no reconnection');
+    assert.deepEqual(b.seen.sent, []);
+  }
 });

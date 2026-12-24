@@ -203,6 +203,42 @@
     }
     // ice-buffer: end
 
+    // page-options: begin (tested by page-tests/page_options.test.mjs)
+    // Options in the URL's fragment, separated by commas (#stats,relay). A fragment never reaches
+    // the server: it is not part of the request. Unknown words are ignored.
+    //   stats      the overlay and the CSV of the receiver's stats (viewer-stats below)
+    //   relay      only through the TURN server (iceTransportPolicy 'relay')
+    //   relay-tls  the same, with only the turns: URLs (TURN over TLS); it wins over relay
+    function parsePageOptions(hash) {
+      const words = hash.replace(/^#/, '').split(',');
+      let relay = null;
+      if (words.includes('relay')) relay = 'any';
+      if (words.includes('relay-tls')) relay = 'tls';
+      return { stats: words.includes('stats'), relay };
+    }
+
+    // The RTCPeerConnection configuration: `servers` as they are without a relay option. With
+    // one, only the TURN URLs it allows and the policy that uses nothing but them; an `error` to
+    // show instead, if the server offers none: the connection could never come up.
+    function peerConfig(servers, relay) {
+      if (!relay) return { config: { iceServers: servers } };
+      const wanted = relay === 'tls' ? /^turns:/i : /^turns?:/i;
+      const turn = [];
+      for (const server of servers) {
+        const urls = [].concat(server.urls).filter((u) => wanted.test(u));
+        if (urls.length > 0) turn.push({ ...server, urls });
+      }
+      if (turn.length === 0) {
+        return {
+          error: relay === 'tls'
+            ? 'relay-tls: this server offers no TURN over TLS (turns:)'
+            : 'relay: this server offers no TURN server',
+        };
+      }
+      return { config: { iceServers: turn, iceTransportPolicy: 'relay' } };
+    }
+    // page-options: end
+
     // viewer-stats: begin (tested by page-tests/viewer_stats.test.mjs)
     // The #stats mode: the receiver's inbound video stats every 500 ms, kept in this page only
     // (never sent anywhere) until "Save CSV" writes them to a local file. The columns are those
@@ -210,12 +246,18 @@
     // connection the sample comes from (a reconnection starts a new one). A new peer connection
     // starts its counters from 0 again, so the CSV carries them summed over the generations:
     // they only grow. While there is no video (between connections) a sample repeats the
-    // counters, so that time shows as a stall.
+    // counters, so that time shows as a stall. The last three columns are the selected pair's
+    // path: the type of its local and of its remote candidate, and how the browser reaches its
+    // own TURN server. The streamer allocates relays too, so either side can be the relayed one
+    // (a remote relay not signaled yet shows as prflx).
     const STATS_FIELDS = ['framesReceived', 'framesDecoded', 'framesDropped', 'keyFramesDecoded',
       'freezeCount', 'totalFreezesDuration', 'pliCount', 'firCount', 'nackCount',
       'packetsReceived', 'packetsLost', 'bytesReceived', 'jitter', 'framesPerSecond'];
     // Values at the moment, not counters: never summed, empty without video
     const STATS_GAUGES = ['jitter', 'framesPerSecond'];
+    const PATH_FIELDS = ['localCandidateType', 'remoteCandidateType', 'relayProtocol'];
+    const CANDIDATE_TYPES = ['host', 'srflx', 'prflx', 'relay'];
+    const RELAY_PROTOCOLS = ['udp', 'tcp', 'tls'];
     const STATS_INTERVAL_MS = 500;
     // 2 hours at 2 samples a second; then sampling stops until the page is reloaded
     const STATS_MAX_SAMPLES = 14400;
@@ -235,6 +277,39 @@
         fields[k] = typeof found[k] === 'number' && Number.isFinite(found[k]) ? found[k] : null;
       }
       return fields;
+    }
+
+    // The selected pair's path from a getStats() report, or null without a selected pair. Only
+    // words of the lists above leave here, never an address; one the browser does not give is
+    // null. relayProtocol is the local candidate's only (a remote relay's is not known here).
+    function selectedPath(report) {
+      const byId = new Map();
+      const pairs = [];
+      let selectedId = null;
+      report.forEach((s, key) => {
+        if (!s) return;
+        byId.set(s.id || key, s);
+        if (s.type === 'candidate-pair') pairs.push(s);
+        if (s.type === 'transport' && s.selectedCandidatePairId) selectedId = s.selectedCandidatePairId;
+      });
+      let pair = selectedId === null ? null : byId.get(selectedId);
+      // Browsers without transport stats: Firefox marks the pair; else the nominated one, and
+      // of several (a new one was nominated) the one that carried the most
+      if (!pair) pair = pairs.find((p) => p.selected === true);
+      if (!pair) {
+        pair = pairs.filter((p) => p.nominated && p.state === 'succeeded')
+          .sort((a, b) => (b.bytesReceived || 0) - (a.bytesReceived || 0))[0];
+      }
+      if (!pair) return null;
+      const known = (value, list) => (list.includes(value) ? value : null);
+      const local = byId.get(pair.localCandidateId) || {};
+      const remote = byId.get(pair.remoteCandidateId) || {};
+      const localCandidateType = known(local.candidateType, CANDIDATE_TYPES);
+      return {
+        localCandidateType,
+        remoteCandidateType: known(remote.candidateType, CANDIDATE_TYPES),
+        relayProtocol: localCandidateType === 'relay' ? known(local.relayProtocol, RELAY_PROTOCOLS) : null,
+      };
     }
 
     function createStatsRecorder(limit = STATS_MAX_SAMPLES) {
@@ -258,8 +333,9 @@
           generation += 1;
         },
         // A sample at `wall` (seconds since 1970, this device's clock); `fields` from
-        // inboundVideo, or null for no video now. False once the limit is reached.
-        add(wall, fields) {
+        // inboundVideo, or null for no video now; `path` from selectedPath, or null. False once
+        // the limit is reached.
+        add(wall, fields, path = null) {
           if (rows.length >= limit) return false;
           if (fields) last = fields;
           // Nothing to repeat before the first video
@@ -273,6 +349,7 @@
             if (last && last[k] !== null) seen.add(k);
             row[k] = seen.has(k) ? (offset[k] || 0) + ((last && last[k]) || 0) : null;
           }
+          for (const k of PATH_FIELDS) row[k] = path ? path[k] : null;
           rows.push(row);
           return true;
         },
@@ -286,9 +363,10 @@
           return limit;
         },
         csv() {
-          const header = ['wall', 'generation', ...STATS_FIELDS].join(',');
+          const columns = [...STATS_FIELDS, ...PATH_FIELDS];
+          const header = ['wall', 'generation', ...columns].join(',');
           const lines = rows.map((r) => [r.wall.toFixed(3), r.generation,
-            ...STATS_FIELDS.map((k) => (r[k] === null ? '' : String(r[k])))].join(','));
+            ...columns.map((k) => (r[k] === null ? '' : String(r[k])))].join(','));
           return [header, ...lines].join('\n') + '\n';
         },
       };
@@ -301,18 +379,22 @@
       const b = rows[rows.length - 1];
       const a = rows.length > 1 ? rows[rows.length - 2] : null;
       const span = a ? b.wall - a.wall : 0;
-      const delta = (k) => (a && b[k] !== null && a[k] !== null ? b[k] - a[k] : 0);
+      const delta = (k) => (a && b[k] !== null && a[k] !== null ? b[k] - a[k] : null);
       const show = (v, digits = 0) => (v === null ? '-' : v.toFixed(digits));
       const lost = b.packetsLost === null ? '-' : String(b.packetsLost);
       const packets = b.packetsLost === null || b.packetsReceived === null
         ? '-' : String(b.packetsReceived + b.packetsLost);
+      const decoded = delta('framesDecoded');
+      const lostNow = delta('packetsLost');
       return [
-        `decoded ${span > 0 ? (delta('framesDecoded') / span).toFixed(1) : '-'}/s, ` +
+        `decoded ${span > 0 && decoded !== null ? (decoded / span).toFixed(1) : '-'}/s, ` +
           `${show(b.framesPerSecond)} fps`,
         `freezes ${show(b.freezeCount)} (${show(b.totalFreezesDuration, 1)} s)`,
-        `lost ${delta('packetsLost')} now, ${lost} of ${packets}`,
+        `lost ${lostNow === null ? '-' : lostNow} now, ${lost} of ${packets}`,
         `jitter ${b.jitter === null ? '-' : (b.jitter * 1000).toFixed(0)} ms`,
         `PLI ${show(b.pliCount)}, NACK ${show(b.nackCount)}, keyframes ${show(b.keyFramesDecoded)}`,
+        `path: local ${b.localCandidateType || '-'}` +
+          `${b.relayProtocol ? ` (${b.relayProtocol})` : ''}, remote ${b.remoteCandidateType || '-'}`,
         `connection ${b.generation}, ${rows.length}/${recorder.limit} samples` +
           (recorder.full ? ' FULL: save' : ''),
       ].join('\n');
@@ -332,6 +414,8 @@
       { urls: 'stun:stun.l.google.com:19302' }
     ];
     let iceServers = STUN_SERVERS.slice();
+    // Read once, at load
+    const OPTIONS = parsePageOptions(window.location.hash);
 
     // UI elements
     const video = document.getElementById('remoteVideo');
@@ -349,6 +433,8 @@
     let reconnectDelay = 1000;
     let reconnectTimeout = null;
     let hasConnectedOnce = false;
+    // A relay option this server cannot serve: the page stops there, with the error showing
+    let relayError = null;
 
     // Take the room_id from the last segment of the pathname
     const pathSegments = window.location.pathname.replace(/\/+$/, '').split('/');
@@ -391,8 +477,17 @@
     function createNewPeerConnection() {
       closePeerConnection(true);
 
+      const { config, error } = peerConfig(iceServers, OPTIONS.relay);
+      if (error) {
+        relayError = error;
+        updateStatus(error, 'error');
+        // Frees the place in the room; onclose does not reconnect
+        if (ws) ws.close();
+        return null;
+      }
+
       try {
-        pc = new RTCPeerConnection({ iceServers: iceServers });
+        pc = new RTCPeerConnection(config);
       } catch (err) {
         updateStatus('failed to create peer connection', 'error');
         return null;
@@ -582,6 +677,10 @@
       ws.onclose = (event) => {
         closePeerConnection();
         resetVideo();
+        if (relayError) {
+          updateStatus(relayError, 'error');
+          return;
+        }
         // 4000: the room reached its maximum lifetime; reconnecting cannot help
         if (event.code === 4000) {
           updateStatus('room expired', 'error');
@@ -646,10 +745,7 @@
       }
     });
 
-    // #stats: read once, at load. A fragment never reaches the server (it is not part of the
-    // request), and nothing below sends anything: the samples stay in this page until saved.
-    const STATS_MODE = window.location.hash === '#stats';
-
+    // The #stats option: nothing below sends anything, the samples stay in this page until saved
     function startStats() {
       const recorder = createStatsRecorder();
       const overlay = document.createElement('div');
@@ -685,14 +781,17 @@
           if (peer && peer !== sampled) recorder.newGeneration();
           sampled = peer;
           let fields = null;
+          let path = null;
           if (peer) {
             try {
-              fields = inboundVideo(await peer.getStats());
+              const report = await peer.getStats();
+              fields = inboundVideo(report);
+              path = selectedPath(report);
             } catch (e) {
               // A closed connection: no video in this sample
             }
           }
-          recorder.add(Date.now() / 1000, fields);
+          recorder.add(Date.now() / 1000, fields, path);
           overlay.textContent = statsText(recorder);
         } finally {
           busy = false;
@@ -700,7 +799,7 @@
       }, STATS_INTERVAL_MS);
     }
 
-    if (STATS_MODE) startStats();
+    if (OPTIONS.stats) startStats();
 
     // Start the connection
     updateStatus('connecting...', 'connecting');
