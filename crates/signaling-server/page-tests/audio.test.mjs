@@ -1,9 +1,11 @@
 // Tests what the viewer page does for the sound: the block between "audio-answer: begin" and
-// "audio-answer: end" in static/index.html, taken from the page itself. Run with:
+// "audio-answer: end" in static/index.html, taken from the page itself, and the buttons and the
+// #stats columns on the whole page against a fake browser. Run with:
 //   node --test crates/signaling-server/page-tests/
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { fakeBrowser } from './fake_browser.mjs';
 
 const page = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const block = page.match(/\/\/ audio-answer: begin[^\n]*\n([\s\S]*?)\/\/ audio-answer: end/);
@@ -61,4 +63,203 @@ test('a browser that refuses the changed answer gets its own', async () => {
   await applyAnswer(plain, video);
   assert.equal(plain.applied.length, 1);
   assert.equal(plain.applied[0], video);
+});
+
+// --- The buttons, on the whole page ---
+
+const shown = ({ elements }) => ({
+  sound: !elements.soundBtn.hidden,
+  mute: !elements.muteBtn.hidden,
+  muted: elements.remoteVideo.muted,
+});
+const OFF = { sound: true, mute: false, muted: true };
+const ON = { sound: false, mute: true, muted: false };
+
+async function connected(kinds, options, hash = '') {
+  const b = fakeBrowser(hash, options);
+  b.sockets[0].onopen();
+  await b.offer();
+  for (const kind of kinds) b.peers.at(-1).track(kind);
+  return b;
+}
+
+test('the buttons are there only with an audio track', async () => {
+  assert.match(page, /<button id="soundBtn"[^>]* hidden>[\s\S]*?<svg[\s\S]*?<\/svg>\s*Ativar som\s*<\/span>\s*<\/button>/);
+  assert.match(page, /<button id="muteBtn"[^>]* hidden>/);
+  assert.match(page, /button\[hidden\] \{\s*display: none;/);
+  const b = await connected(['video']);
+  assert.deepEqual(shown(b), { sound: false, mute: false, muted: true });
+  assert.deepEqual(b.seen.plays, [], 'the video plays by itself, as before');
+  b.peers[0].track('audio');
+  assert.deepEqual(shown(b), OFF);
+  // The host left: nothing to turn on
+  b.sockets[0].onmessage({ data: JSON.stringify({ type: 'hostUnavailable' }) });
+  assert.deepEqual(shown(b), { sound: false, mute: false, muted: true });
+});
+
+test('the sound goes on within the tap, and off again', async () => {
+  const b = await connected(['video', 'audio']);
+  b.elements.soundBtn.listeners.click();
+  // Nothing awaited: still inside the tap
+  assert.deepEqual(b.seen.plays, ['sound']);
+  assert.deepEqual(shown(b), ON);
+  await b.flush();
+  assert.deepEqual(shown(b), ON);
+  b.elements.muteBtn.listeners.click();
+  assert.deepEqual(shown(b), OFF);
+});
+
+test('blocked by the browser: muted again, still playing, with the button', async () => {
+  let allowed = false;
+  const b = await connected(['video', 'audio'], { allowSound: () => allowed });
+  b.elements.soundBtn.listeners.click();
+  await b.flush();
+  assert.deepEqual(shown(b), OFF);
+  assert.deepEqual(b.seen.plays, ['sound', 'muted'], 'the picture goes on');
+  allowed = true;
+  b.elements.soundBtn.listeners.click();
+  await b.flush();
+  assert.deepEqual(shown(b), ON);
+});
+
+test('a play() cut short by a new connection is not a block', async () => {
+  const b = await connected(['video', 'audio']);
+  b.elements.remoteVideo.play = async () => {
+    throw new DOMException('interrupted by a new load request', 'AbortError');
+  };
+  b.elements.soundBtn.listeners.click();
+  await b.flush();
+  assert.deepEqual(shown(b), ON);
+});
+
+test('after a reconnection the sound is on again, or the button is back if it is blocked', async () => {
+  for (const again of [true, false]) {
+    let allowed = true;
+    const b = await connected(['video', 'audio'], { allowSound: () => allowed });
+    b.elements.soundBtn.listeners.click();
+    await b.flush();
+    allowed = again;
+    await b.offer();
+    assert.deepEqual(shown(b), { sound: false, mute: false, muted: false }, 'no track yet');
+    for (const kind of ['video', 'audio']) b.peers[1].track(kind);
+    await b.flush();
+    assert.deepEqual(shown(b), again ? ON : OFF);
+  }
+});
+
+test('the smallest jitter buffer is asked for the video alone', async () => {
+  const b = await connected([]);
+  assert.equal(b.peers[0].track('video').jitterBufferTarget, 0);
+  assert.equal(b.peers[0].track('audio').jitterBufferTarget, null);
+});
+
+// --- The columns ---
+
+// Second n: 50 packets of 20 ms a second, 1 lost; 40 ms in the buffer
+const audio = (n, extra = {}) => ['audio', {
+  type: 'inbound-rtp',
+  kind: 'audio',
+  packetsReceived: 50 * n,
+  packetsLost: n,
+  bytesReceived: 12_000 * n,
+  totalSamplesReceived: 48_000 * n,
+  concealedSamples: 1_200 * n,
+  silentConcealedSamples: 240 * n,
+  concealmentEvents: n,
+  jitterBufferTargetDelay: 0.05 * 48_000 * n,
+  jitterBufferMinimumDelay: 0.03 * 48_000 * n,
+  insertedSamplesForDeceleration: 10 * n,
+  removedSamplesForAcceleration: 20 * n,
+  jitterBufferDelay: 0.04 * 48_000 * n,
+  jitterBufferEmittedCount: 48_000 * n,
+  jitter: 0.003,
+  estimatedPlayoutTimestamp: 1000 * n,
+  ...extra,
+}];
+
+function table(csv) {
+  const [header, ...rows] = csv.trim().split('\n').map((l) => l.split(','));
+  return rows.map((r) => Object.fromEntries(header.map((k, i) => [k, r[i]])));
+}
+
+function csvOf(b) {
+  b.controls.children[0].listeners.click();
+  return b.seen.blobs.at(-1).parts[0];
+}
+
+test('without audio the CSV has the columns it had, and the overlay no line for it', async () => {
+  const b = await connected(['video'], {}, '#stats');
+  await b.seen.intervals[0].f();
+  await b.seen.intervals[0].f();
+  assert.equal(csvOf(b).split('\n')[0], 'wall,generation,framesReceived,framesDecoded,framesDropped,'
+    + 'keyFramesDecoded,freezeCount,totalFreezesDuration,pliCount,firCount,nackCount,'
+    + 'packetsReceived,packetsLost,bytesReceived,jitter,framesPerSecond,'
+    + 'localCandidateType,remoteCandidateType,relayProtocol');
+  assert.doesNotMatch(b.elements.videoContainer.children[0].textContent, /audio|sound/);
+});
+
+test('with audio its columns come last, summed over a reconnection, and it shows', async () => {
+  const b = await connected(['video', 'audio'], {}, '#stats');
+  const tick = b.seen.intervals[0].f;
+  const overlay = b.elements.videoContainer.children[0];
+  const sample = async (n, extra) => {
+    b.peers.at(-1).stats = [audio(n, extra), ['video', {
+      type: 'inbound-rtp', kind: 'video', framesDecoded: 30 * n, packetsReceived: 100 * n,
+      jitterBufferDelay: 0.07 * 30 * n, jitterBufferEmittedCount: 30 * n,
+      jitterBufferTargetDelay: 0.08 * 30 * n, jitterBufferMinimumDelay: 0.015 * 30 * n,
+      estimatedPlayoutTimestamp: 1000 * n + 25,
+    }], ['playout', {
+      type: 'media-playout', totalPlayoutDelay: 0.25 * 48_000 * n, totalSamplesCount: 48_000 * n,
+    }]];
+    await tick();
+  };
+  await sample(1);
+  assert.match(overlay.textContent, /audio muted, lost - now, 1 in all/);
+  b.elements.soundBtn.listeners.click();
+  await sample(2);
+  // Of 1200 made up, 240 were silent
+  assert.match(overlay.textContent, /audio on, lost 1 now, 2 in all/);
+  assert.match(overlay.textContent, /audio made up 2\.0%, jitter 3 ms/);
+  assert.match(overlay.textContent, /buffer: audio 40 ms, video 70 ms/);
+  assert.match(overlay.textContent, /alone:  audio 30 ms, video 15 ms/);
+  assert.match(overlay.textContent, /sound output 250 ms\n/);
+  assert.match(overlay.textContent, /sound 25 ms after the picture/);
+  await b.offer();
+  await sample(1, { estimatedPlayoutTimestamp: undefined });
+  assert.match(overlay.textContent, /sound and picture: -/, 'no sender report yet');
+  const rows = table(csvOf(b));
+  assert.deepEqual(Object.keys(rows[0]).slice(-24), ['relayProtocol', 'audioPacketsReceived',
+    'audioPacketsLost', 'audioBytesReceived', 'audioTotalSamples', 'audioConcealedSamples',
+    'audioSilentConcealedSamples', 'audioConcealmentEvents', 'audioBufferDelay',
+    'audioBufferEmitted', 'audioJitter', 'audioBufferTarget', 'audioBufferMinimum',
+    'audioInserted', 'audioRemoved', 'videoBufferDelay', 'videoBufferEmitted',
+    'videoBufferTarget', 'videoBufferMinimum', 'audioOutputDelay', 'audioOutputSamples',
+    'audioAheadMs', 'soundOn', 'syncOff']);
+  const column = (k) => rows.map((r) => r[k]);
+  assert.deepEqual(column('audioPacketsReceived'), ['50', '100', '150']);
+  assert.deepEqual(column('audioPacketsLost'), ['1', '2', '3']);
+  assert.deepEqual(column('framesDecoded'), ['30', '60', '90'], 'the video as before');
+  assert.deepEqual(column('audioAheadMs'), ['-25', '-25', '']);
+  assert.deepEqual(column('soundOn'), ['0', '1', '1']);
+  assert.deepEqual(column('syncOff'), ['0', '0', '0']);
+  assert.deepEqual(column('audioOutputDelay'), ['12000', '24000', '36000']);
+  assert.deepEqual(column('audioInserted'), ['10', '20', '30']);
+  assert.deepEqual(column('audioJitter'), ['0.003', '0.003', '0.003']);
+  // Nothing that identifies anyone, and nothing sent
+  assert.equal(b.seen.fetch, 0);
+  assert.ok(!csvOf(b).includes('100.64'));
+});
+
+// --- nosync ---
+
+test('nosync puts the sound in a stream of its own, and changes nothing else', async () => {
+  const offer = ['v=0', 'a=msid-semantic: WMS stream', 'm=video 9 UDP/TLS/RTP/SAVPF 102',
+    'a=msid:stream track', 'a=ssrc:1 msid:stream track', 'm=audio 9 UDP/TLS/RTP/SAVPF 111',
+    'a=msid:stream audio', 'a=ssrc:2 cname:x', 'a=ssrc:2 msid:stream audio', ''].join('\r\n');
+  const plain = fakeBrowser('');
+  await plain.offer(offer);
+  assert.equal(plain.peers[0].remoteDescription.sdp, offer);
+  const b = fakeBrowser('#nosync');
+  await b.offer(offer);
+  assert.equal(b.peers[0].remoteDescription.sdp, offer.replaceAll('msid:stream audio', 'msid:nosync audio'));
 });

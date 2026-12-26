@@ -106,6 +106,40 @@
     button:active {
       background-color: #1f1f23;
     }
+    /* Over the display above, which would win over the attribute */
+    button[hidden] {
+      display: none;
+    }
+    /* Over the picture, so it is there in fullscreen too. The button is the 48 px a finger needs;
+       what shows is the smaller label in it, dark enough for a white picture behind */
+    .sound-btn, .sound-btn:hover, .sound-btn:active {
+      position: absolute;
+      bottom: 4px;
+      left: 4px;
+      z-index: 11;
+      min-height: 48px;
+      min-width: 48px;
+      padding: 0 8px;
+      border: none;
+      background: none;
+    }
+    .sound-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border: 1px solid rgba(255, 255, 255, 0.25);
+      border-radius: 16px;
+      background: rgba(0, 0, 0, 0.65);
+      color: #fff;
+      font-size: 12px;
+      font-weight: 500;
+      line-height: 16px;
+      white-space: nowrap;
+    }
+    .sound-btn:active .sound-label {
+      background: rgba(0, 0, 0, 0.85);
+    }
     /* #stats only: the receiver's numbers over the picture */
     .stats-overlay {
       position: absolute;
@@ -127,7 +161,7 @@
       .controls {
         padding: 0 12px;
       }
-      button {
+      .controls button {
         flex: 1;
         font-size: 13px;
         padding: 10px 12px;
@@ -143,10 +177,19 @@
       <span class="status-dot" id="statusDot"></span>
       <span id="statusText">connecting...</span>
     </div>
+    <button id="soundBtn" class="sound-btn" type="button" hidden>
+      <span class="sound-label">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"/>
+          <path d="m16 9 6 6M22 9l-6 6"/>
+        </svg>
+        Ativar som
+      </span>
+    </button>
   </div>
 
   <div class="controls">
-    <button id="unmuteBtn" type="button">Unmute</button>
+    <button id="muteBtn" type="button" hidden>Silenciar</button>
     <button id="fullscreenBtn" type="button">Fullscreen</button>
   </div>
 
@@ -209,12 +252,13 @@
     //   stats      the overlay and the CSV of the receiver's stats (viewer-stats below)
     //   relay      only through the TURN server (iceTransportPolicy 'relay')
     //   relay-tls  the same, with only the turns: URLs (TURN over TLS); it wins over relay
+    //   nosync     for tests: sound and picture each play as soon as they can, not kept together
     function parsePageOptions(hash) {
       const words = hash.replace(/^#/, '').split(',');
       let relay = null;
       if (words.includes('relay')) relay = 'any';
       if (words.includes('relay-tls')) relay = 'tls';
-      return { stats: words.includes('stats'), relay };
+      return { stats: words.includes('stats'), relay, nosync: words.includes('nosync') };
     }
 
     // The RTCPeerConnection configuration: `servers` as they are without a relay option. With
@@ -258,6 +302,13 @@
       return out;
     }
 
+    // The offer with the sound in a media stream of its own: a browser keeps together only what
+    // comes in the same one (the nosync option).
+    function withoutSync(sdp) {
+      return sdp.split(/^(?=m=)/m).map((section) => (section.startsWith('m=audio')
+        ? section.replace(/^(a=(?:ssrc:\d+ )?msid:)\S+/gm, '$1nosync') : section)).join('');
+    }
+
     // Applies the answer, with stereo if the browser takes it changed; as it was if it refuses.
     async function applyAnswer(peer, answer) {
       const sdp = withStereo(answer.sdp);
@@ -274,7 +325,7 @@
     // audio-answer: end
 
     // viewer-stats: begin (tested by page-tests/viewer_stats.test.mjs)
-    // The #stats mode: the receiver's inbound video stats every 500 ms, kept in this page only
+    // The #stats mode: the receiver's inbound stats every 500 ms, kept in this page only
     // (never sent anywhere) until "Save CSV" writes them to a local file. The columns are those
     // of the netem harness's collect_stats.py, plus the generation: the number of the peer
     // connection the sample comes from (a reconnection starts a new one). A new peer connection
@@ -284,11 +335,54 @@
     // path: the type of its local and of its remote candidate, and how the browser reaches its
     // own TURN server. The streamer allocates relays too, so either side can be the relayed one
     // (a remote relay not signaled yet shows as prflx).
+    // With an audio track, its columns come after those (AUDIO_COLUMNS), empty in the samples
+    // without one; if there never was one, the CSV does not have them.
     const STATS_FIELDS = ['framesReceived', 'framesDecoded', 'framesDropped', 'keyFramesDecoded',
       'freezeCount', 'totalFreezesDuration', 'pliCount', 'firCount', 'nackCount',
       'packetsReceived', 'packetsLost', 'bytesReceived', 'jitter', 'framesPerSecond'];
+    // The audio stream's, by the name of their column. Concealed samples were made up in the place
+    // of lost or late sound (the silent ones are not heard). Delay over emitted count is the mean
+    // time in the jitter buffer.
+    const AUDIO_STATS = {
+      audioPacketsReceived: 'packetsReceived',
+      audioPacketsLost: 'packetsLost',
+      audioBytesReceived: 'bytesReceived',
+      audioTotalSamples: 'totalSamplesReceived',
+      audioConcealedSamples: 'concealedSamples',
+      audioSilentConcealedSamples: 'silentConcealedSamples',
+      audioConcealmentEvents: 'concealmentEvents',
+      audioBufferDelay: 'jitterBufferDelay',
+      audioBufferEmitted: 'jitterBufferEmittedCount',
+      audioJitter: 'jitter',
+      // What the browser wants the buffer to be, and what the network alone would ask for
+      audioBufferTarget: 'jitterBufferTargetDelay',
+      audioBufferMinimum: 'jitterBufferMinimumDelay',
+      // Samples put in or taken out to play slower or faster
+      audioInserted: 'insertedSamplesForDeceleration',
+      audioRemoved: 'removedSamplesForAcceleration',
+    };
+    // The way out of the browser: its own buffer, the system's and the device's. Delay over count
+    // is the mean.
+    const AUDIO_OUTPUT_STATS = {
+      audioOutputDelay: 'totalPlayoutDelay',
+      audioOutputSamples: 'totalSamplesCount',
+    };
+    // The video's own buffer, with audio only: it grows to wait for the sound
+    const VIDEO_BUFFER_STATS = {
+      videoBufferDelay: 'jitterBufferDelay',
+      videoBufferEmitted: 'jitterBufferEmittedCount',
+      videoBufferTarget: 'jitterBufferTargetDelay',
+      // Without the wait for the sound: the rest of the target is that wait
+      videoBufferMinimum: 'jitterBufferMinimumDelay',
+    };
+    // audioAheadMs: how much newer the sound playing is than the picture shown, by when each was
+    // captured (negative: the sound is late). soundOn: 1, or 0 while the page is muted. syncOff:
+    // 1 with the nosync option.
+    const AUDIO_COLUMNS = [...Object.keys(AUDIO_STATS), ...Object.keys(VIDEO_BUFFER_STATS),
+      ...Object.keys(AUDIO_OUTPUT_STATS), 'audioAheadMs', 'soundOn', 'syncOff'];
     // Values at the moment, not counters: never summed, empty without video
-    const STATS_GAUGES = ['jitter', 'framesPerSecond'];
+    const STATS_GAUGES = ['jitter', 'framesPerSecond', 'audioJitter', 'audioAheadMs', 'soundOn',
+      'syncOff'];
     const PATH_FIELDS = ['localCandidateType', 'remoteCandidateType', 'relayProtocol'];
     const CANDIDATE_TYPES = ['host', 'srflx', 'prflx', 'relay'];
     const RELAY_PROTOCOLS = ['udp', 'tcp', 'tls'];
@@ -296,20 +390,49 @@
     // 2 hours at 2 samples a second; then sampling stops until the page is reloaded
     const STATS_MAX_SAMPLES = 14400;
 
+    // The inbound stream of `kind` in a getStats() report, or null
+    function inboundStream(report, kind) {
+      let found = null;
+      report.forEach((s) => {
+        if (s && s.type === 'inbound-rtp' && (s.kind === kind || s.mediaType === kind)) found = s;
+      });
+      return found;
+    }
+
+    const numberOrNull = (v) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
+
     // The inbound video stream's fields from a getStats() report (nothing else of it: no
     // addresses, no ids), or null. A field the browser does not give is null.
     function inboundVideo(report) {
-      let found = null;
-      report.forEach((s) => {
-        if (s && s.type === 'inbound-rtp' && (s.kind === 'video' || s.mediaType === 'video')) {
-          found = s;
-        }
-      });
+      const found = inboundStream(report, 'video');
       if (!found) return null;
       const fields = {};
-      for (const k of STATS_FIELDS) {
-        fields[k] = typeof found[k] === 'number' && Number.isFinite(found[k]) ? found[k] : null;
+      for (const k of STATS_FIELDS) fields[k] = numberOrNull(found[k]);
+      return fields;
+    }
+
+    // The audio columns from a getStats() report, or null without an inbound audio stream.
+    function inboundAudio(report, soundOn, syncOff = false) {
+      const audio = inboundStream(report, 'audio');
+      if (!audio) return null;
+      const video = inboundStream(report, 'video') || {};
+      const fields = {};
+      for (const [column, k] of Object.entries(AUDIO_STATS)) fields[column] = numberOrNull(audio[k]);
+      for (const [column, k] of Object.entries(VIDEO_BUFFER_STATS)) {
+        fields[column] = numberOrNull(video[k]);
       }
+      let output = {};
+      report.forEach((s) => {
+        if (s && s.type === 'media-playout') output = s;
+      });
+      for (const [column, k] of Object.entries(AUDIO_OUTPUT_STATS)) {
+        fields[column] = numberOrNull(output[k]);
+      }
+      // Both on the sender's clock; 0 or missing before the first sender report
+      const [a, v] = [audio, video].map((s) => numberOrNull(s.estimatedPlayoutTimestamp));
+      fields.audioAheadMs = a && v ? a - v : null;
+      fields.soundOn = soundOn ? 1 : 0;
+      fields.syncOff = syncOff ? 1 : 0;
       return fields;
     }
 
@@ -354,34 +477,40 @@
       let last = null;
       // Counters the browser gave at least once (the others stay empty in the CSV)
       const seen = new Set();
+      let hasAudio = false;
+      const allFields = [...STATS_FIELDS, ...AUDIO_COLUMNS];
+      const value = (fields, k) => (fields && fields[k] !== undefined ? fields[k] : null);
 
       return {
         // A new peer connection: its counters start from 0
         newGeneration() {
           if (last) {
-            for (const k of STATS_FIELDS) {
-              if (!STATS_GAUGES.includes(k) && last[k] !== null) offset[k] = (offset[k] || 0) + last[k];
+            for (const k of allFields) {
+              const v = value(last, k);
+              if (!STATS_GAUGES.includes(k) && v !== null) offset[k] = (offset[k] || 0) + v;
             }
           }
           last = null;
           generation += 1;
         },
         // A sample at `wall` (seconds since 1970, this device's clock); `fields` from
-        // inboundVideo, or null for no video now; `path` from selectedPath, or null. False once
-        // the limit is reached.
-        add(wall, fields, path = null) {
+        // inboundVideo, or null for no video now; `path` from selectedPath, or null; `audio` from
+        // inboundAudio, or null. False once the limit is reached.
+        add(wall, video, path = null, audio = null) {
           if (rows.length >= limit) return false;
+          const fields = video && { ...video, ...audio };
+          if (video && audio) hasAudio = true;
           if (fields) last = fields;
           // Nothing to repeat before the first video
           if (!fields && rows.length === 0) return true;
           const row = { wall, generation };
-          for (const k of STATS_FIELDS) {
+          for (const k of allFields) {
             if (STATS_GAUGES.includes(k)) {
-              row[k] = fields ? fields[k] : null;
+              row[k] = value(fields, k);
               continue;
             }
-            if (last && last[k] !== null) seen.add(k);
-            row[k] = seen.has(k) ? (offset[k] || 0) + ((last && last[k]) || 0) : null;
+            if (value(last, k) !== null) seen.add(k);
+            row[k] = seen.has(k) ? (offset[k] || 0) + (value(last, k) || 0) : null;
           }
           for (const k of PATH_FIELDS) row[k] = path ? path[k] : null;
           rows.push(row);
@@ -396,8 +525,11 @@
         get limit() {
           return limit;
         },
+        get hasAudio() {
+          return hasAudio;
+        },
         csv() {
-          const columns = [...STATS_FIELDS, ...PATH_FIELDS];
+          const columns = [...STATS_FIELDS, ...PATH_FIELDS, ...(hasAudio ? AUDIO_COLUMNS : [])];
           const header = ['wall', 'generation', ...columns].join(',');
           const lines = rows.map((r) => [r.wall.toFixed(3), r.generation,
             ...columns.map((k) => (r[k] === null ? '' : String(r[k])))].join(','));
@@ -420,6 +552,30 @@
         ? '-' : String(b.packetsReceived + b.packetsLost);
       const decoded = delta('framesDecoded');
       const lostNow = delta('packetsLost');
+      // What `part` is of `whole` over the last two samples, times `scale`
+      const ratio = (part, whole, scale) => {
+        const [p, w] = [delta(part), delta(whole)];
+        return p === null || !w ? '-' : ((p / w) * scale).toFixed(0);
+      };
+      const heard = (r) => (r.audioConcealedSamples === null
+        ? null : r.audioConcealedSamples - (r.audioSilentConcealedSamples || 0));
+      const madeUp = a && heard(a) !== null && heard(b) !== null ? heard(b) - heard(a) : null;
+      const total = delta('audioTotalSamples');
+      const ahead = b.audioAheadMs === null ? null : Math.round(b.audioAheadMs);
+      const audioLines = recorder.hasAudio ? [
+        `audio ${b.soundOn === null ? '-' : b.soundOn ? 'on' : 'muted'}, ` +
+          `lost ${show(delta('audioPacketsLost'))} now, ${show(b.audioPacketsLost)} in all`,
+        `audio made up ${madeUp === null || !total ? '-' : ((100 * madeUp) / total).toFixed(1)}%, ` +
+          `jitter ${b.audioJitter === null ? '-' : (b.audioJitter * 1000).toFixed(0)} ms`,
+        `buffer: audio ${ratio('audioBufferDelay', 'audioBufferEmitted', 1000)} ms, ` +
+          `video ${ratio('videoBufferDelay', 'videoBufferEmitted', 1000)} ms`,
+        `alone:  audio ${ratio('audioBufferMinimum', 'audioBufferEmitted', 1000)} ms, ` +
+          `video ${ratio('videoBufferMinimum', 'videoBufferEmitted', 1000)} ms`,
+        `sound output ${ratio('audioOutputDelay', 'audioOutputSamples', 1000)} ms` +
+          (b.syncOff ? ', SYNC OFF' : ''),
+        ahead === null ? 'sound and picture: -'
+          : `sound ${Math.abs(ahead)} ms ${ahead > 0 ? 'before' : 'after'} the picture`,
+      ] : [];
       return [
         `decoded ${span > 0 && decoded !== null ? (decoded / span).toFixed(1) : '-'}/s, ` +
           `${show(b.framesPerSecond)} fps`,
@@ -429,6 +585,7 @@
         `PLI ${show(b.pliCount)}, NACK ${show(b.nackCount)}, keyframes ${show(b.keyFramesDecoded)}`,
         `path: local ${b.localCandidateType || '-'}` +
           `${b.relayProtocol ? ` (${b.relayProtocol})` : ''}, remote ${b.remoteCandidateType || '-'}`,
+        ...audioLines,
         `connection ${b.generation}, ${rows.length}/${recorder.limit} samples` +
           (recorder.full ? ' FULL: save' : ''),
       ].join('\n');
@@ -456,7 +613,8 @@
     const videoContainer = document.getElementById('videoContainer');
     const statusText = document.getElementById('statusText');
     const statusDot = document.getElementById('statusDot');
-    const unmuteBtn = document.getElementById('unmuteBtn');
+    const soundBtn = document.getElementById('soundBtn');
+    const muteBtn = document.getElementById('muteBtn');
     const fullscreenBtn = document.getElementById('fullscreenBtn');
 
     // Connection state
@@ -467,6 +625,16 @@
     let reconnectDelay = 1000;
     let reconnectTimeout = null;
     let hasConnectedOnce = false;
+    // A phone that locks loses its network without a word: a WebSocket can then hang for minutes
+    // opening, or look open when nobody is there, and a failed peer connection never comes back.
+    // So each step has a time to be over, and past it the page starts again from the WebSocket.
+    const OPEN_MS = 8000; // the WebSocket open
+    const CALL_MS = 20000; // from there to the picture's connection up (TURN over TLS is slow)
+    const LOST_MS = 10000; // back from 'disconnected', which often mends itself
+    const RETURN_MS = 3000; // any of them, once the page is looked at again
+    let deadlineTimeout = null;
+    let attemptAt = 0;
+    let ended = false; // the room expired: nothing to go back to
     // A relay option this server cannot serve: the page stops there, with the error showing
     let relayError = null;
 
@@ -486,6 +654,61 @@
       }
     }
 
+    // Starts again unless noDeadline() comes within `ms`
+    function deadline(ms) {
+      noDeadline();
+      deadlineTimeout = setTimeout(restart, ms);
+    }
+
+    function noDeadline() {
+      clearTimeout(deadlineTimeout);
+      deadlineTimeout = null;
+    }
+
+    // Lets go of the WebSocket without waiting for it: with the network gone, its onclose would
+    // take a long time to come
+    function dropWebSocket() {
+      if (!ws) return;
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      try {
+        ws.close();
+      } catch (e) {
+        // It was closed already
+      }
+      ws = null;
+    }
+
+    function restart() {
+      noDeadline();
+      dropWebSocket();
+      closePeerConnection();
+      resetVideo();
+      updateStatus('connecting...', 'connecting');
+      scheduleReconnect();
+    }
+
+    // The page is looked at again, or the network is back: no waiting for a timer that was set
+    // before. A connection that works is left alone.
+    function wakeUp() {
+      if (ended || relayError || !roomId) return;
+      if (pc && pc.connectionState === 'connected') return;
+      reconnectDelay = 1000;
+      if (reconnectTimeout) {
+        connectWebSocket();
+      } else if (pc && pc.connectionState === 'disconnected') {
+        deadline(RETURN_MS);
+      } else if (Date.now() - attemptAt > RETURN_MS) {
+        connectWebSocket();
+      } else if (ws && ws.readyState === WebSocket.CONNECTING) {
+        // Begun just before, maybe still without a network
+        deadline(RETURN_MS);
+      }
+    }
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') wakeUp();
+    });
+    window.addEventListener('online', wakeUp);
+
     // keepCandidates: a new offer replaces the connection, and the candidates that arrived just
     // before it may be its own
     function closePeerConnection(keepCandidates = false) {
@@ -497,6 +720,7 @@
         pc = null;
       }
       remoteStream = null;
+      updateSoundButtons();
       if (keepCandidates) {
         iceBuffer.newConnection();
       } else {
@@ -514,6 +738,7 @@
       const { config, error } = peerConfig(iceServers, OPTIONS.relay);
       if (error) {
         relayError = error;
+        noDeadline();
         updateStatus(error, 'error');
         // Frees the place in the room; onclose does not reconnect
         if (ws) ws.close();
@@ -551,11 +776,15 @@
         if (event.track) {
           remoteStream.addTrack(event.track);
         }
+        // The sound was on before a reconnection: on again, if the browser lets it
+        if (!video.muted) playWithSound();
+        updateSoundButtons();
         updateStatus('live', 'live');
 
         // Try to minimize latency by setting the receiver's jitterBufferTarget, if supported
         // (Note: jitterBufferTarget = 0 asks for minimum latency; on an unstable network 50 to 100 ms can be used)
-        if (event.receiver && 'jitterBufferTarget' in event.receiver) {
+        // Only the video's: without a buffer, every late packet of the sound would be heard
+        if (event.track && event.track.kind === 'video' && event.receiver && 'jitterBufferTarget' in event.receiver) {
           try {
             event.receiver.jitterBufferTarget = 0;
           } catch (e) {
@@ -568,13 +797,15 @@
         if (!pc) return;
         const state = pc.connectionState;
         if (state === 'connected') {
+          noDeadline();
           updateStatus('live', 'live');
         } else if (state === 'connecting') {
           updateStatus('connecting...', 'connecting');
         } else if (state === 'failed') {
-          updateStatus('connection failed', 'error');
+          restart();
         } else if (state === 'disconnected') {
           updateStatus('disconnected', 'error');
+          deadline(LOST_MS);
         }
       };
 
@@ -588,7 +819,7 @@
       try {
         await peer.setRemoteDescription(new RTCSessionDescription({
           type: 'offer',
-          sdp: offerSdp
+          sdp: OPTIONS.nosync ? withoutSync(offerSdp) : offerSdp
         }));
         if (peer !== pc) return; // Guard against racing offers
         // The host's candidates that arrived before the offer was applied, in order
@@ -639,18 +870,26 @@
         reconnectTimeout = null;
       }
 
+      // What is left of the attempt before
+      dropWebSocket();
+      closePeerConnection();
+      attemptAt = Date.now();
+      deadline(OPEN_MS);
+
       const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
       const wsUrl = `${protocol}://${window.location.host}/ws/viewer/${encodeURIComponent(roomId)}`;
 
       try {
         ws = new WebSocket(wsUrl);
       } catch (e) {
+        noDeadline();
         scheduleReconnect();
         return;
       }
 
       ws.onopen = () => {
         hasConnectedOnce = true;
+        deadline(CALL_MS);
         updateStatus('waiting for the host...', 'connecting');
       };
 
@@ -677,6 +916,7 @@
             break;
 
           case 'hostUnavailable':
+            noDeadline(); // the host may take as long as it wants
             closePeerConnection();
             resetVideo();
             updateStatus('waiting for the host...', 'connecting');
@@ -688,6 +928,7 @@
               if (signal.type === 'offer' && signal.sdp) {
                 // The host is there: the next reconnection, if any, starts fast again
                 reconnectDelay = 1000;
+                deadline(CALL_MS);
                 handleOffer(signal.sdp);
               } else if (signal.type === 'ice') {
                 handleIceCandidate(signal);
@@ -709,6 +950,7 @@
       };
 
       ws.onclose = (event) => {
+        noDeadline();
         closePeerConnection();
         resetVideo();
         if (relayError) {
@@ -717,6 +959,7 @@
         }
         // 4000: the room reached its maximum lifetime; reconnecting cannot help
         if (event.code === 4000) {
+          ended = true;
           updateStatus('room expired', 'error');
           return;
         }
@@ -746,16 +989,36 @@
       reconnectDelay = Math.min(reconnectDelay * 2, 15000);
     }
 
-    // Audio button (unmute / mute)
-    unmuteBtn.addEventListener('click', () => {
-      if (video.muted) {
-        video.muted = false;
-        video.play().catch(() => {});
-        unmuteBtn.textContent = 'Mute';
-      } else {
+    // The sound. The page starts muted (browsers only play by themselves without sound), and the
+    // button over the picture is there while there is sound to turn on; once on, a small one mutes it again.
+    // Without an audio track, neither. video.muted is the only state.
+    function updateSoundButtons() {
+      const audio = remoteStream !== null && remoteStream.getAudioTracks().length > 0;
+      soundBtn.hidden = !audio || !video.muted;
+      muteBtn.hidden = !audio || video.muted;
+    }
+
+    // Turns the sound on. If the browser blocks it, back to muted, with the button: the picture
+    // must not stop for it.
+    function playWithSound() {
+      video.muted = false;
+      const playing = video.play();
+      updateSoundButtons();
+      if (!playing) return;
+      playing.catch((e) => {
+        // Any other error is a play() cut short by a new connection, which plays by itself
+        if (!e || e.name !== 'NotAllowedError') return;
         video.muted = true;
-        unmuteBtn.textContent = 'Unmute';
-      }
+        updateSoundButtons();
+        video.play().catch(() => {});
+      });
+    }
+
+    // Within the tap itself: browsers only allow sound from one
+    soundBtn.addEventListener('click', playWithSound);
+    muteBtn.addEventListener('click', () => {
+      video.muted = true;
+      updateSoundButtons();
     });
 
     // Fullscreen button
@@ -816,16 +1079,18 @@
           sampled = peer;
           let fields = null;
           let path = null;
+          let audio = null;
           if (peer) {
             try {
               const report = await peer.getStats();
               fields = inboundVideo(report);
               path = selectedPath(report);
+              audio = inboundAudio(report, !video.muted, OPTIONS.nosync);
             } catch (e) {
               // A closed connection: no video in this sample
             }
           }
-          recorder.add(Date.now() / 1000, fields, path);
+          recorder.add(Date.now() / 1000, fields, path, audio);
           overlay.textContent = statsText(recorder);
         } finally {
           busy = false;

@@ -27,8 +27,13 @@ test('the options combine with commas, in any order; anything else is ignored', 
     ['#other,norelay,STATS', false, null],
   ];
   for (const [hash, stats, relay] of cases) {
-    assert.deepEqual(parsePageOptions(hash), { stats, relay }, hash);
+    assert.deepEqual(parsePageOptions(hash), { stats, relay, nosync: false }, hash);
   }
+});
+
+test('nosync is off unless asked for, alone or with the others', () => {
+  assert.equal(parsePageOptions('#nosync').nosync, true);
+  assert.deepEqual(parsePageOptions('#stats,nosync'), { stats: true, relay: null, nosync: true });
 });
 
 const STUN = { urls: 'stun:stun.example:19302' };

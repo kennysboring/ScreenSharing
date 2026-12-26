@@ -1,11 +1,12 @@
 // Tests the viewer page's #stats mode: the block between "viewer-stats: begin" and
 // "viewer-stats: end" in static/index.html, taken from the page itself, and the whole page's
-// script run against a fake browser (with and without #stats). Run with:
+// script run against a fake browser (with and without #stats; the sound's columns are in
+// audio.test.mjs). Run with:
 //   node --test crates/signaling-server/page-tests/
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import vm from 'node:vm';
+import { fakeBrowser, video } from './fake_browser.mjs';
 
 const page = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
 const block = page.match(/\/\/ viewer-stats: begin[^\n]*\n([\s\S]*?)\/\/ viewer-stats: end/);
@@ -15,26 +16,6 @@ const { inboundVideo, selectedPath, createStatsRecorder, statsText, statsFileNam
   `${block[1]}\nreturn { inboundVideo, selectedPath, createStatsRecorder, statsText, statsFileName,
     STATS_FIELDS, PATH_FIELDS };`,
 )();
-
-const video = (n, extra = {}) => ({
-  type: 'inbound-rtp',
-  kind: 'video',
-  framesReceived: 30 * n,
-  framesDecoded: 30 * n,
-  framesDropped: 0,
-  keyFramesDecoded: 1,
-  freezeCount: 0,
-  totalFreezesDuration: 0,
-  pliCount: 0,
-  firCount: 0,
-  nackCount: n,
-  packetsReceived: 100 * n,
-  packetsLost: n,
-  bytesReceived: 100_000 * n,
-  jitter: 0.004,
-  framesPerSecond: 30,
-  ...extra,
-});
 
 test('inboundVideo takes only the video inbound stream, and only the listed fields', () => {
   const report = new Map([
@@ -171,164 +152,7 @@ test('the file name has the local time and nothing else', () => {
   assert.equal(statsFileName(new Date(2026, 11, 23, 9, 5, 7)), 'viewer-stats-20261223-090507.csv');
 });
 
-// --- The whole page against a fake browser ---
-
-const SCRIPT = page.match(/<script>([\s\S]*?)<\/script>/)[1];
-
-function fakeBrowser(hash) {
-  const seen = { getStats: 0, created: [], intervals: [], sent: [], fetch: 0, timeouts: 0, blobs: [], clicked: [] };
-  class Element {
-    constructor(tag) {
-      this.tag = tag;
-      this.children = [];
-      this.listeners = {};
-      this.text = '';
-      this.classList = { add() {} };
-    }
-    set innerHTML(_) {
-      throw new Error('innerHTML used');
-    }
-    set textContent(v) {
-      this.text = String(v);
-    }
-    get textContent() {
-      return this.text;
-    }
-    appendChild(child) {
-      this.children.push(child);
-      return child;
-    }
-    addEventListener(type, f) {
-      this.listeners[type] = f;
-    }
-    click() {
-      seen.clicked.push(this);
-    }
-    remove() {}
-  }
-  const elements = Object.fromEntries(
-    ['remoteVideo', 'videoContainer', 'statusText', 'statusDot', 'unmuteBtn', 'fullscreenBtn'].map(
-      (id) => [id, new Element('x')],
-    ),
-  );
-  const controls = new Element('div');
-  const sockets = [];
-  const peers = [];
-  class FakeWebSocket {
-    constructor(url) {
-      this.url = url;
-      this.readyState = FakeWebSocket.OPEN;
-      sockets.push(this);
-    }
-    send(message) {
-      seen.sent.push(message);
-    }
-    close() {
-      this.closed = true;
-      this.onclose({ code: 1005 });
-    }
-  }
-  FakeWebSocket.OPEN = 1;
-  class FakePeer {
-    constructor(config) {
-      this.config = config;
-      this.samples = 0;
-      peers.push(this);
-    }
-    async setRemoteDescription() {}
-    async createAnswer() {
-      return { type: 'answer', sdp: 'v=0 answer' };
-    }
-    async setLocalDescription(d) {
-      this.localDescription = d;
-    }
-    async addIceCandidate() {}
-    close() {}
-    async getStats() {
-      seen.getStats += 1;
-      this.samples += 1;
-      return new Map([
-        ['remote', { type: 'remote-candidate', candidateType: 'relay', address: '100.64.1.2' }],
-        ['local', { type: 'local-candidate', candidateType: 'host', address: '100.64.9.9', port: 5 }],
-        ['pair', { type: 'candidate-pair', localCandidateId: 'local', remoteCandidateId: 'remote' }],
-        ['transport', { type: 'transport', selectedCandidatePairId: 'pair' }],
-        ['video', video(this.samples)],
-      ]);
-    }
-  }
-  const context = vm.createContext({
-    window: {
-      location: { hash, pathname: '/room/room-abc-123', protocol: 'https:', host: 'pc.example.ts.net:8443' },
-    },
-    document: {
-      getElementById: (id) => elements[id] ?? null,
-      createElement: (tag) => {
-        const e = new Element(tag);
-        seen.created.push(e);
-        return e;
-      },
-      querySelector: (selector) => (selector === '.controls' ? controls : null),
-      body: new Element('body'),
-    },
-    WebSocket: FakeWebSocket,
-    RTCPeerConnection: FakePeer,
-    RTCSessionDescription: class {
-      constructor(init) {
-        Object.assign(this, init);
-      }
-    },
-    MediaStream: class {
-      addTrack() {}
-    },
-    setTimeout: () => {
-      seen.timeouts += 1;
-      return 1;
-    },
-    clearTimeout() {},
-    setInterval: (f, ms) => {
-      seen.intervals.push({ f, ms });
-      return seen.intervals.length;
-    },
-    fetch: () => {
-      seen.fetch += 1;
-      return Promise.reject(new Error('no network in this test'));
-    },
-    XMLHttpRequest: class {
-      constructor() {
-        throw new Error('XMLHttpRequest used');
-      }
-    },
-    navigator: {
-      sendBeacon() {
-        throw new Error('sendBeacon used');
-      },
-    },
-    Blob: class {
-      constructor(parts, options) {
-        this.parts = parts;
-        this.type = options.type;
-        seen.blobs.push(this);
-      }
-    },
-    URL: { createObjectURL: () => 'blob:local', revokeObjectURL() {} },
-    console: {
-      log: () => assert.fail('console.log'),
-      warn: () => assert.fail('console.warn'),
-      error: () => assert.fail('console.error'),
-    },
-  });
-  vm.runInContext(SCRIPT, context);
-  const flush = () => new Promise((resolve) => setImmediate(resolve));
-  const offer = async () => {
-    sockets[0].onmessage({
-      data: JSON.stringify({ type: 'signalFromHost', message: { type: 'offer', sdp: 'v=0 offer' } }),
-    });
-    for (let i = 0; i < 5; i++) await flush();
-  };
-  const turn = (servers) =>
-    sockets[0].onmessage({ data: JSON.stringify({ type: 'iceServers', servers }) });
-  return { seen, elements, controls, sockets, peers, offer, turn };
-}
+// --- The whole page against a fake browser (fake_browser.mjs) ---
 
 test('without #stats the page never calls getStats nor creates the overlay', async () => {
   const b = fakeBrowser('');
@@ -446,7 +270,9 @@ test('a relay option the server cannot serve: a clear error, no connection, no r
     assert.equal(b.peers.length, 0);
     assert.equal(b.elements.statusText.textContent, want);
     assert.equal(b.sockets[0].closed, true, 'the place in the room is free');
-    assert.equal(b.seen.timeouts, 0, 'no reconnection');
+    assert.equal(b.pending(), 0, 'no reconnection');
+    b.events.window.online();
+    assert.equal(b.sockets.length, 1);
     assert.deepEqual(b.seen.sent, []);
   }
 });

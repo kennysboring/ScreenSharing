@@ -1,0 +1,248 @@
+// The viewer page's script run against a fake browser: no network, no media. For the tests here.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import vm from 'node:vm';
+
+// The video stream's entry of a getStats() report, `n` seconds in
+export const video = (n, extra = {}) => ({
+  type: 'inbound-rtp',
+  kind: 'video',
+  framesReceived: 30 * n,
+  framesDecoded: 30 * n,
+  framesDropped: 0,
+  keyFramesDecoded: 1,
+  freezeCount: 0,
+  totalFreezesDuration: 0,
+  pliCount: 0,
+  firCount: 0,
+  nackCount: n,
+  packetsReceived: 100 * n,
+  packetsLost: n,
+  bytesReceived: 100_000 * n,
+  jitter: 0.004,
+  framesPerSecond: 30,
+  ...extra,
+});
+
+const page = readFileSync(new URL('../static/index.html', import.meta.url), 'utf8');
+const SCRIPT = page.match(/<script>([\s\S]*?)<\/script>/)[1];
+
+// `allowSound`: whether play() with the sound on is allowed now, as the browser's policy says.
+export function fakeBrowser(hash, { allowSound = () => true } = {}) {
+  const seen = { getStats: 0, created: [], intervals: [], sent: [], fetch: 0, blobs: [], clicked: [],
+    plays: [] };
+  class Element {
+    constructor(tag) {
+      this.tag = tag;
+      this.children = [];
+      this.listeners = {};
+      this.text = '';
+      this.classList = { add() {} };
+    }
+    set innerHTML(_) {
+      throw new Error('innerHTML used');
+    }
+    set textContent(v) {
+      this.text = String(v);
+    }
+    get textContent() {
+      return this.text;
+    }
+    appendChild(child) {
+      this.children.push(child);
+      return child;
+    }
+    addEventListener(type, f) {
+      this.listeners[type] = f;
+    }
+    click() {
+      seen.clicked.push(this);
+    }
+    remove() {}
+  }
+  class Video extends Element {
+    constructor() {
+      super('video');
+      this.muted = true;
+    }
+    async play() {
+      seen.plays.push(this.muted ? 'muted' : 'sound');
+      if (!this.muted && !allowSound()) throw new DOMException('blocked', 'NotAllowedError');
+    }
+  }
+  const elements = Object.fromEntries(
+    ['videoContainer', 'statusText', 'statusDot', 'soundBtn', 'muteBtn', 'fullscreenBtn'].map(
+      (id) => [id, new Element('x')],
+    ),
+  );
+  elements.remoteVideo = new Video();
+  // As the page's HTML has them
+  elements.soundBtn.hidden = true;
+  elements.muteBtn.hidden = true;
+  const controls = new Element('div');
+  const sockets = [];
+  const peers = [];
+  class FakeWebSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = FakeWebSocket.OPEN;
+      sockets.push(this);
+    }
+    send(message) {
+      seen.sent.push(message);
+    }
+    close() {
+      this.closed = true;
+      if (this.onclose) this.onclose({ code: 1005 });
+    }
+  }
+  FakeWebSocket.CONNECTING = 0;
+  FakeWebSocket.OPEN = 1;
+  class FakePeer {
+    constructor(config) {
+      this.config = config;
+      this.samples = 0;
+      peers.push(this);
+    }
+    async setRemoteDescription(d) {
+      this.remoteDescription = d;
+    }
+    async createAnswer() {
+      return { type: 'answer', sdp: 'v=0 answer' };
+    }
+    async setLocalDescription(d) {
+      this.localDescription = d;
+    }
+    async addIceCandidate() {}
+    close() {
+      this.closed = true;
+    }
+    become(state) {
+      this.connectionState = state;
+      if (this.onconnectionstatechange) this.onconnectionstatechange();
+    }
+    // A track of the host's, as the browser announces it
+    track(kind) {
+      const receiver = { jitterBufferTarget: null };
+      this.ontrack({ track: { kind }, receiver });
+      return receiver;
+    }
+    async getStats() {
+      seen.getStats += 1;
+      this.samples += 1;
+      return new Map([
+        ['remote', { type: 'remote-candidate', candidateType: 'relay', address: '100.64.1.2' }],
+        ['local', { type: 'local-candidate', candidateType: 'host', address: '100.64.9.9', port: 5 }],
+        ['pair', { type: 'candidate-pair', localCandidateId: 'local', remoteCandidateId: 'remote' }],
+        ['transport', { type: 'transport', selectedCandidatePairId: 'pair' }],
+        ['video', video(this.samples)],
+        ...(this.stats ?? []),
+      ]);
+    }
+  }
+  // The page's time and timers: `pass(ms)` moves them
+  let time = Date.now();
+  let timers = [];
+  let timerId = 0;
+  const pass = (ms) => {
+    const end = time + ms;
+    for (;;) {
+      const due = timers.filter((t) => t.at <= end).sort((a, b) => a.at - b.at)[0];
+      if (!due) break;
+      timers = timers.filter((t) => t !== due);
+      time = due.at;
+      due.f();
+    }
+    time = end;
+  };
+  const events = { document: {}, window: {} };
+  const context = vm.createContext({
+    Date: class extends Date {
+      static now() {
+        return time;
+      }
+    },
+    window: {
+      location: { hash, pathname: '/room/room-abc-123', protocol: 'https:', host: 'pc.example.ts.net:8443' },
+      addEventListener: (type, f) => { events.window[type] = f; },
+    },
+    document: {
+      visibilityState: 'visible',
+      addEventListener: (type, f) => { events.document[type] = f; },
+      getElementById: (id) => elements[id] ?? null,
+      createElement: (tag) => {
+        const e = new Element(tag);
+        seen.created.push(e);
+        return e;
+      },
+      querySelector: (selector) => (selector === '.controls' ? controls : null),
+      body: new Element('body'),
+    },
+    WebSocket: FakeWebSocket,
+    RTCPeerConnection: FakePeer,
+    RTCSessionDescription: class {
+      constructor(init) {
+        Object.assign(this, init);
+      }
+    },
+    MediaStream: class {
+      tracks = [];
+      addTrack(track) {
+        this.tracks.push(track);
+      }
+      getAudioTracks() {
+        return this.tracks.filter((t) => t.kind === 'audio');
+      }
+    },
+    setTimeout: (f, ms) => {
+      timers.push({ id: ++timerId, f, at: time + ms });
+      return timerId;
+    },
+    clearTimeout: (id) => {
+      timers = timers.filter((t) => t.id !== id);
+    },
+    setInterval: (f, ms) => {
+      seen.intervals.push({ f, ms });
+      return seen.intervals.length;
+    },
+    fetch: () => {
+      seen.fetch += 1;
+      return Promise.reject(new Error('no network in this test'));
+    },
+    XMLHttpRequest: class {
+      constructor() {
+        throw new Error('XMLHttpRequest used');
+      }
+    },
+    navigator: {
+      sendBeacon() {
+        throw new Error('sendBeacon used');
+      },
+    },
+    Blob: class {
+      constructor(parts, options) {
+        this.parts = parts;
+        this.type = options.type;
+        seen.blobs.push(this);
+      }
+    },
+    URL: { createObjectURL: () => 'blob:local', revokeObjectURL() {} },
+    console: {
+      log: () => assert.fail('console.log'),
+      warn: () => assert.fail('console.warn'),
+      error: () => assert.fail('console.error'),
+    },
+  });
+  vm.runInContext(SCRIPT, context);
+  const flush = () => new Promise((resolve) => setImmediate(resolve));
+  const offer = async (sdp = 'v=0 offer') => {
+    sockets.at(-1).onmessage({
+      data: JSON.stringify({ type: 'signalFromHost', message: { type: 'offer', sdp } }),
+    });
+    for (let i = 0; i < 5; i++) await flush();
+  };
+  const turn = (servers) =>
+    sockets[0].onmessage({ data: JSON.stringify({ type: 'iceServers', servers }) });
+  return { seen, elements, controls, sockets, peers, offer, turn, flush, pass, events,
+    pending: () => timers.length };
+}
