@@ -1,5 +1,6 @@
 //! WebRTC session with one viewer: creates the offer, applies the answer and the ICE candidates.
 
+use crate::audio::{self, AudioSource, AudioStamper, SharedAudioClock};
 use crate::feedback::{self, RESEND_COUNTER_SLOT, ResendCounter, SharedLink};
 use crate::handshake::{self, Handshake, Phase, SharedHandshake};
 use crate::keyframe::{FORWARDER_SLOT, KeyframeRequestForwarder};
@@ -15,7 +16,7 @@ use rtc::{
         interceptor_registry::{
             configure_simulcast_extension_headers, configure_twcc_receiver_only,
         },
-        media_engine::MIME_TYPE_H264,
+        media_engine::{MIME_TYPE_H264, MIME_TYPE_OPUS},
     },
     rtp_transceiver::{
         PayloadType,
@@ -73,7 +74,9 @@ struct IceTarget {
 }
 
 impl IceTarget {
-    /// From the offer: the first `a=mid:` and `a=ice-ufrag:` (one bundled media section).
+    /// From the offer: the first `a=mid:` and `a=ice-ufrag:`. They are the video's, whose
+    /// section comes first; the audio's shares its transport (BUNDLE), so it has no candidates
+    /// of its own.
     fn from_sdp(sdp: &str) -> Self {
         let value = |prefix: &str| {
             sdp.lines()
@@ -107,6 +110,8 @@ fn candidate_message(candidate: &RTCIceCandidate, target: &IceTarget) -> Option<
 #[derive(Clone)]
 struct Handler {
     connected_tx: Sender<()>,
+    /// The same, for the audio's task
+    audio_connected_tx: Option<Sender<()>>,
     handshake: SharedHandshake,
     closing: video::Closing,
     viewer: ViewerId,
@@ -155,6 +160,9 @@ impl PeerConnectionEventHandler for Handler {
         if state == RTCPeerConnectionState::Connected {
             handshake::mark(&self.handshake, Phase::Connected);
             let _ = self.connected_tx.try_send(());
+            if let Some(tx) = &self.audio_connected_tx {
+                let _ = tx.try_send(());
+            }
             // Back from Disconnected: the session is in use again (in the rate controller and
             // the backpressure, and a failed write is an error again). Once the serve loop
             // closed the connection it can never come back here.
@@ -171,6 +179,17 @@ impl PeerConnectionEventHandler for Handler {
         }
         println!("connection state: {state}");
     }
+}
+
+/// The session's second track, with `--audio`.
+struct SessionAudio {
+    track: Arc<TrackLocalStaticRTP>,
+    sender: Arc<dyn RtpSender>,
+    ssrc: u32,
+    connected_rx: Receiver<()>,
+    source: AudioSource,
+    /// The RTP timestamps' clock, for the sender reports
+    clock: SharedAudioClock,
 }
 
 pub struct Session {
@@ -191,6 +210,8 @@ pub struct Session {
     ssrc: u32,
     /// The RTP timestamps' clock, for the sender reports
     rtp_clock: SharedRtpClock,
+    /// Taken when it starts, on the answer
+    audio: Option<SessionAudio>,
 }
 
 impl Session {
@@ -228,6 +249,26 @@ impl Session {
                     }
                 } else {
                     println!("no codec negotiated");
+                }
+
+                if let Some(audio) = self.audio.take() {
+                    // A viewer that refuses the audio still gets the video
+                    match negotiated_payload_type(&audio.sender).await {
+                        Ok(payload_type) => audio::start_session_audio(
+                            audio.track,
+                            AudioStamper::new(
+                                audio.ssrc,
+                                payload_type,
+                                rand::random(),
+                                rand::random(),
+                                audio.clock,
+                            ),
+                            audio.connected_rx,
+                            audio.source,
+                            Arc::clone(&self.closing),
+                        ),
+                        Err(_) => println!("no audio codec negotiated"),
+                    }
                 }
 
                 spawn_retransmission_report(Arc::clone(&self.link), Arc::clone(&self.closing));
@@ -274,11 +315,15 @@ fn nack_disabled_for_test() -> bool {
 /// it) and answered by ours, in webrtc-rs's responder slot (see `nack_responder`); webrtc-rs's
 /// NACK generator is left out, as the streamer receives no media. Without, no generic NACK
 /// (PLI and FIR stay). The sender reports are ours too, in the slot of webrtc-rs's (see
-/// `sender_report`).
+/// `sender_report`). Last in the chain, the forwarder hands the PLI and FIR about the video,
+/// `ssrc`, to the session as track events, and records its NACKs and receiver reports in `link`;
+/// on the wire side, the counter of its new and resent packets.
 fn interceptors(
     media_engine: &mut MediaEngine,
     nack: Option<NackResponder>,
     sender_reports: SenderReports,
+    link: &SharedLink,
+    ssrc: u32,
 ) -> Result<Registry, rtc::shared::error::Error> {
     let mut registry = Registry::new();
     if let Some(responder) = nack {
@@ -296,7 +341,15 @@ fn interceptors(
     // configure_rtcp_reports would add webrtc-rs's sender reports
     Ok(registry
         .with(Slot::ReceiverReport, ReceiverReportBuilder::new().build())
-        .with(Slot::SenderReport, sender_reports))
+        .with(Slot::SenderReport, sender_reports)
+        .with(
+            Slot::from(FORWARDER_SLOT),
+            KeyframeRequestForwarder::new(Arc::clone(link), ssrc),
+        )
+        .with(
+            Slot::from(RESEND_COUNTER_SLOT),
+            ResendCounter::new(Arc::clone(link), ssrc),
+        ))
 }
 
 /// How often each session prints its retransmission counts.
@@ -346,24 +399,28 @@ fn rtc_ice_servers(turn: &[IceServer]) -> Vec<RTCIceServer> {
     servers
 }
 
+/// `audio`: the sound, for a second track; without it the offer has the video alone.
 /// `turn`: the TURN servers from the signaling server's latest iceServers message (empty
 /// without TURN). The session's own candidates go to `events.ice`, tagged with `viewer`, as
 /// they are gathered: send them after the returned offer; `events.failed` gets `viewer` if its
 /// connection fails.
 pub async fn make_offer(
     source: FrameSource,
+    audio: Option<AudioSource>,
     turn: &[IceServer],
     viewer: ViewerId,
     events: SessionEvents,
 ) -> Result<(String, Session), Box<dyn std::error::Error>> {
     let nack = !nack_disabled_for_test();
-    make_offer_with(source, rtc_ice_servers(turn), nack, viewer, events, None).await
+    let servers = rtc_ice_servers(turn);
+    make_offer_with(source, audio, servers, nack, viewer, events, None).await
 }
 
 /// [`make_offer`] with the ICE servers given, generic NACK on or off (see [`interceptors`]),
 /// and ICE's timeouts if not webrtc-rs's defaults.
 async fn make_offer_with(
     source: FrameSource,
+    audio: Option<AudioSource>,
     ice_servers: Vec<RTCIceServer>,
     nack: bool,
     viewer: ViewerId,
@@ -405,30 +462,32 @@ async fn make_offer_with(
     // The video stream's: neither the RTCP about any other nor its packets are the rate
     // controller's business
     let ssrc = rand::random::<u32>();
+    let audio_codec = audio_codec();
     let mut media_engine = MediaEngine::default();
     media_engine.register_codec(video_codec.clone(), RtpCodecKind::Video)?;
-    // Last in the chain: hands PLI/FIR to the session as track events, recording the NACKs and
-    // receiver reports; on the wire side, the counter of new and resent packets
+    if audio.is_some() {
+        media_engine.register_codec(audio_codec.clone(), RtpCodecKind::Audio)?;
+    }
     let link = SharedLink::default();
     let responder = nack.then(|| NackResponder::new(Arc::clone(&link), source.target_rate()));
     let rtp_clock = SharedRtpClock::default();
-    let sender_reports = SenderReports::new(ssrc, source.clock(), Arc::clone(&rtp_clock));
-    let registry = interceptors(&mut media_engine, responder, sender_reports)?
-        .with(
-            Slot::from(FORWARDER_SLOT),
-            KeyframeRequestForwarder::new(Arc::clone(&link), ssrc),
-        )
-        .with(
-            Slot::from(RESEND_COUNTER_SLOT),
-            ResendCounter::new(Arc::clone(&link), ssrc),
-        );
+    let mut sender_reports = SenderReports::new(ssrc, source.clock(), Arc::clone(&rtp_clock));
+    let audio_ssrc = other_ssrc(ssrc);
+    let audio_clock = SharedAudioClock::default();
+    if let Some(audio) = &audio {
+        sender_reports =
+            sender_reports.with_audio(audio_ssrc, audio.clock(), Arc::clone(&audio_clock));
+    }
+    let registry = interceptors(&mut media_engine, responder, sender_reports, &link, ssrc)?;
 
     let (connected_tx, connected_rx) = channel::<()>(1);
+    let (audio_connected_tx, audio_connected_rx) = channel::<()>(1);
 
     let pc = PeerConnectionBuilder::new()
         .with_configuration(config)
         .with_handler(Arc::new(Handler {
             connected_tx,
+            audio_connected_tx: audio.is_some().then_some(audio_connected_tx),
             handshake: Arc::clone(&handshake),
             closing: Arc::clone(&closing),
             viewer,
@@ -443,26 +502,32 @@ async fn make_offer_with(
         .build()
         .await?;
 
-    // RTP track: the session packetizes and timestamps the frames itself (see `rtp`)
-    let track = Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
-        "stream".to_string(),
-        "track".to_string(),
-        "label".to_string(),
-        RtpCodecKind::Video,
-        vec![RTCRtpEncodingParameters {
-            rtp_coding_parameters: RTCRtpCodingParameters {
-                ssrc: Some(ssrc),
-                ..Default::default()
-            },
-            codec: video_codec.rtp_codec.clone(),
-            ..Default::default()
-        }],
-    )));
+    // RTP tracks: the session packetizes and timestamps the frames itself (see `rtp` and `audio`)
+    let track = local_track("track", RtpCodecKind::Video, ssrc, &video_codec.rtp_codec);
 
     let pc: Arc<dyn PeerConnection> = Arc::new(pc);
     let sender = pc
         .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
         .await?;
+    // After the video, whose section stays the first: the candidates are for it (see IceTarget)
+    let audio = match audio {
+        Some(source) => {
+            let codec = &audio_codec.rtp_codec;
+            let track = local_track("audio", RtpCodecKind::Audio, audio_ssrc, codec);
+            let sender = pc
+                .add_track(Arc::clone(&track) as Arc<dyn TrackLocal>)
+                .await?;
+            Some(SessionAudio {
+                track,
+                sender,
+                ssrc: audio_ssrc,
+                connected_rx: audio_connected_rx,
+                source,
+                clock: audio_clock,
+            })
+        }
+        None => None,
+    };
 
     let offer = pc.create_offer(None).await?;
     let offer_sdp = offer.sdp.clone();
@@ -483,8 +548,57 @@ async fn make_offer_with(
         link,
         ssrc,
         rtp_clock,
+        audio,
     };
     Ok((offer_sdp, session))
+}
+
+/// Opus as offered. Without feedback: neither NACK nor anything else is asked for the sound.
+fn audio_codec() -> RTCRtpCodecParameters {
+    RTCRtpCodecParameters {
+        rtp_codec: RTCRtpCodec {
+            mime_type: MIME_TYPE_OPUS.to_owned(),
+            clock_rate: audio::CLOCK_RATE,
+            channels: audio::RTPMAP_CHANNELS,
+            sdp_fmtp_line: audio::FMTP.to_owned(),
+            rtcp_feedback: Vec::new(),
+        },
+        payload_type: audio::PAYLOAD_TYPE,
+    }
+}
+
+/// A random SSRC other than `taken`: two streams with the same one could not be told apart.
+fn other_ssrc(taken: u32) -> u32 {
+    loop {
+        let ssrc = rand::random();
+        if ssrc != taken {
+            return ssrc;
+        }
+    }
+}
+
+/// A track of the stream. All are of the same media stream, `"stream"`: a browser plays in sync
+/// only the tracks of one.
+fn local_track(
+    id: &str,
+    kind: RtpCodecKind,
+    ssrc: u32,
+    codec: &RTCRtpCodec,
+) -> Arc<TrackLocalStaticRTP> {
+    Arc::new(TrackLocalStaticRTP::new(MediaStreamTrack::new(
+        "stream".to_string(),
+        id.to_string(),
+        "label".to_string(),
+        kind,
+        vec![RTCRtpEncodingParameters {
+            rtp_coding_parameters: RTCRtpCodingParameters {
+                ssrc: Some(ssrc),
+                ..Default::default()
+            },
+            codec: codec.clone(),
+            ..Default::default()
+        }],
+    )))
 }
 
 async fn negotiated_payload_type(
@@ -513,7 +627,11 @@ mod tests {
         sansio::Protocol,
         shared::error::Error,
     };
-    use std::{collections::VecDeque, sync::Mutex, time::Duration};
+    use std::{
+        collections::{HashMap, VecDeque},
+        sync::Mutex,
+        time::Duration,
+    };
     use tokio::sync::broadcast;
     use webrtc::media_stream::Track;
 
@@ -522,6 +640,7 @@ mod tests {
         let (outbox, _) = tokio::sync::mpsc::unbounded_channel();
         let (sdp, _session) = make_offer_with(
             test_source(),
+            None,
             Vec::new(),
             false,
             ViewerId(0),
@@ -608,6 +727,7 @@ mod tests {
         let viewer = ViewerId(7);
         let (sdp, _session) = make_offer_with(
             test_source(),
+            None,
             Vec::new(),
             true,
             viewer,
@@ -661,6 +781,7 @@ mod tests {
     ) -> Result<(String, Session), Box<dyn std::error::Error>> {
         make_offer_with(
             source,
+            None,
             Vec::new(),
             true,
             ViewerId(0),
@@ -757,6 +878,120 @@ mod tests {
 
         let _ = session.pc.close().await;
     }
+    /// An offer of 2026-12-26, before there was audio, with a session's own values left out
+    /// ([`without_own_values`]).
+    const VIDEO_OFFER: &str = "\
+v=0
+s=-
+t=0 0
+a=extmap-allow-mixed
+a=group:BUNDLE 0
+m=video 9 UDP/TLS/RTP/SAVPF 102
+c=IN IP4 0.0.0.0
+a=setup:actpass
+a=mid:0
+a=ice-ufrag:
+a=ice-pwd:
+a=rtcp-mux
+a=rtcp-rsize
+a=rtpmap:102 H264/90000
+a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f
+a=rtcp-fb:102 nack pli
+a=rtcp-fb:102 ccm fir
+a=rtcp-fb:102 nack
+a=rtcp-fb:102 transport-cc
+a=extmap:1 urn:ietf:params:rtp-hdrext:sdes:mid
+a=extmap:2 urn:ietf:params:rtp-hdrext:sdes:rtp-stream-id
+a=extmap:3 urn:ietf:params:rtp-hdrext:sdes:repaired-rtp-stream-id
+a=extmap:4 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01
+a=msid:stream track
+a=ssrc: cname:stream
+a=ssrc: msid:stream track
+a=ssrc: mslabel:stream
+a=ssrc: label:track
+a=sendrecv
+";
+
+    /// `sdp` without what each session draws for itself, and with the header extensions of each
+    /// section sorted: webrtc-rs writes them in no fixed order.
+    fn without_own_values(sdp: &str) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for line in sdp.lines() {
+            if line.starts_with("o=") || line.starts_with("a=fingerprint:") {
+                continue;
+            }
+            lines.push(if let Some(rest) = line.strip_prefix("a=ssrc:") {
+                let (_, attribute) = rest.split_once(' ').expect("an attribute");
+                format!("a=ssrc: {attribute}")
+            } else if line.starts_with("a=ice-ufrag:") || line.starts_with("a=ice-pwd:") {
+                line[..=line.find(':').expect("a colon")].to_owned()
+            } else {
+                line.to_owned()
+            });
+        }
+        let extension = |line: &String| line.starts_with("a=extmap:");
+        for run in lines.chunk_by_mut(|a, b| extension(a) && extension(b)) {
+            run.sort();
+        }
+        lines.join("\n") + "\n"
+    }
+
+    #[tokio::test]
+    async fn test_without_audio_the_offer_is_the_one_from_before_it() {
+        let (sdp, session) = offline_offer(test_source()).await.expect("offer");
+        assert_eq!(without_own_values(&sdp), VIDEO_OFFER);
+        assert!(session.audio.is_none());
+        let _ = session.pc.close().await;
+    }
+
+    #[tokio::test]
+    async fn test_the_audio_is_a_second_section_on_the_same_transport() {
+        let source = test_source();
+        let audio = test_sound(source.clock());
+        let events = events(discarded_outbox());
+        let offer = make_offer_with(
+            source,
+            Some(audio),
+            Vec::new(),
+            true,
+            ViewerId(0),
+            events,
+            None,
+        );
+        let (sdp, session) = offer.await.expect("offer");
+        let at = sdp.find("m=audio").expect("audio");
+        let (before, audio) = sdp.split_at(at);
+        // The video's section comes first and is as without audio
+        let before = without_own_values(before);
+        assert_eq!(before, VIDEO_OFFER.replace("BUNDLE 0", "BUNDLE 0 1"));
+
+        let video = &sdp[sdp.find("m=video").expect("video")..at];
+        let value = |section: &str, prefix: &str| {
+            let line = section.lines().find_map(|l| l.strip_prefix(prefix));
+            line.map(str::to_owned).expect("in both sections")
+        };
+        for own in ["a=ice-ufrag:", "a=ice-pwd:"] {
+            assert!(value(video, own) == value(audio, own), "{own} not the same");
+        }
+        assert_eq!(value(audio, "a=mid:"), "1");
+        // The candidates go to the video's section, the transport's
+        assert_eq!(IceTarget::from_sdp(&sdp).mid.as_deref(), Some("0"));
+        // The same media stream, so the browser keeps them in sync, and the same CNAME
+        assert_eq!(value(video, "a=msid:"), "stream track");
+        assert_eq!(value(audio, "a=msid:"), "stream audio");
+        assert_eq!(audio.matches(" cname:stream").count(), 1);
+
+        assert_eq!(value(audio, "a=rtpmap:"), "111 opus/48000/2");
+        assert_eq!(value(audio, "a=fmtp:"), format!("111 {}", audio::FMTP));
+        assert!(!audio.contains("nack"), "nothing resends sound");
+        let ssrc = |section| {
+            let line = value(section, "a=ssrc:");
+            line.split(' ').next().map(str::to_owned)
+        };
+        assert_ne!(ssrc(video), ssrc(audio));
+        let _ = session.pc.close().await;
+    }
+
     // ---- A real connection over loopback, through a UDP relay that can cut the link ----
 
     /// Relays UDP between the streamer's session (side A) and a local answerer (side B); with
@@ -807,7 +1042,7 @@ mod tests {
         relay
     }
 
-    /// The viewer's side: counts the RTP packets it gets, and asks for a keyframe of the first
+    /// The viewer's side: counts the video's RTP packets it gets, and asks for a keyframe of the first
     /// one's stream, then of a stream there is not.
     struct Viewer {
         gathered: tokio::sync::mpsc::Sender<()>,
@@ -826,6 +1061,9 @@ mod tests {
             use webrtc::media_stream::track_remote::TrackRemoteEvent;
             let packets = Arc::clone(&self.packets);
             tokio::spawn(async move {
+                if track.kind().await != RtpCodecKind::Video {
+                    return;
+                }
                 let pli = |media_ssrc: u32| -> Vec<Box<dyn rtc::rtcp::Packet>> {
                     vec![Box::new(PictureLossIndication {
                         sender_ssrc: 1,
@@ -849,12 +1087,41 @@ mod tests {
         }
     }
 
-    /// What reached the viewer: the sender reports, with when each came, and the last RTP
+    /// What reached the viewer: the sender reports, with when each came, and of each stream, by its
+    /// SSRC, how many packets and the last one that says when it was captured, with its RTP
     /// timestamp.
     #[derive(Default)]
     struct Received {
         reports: Vec<(std::time::Instant, SenderReport)>,
-        last_rtp: u32,
+        packets: HashMap<u32, u64>,
+        last: HashMap<u32, (u32, Duration)>,
+    }
+
+    impl Received {
+        fn reports_of(&self, ssrc: u32) -> Vec<(std::time::Instant, SenderReport)> {
+            let reports = self.reports.iter().filter(|(_, r)| r.ssrc == ssrc);
+            reports.cloned().collect()
+        }
+    }
+
+    /// A payload with the time it was captured, after `header`: a P frame's NAL header, or the first
+    /// byte of an Opus packet. The bits are inverted: from 4.29 s on, the time's own bytes would
+    /// have a start code (00 00 00 01), where the H.264 payloader cuts.
+    fn timed_payload(header: u8, captured: Duration) -> bytes::Bytes {
+        let mut data = vec![header];
+        data.extend((!(captured.as_nanos() as u64)).to_be_bytes());
+        bytes::Bytes::from(data)
+    }
+
+    const P_FRAME: u8 = 0x41;
+    const OPUS: u8 = 0xfc;
+
+    fn captured_at(payload: &[u8]) -> Option<Duration> {
+        let (&header, nanos) = payload.split_first()?;
+        let nanos = nanos.try_into().ok().map(u64::from_be_bytes)?;
+        [P_FRAME, OPUS]
+            .contains(&header)
+            .then(|| Duration::from_nanos(!nanos))
     }
 
     /// Records it on the viewer's side, and changes nothing.
@@ -875,7 +1142,15 @@ mod tests {
         fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
             let mut received = self.received.lock().expect("not poisoned");
             match &msg.message.packet {
-                Packet::Rtp(packet) => received.last_rtp = packet.header.timestamp,
+                Packet::Rtp(packet) => {
+                    let header = &packet.header;
+                    *received.packets.entry(header.ssrc).or_default() += 1;
+                    if let Some(captured) = captured_at(&packet.payload) {
+                        received
+                            .last
+                            .insert(header.ssrc, (header.timestamp, captured));
+                    }
+                }
                 Packet::Rtcp(packets) => {
                     let reports = packets.iter().map(|p| p.as_any().downcast_ref());
                     let reports = reports.flatten().cloned();
@@ -909,13 +1184,17 @@ mod tests {
     /// How long before they are published the frames of [`connected_session`] were captured: as
     /// if encoding and the queue took this long.
     const CAPTURE_AGE: Duration = Duration::from_secs(2);
+    const AUDIO_AGE: Duration = Duration::from_millis(60);
 
     /// A session connected to a local viewer through a [`Relay`], ICE timeouts shortened
     /// (disconnected after 1 s without traffic, failed 2 s later), fed an SPS/PPS/IDR and P
-    /// frames every 33 ms, each captured [`CAPTURE_AGE`] before. Returns the session, the relay, the viewer's packet count, the
+    /// frames every 33 ms, each captured [`CAPTURE_AGE`] before; with `audio`, also a packet of sound
+    /// every 20 ms, captured [`AUDIO_AGE`] before. Returns the session, the relay, the viewer's packet count, the
     /// frames' sender (its receiver count shows whether the session's video task still
     /// runs), the failed sessions' inbox, the viewer's peer connection, and what it received.
-    async fn connected_session() -> (
+    async fn connected_session(
+        audio: bool,
+    ) -> (
         Session,
         Relay,
         Arc<std::sync::atomic::AtomicU32>,
@@ -928,6 +1207,7 @@ mod tests {
         let start = std::time::Instant::now();
         let source = FrameSource::new(frames.clone(), None, crate::video::TEST_VIDEO_H264_LEVEL)
             .with_clock(Arc::new(move || CAPTURE_AGE + start.elapsed()));
+        let audio = audio.then(|| test_sound(source.clock()));
         let (failed_tx, failed_rx) = tokio::sync::mpsc::unbounded_channel();
         let events = SessionEvents {
             ice: discarded_outbox(),
@@ -940,6 +1220,7 @@ mod tests {
         };
         let (offer, mut session) = make_offer_with(
             source,
+            audio,
             Vec::new(),
             true,
             ViewerId(3),
@@ -1032,7 +1313,7 @@ mod tests {
         let feed = frames.clone();
         tokio::spawn(async move {
             let frame = |nal: u8, pts: Duration| crate::video::EncodedFrame {
-                data: bytes::Bytes::from(vec![nal, 0x88, 0x84, 0x21]),
+                data: timed_payload(nal, pts),
                 pts,
                 last_in_frame: nal == 5 || nal == 1,
                 published: std::time::Instant::now(),
@@ -1081,7 +1362,8 @@ mod tests {
         // The SSRC the RTCP is filtered by is the one on the wire: over a real connection the
         // viewer's reports come through, with an RTT, and so does the PLI for the stream it
         // gets, but not the one for another stream
-        let (session, _relay, _packets, _frames, _failed, _viewer, _) = connected_session().await;
+        let (session, _relay, _packets, _frames, _failed, _viewer, _) =
+            connected_session(false).await;
         let link = Arc::clone(&session.link);
         let mut rtt = None;
         wait_until(
@@ -1101,8 +1383,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn test_the_viewer_gets_one_sender_report_a_second_on_the_capture_clock() {
-        let (_session, _relay, _packets, _frames, _failed, _viewer, received) =
-            connected_session().await;
+        let (session, _relay, _packets, _frames, _failed, _viewer, received) =
+            connected_session(false).await;
         wait_until("five sender reports", Duration::from_secs(10), || {
             received.lock().expect("not poisoned").reports.len() >= 5
         })
@@ -1122,9 +1404,371 @@ mod tests {
         // At the last one, the newest picture there was had been captured CAPTURE_AGE before
         let (at, report) = received.reports.last().expect("five");
         let since = at.elapsed().as_secs_f64();
-        let ahead = f64::from(report.rtp_time.wrapping_sub(received.last_rtp) as i32) / 90_000.0;
+        let ahead = f64::from(report.rtp_time.wrapping_sub(received.last[&session.ssrc].0) as i32)
+            / 90_000.0;
         let age = ahead + since;
         assert!((1.8..2.5).contains(&age), "{age} s");
+    }
+
+    /// A sound source on `clock`: a packet every 20 ms that says when it was captured,
+    /// [`AUDIO_AGE`] before it goes out.
+    fn test_sound(clock: crate::video::CaptureClock) -> AudioSource {
+        let (packets, _) = broadcast::channel(10);
+        let source = AudioSource::new(packets.clone(), Arc::clone(&clock));
+        tokio::spawn(async move {
+            let first = clock().saturating_sub(AUDIO_AGE);
+            let mut ticks = tokio::time::interval(Duration::from_millis(20));
+            for n in 0..=u32::MAX {
+                ticks.tick().await;
+                let at = first + n * Duration::from_millis(20);
+                // Fails while nobody is subscribed: the clock goes on
+                let _ = packets.send(audio::AudioPacket {
+                    at,
+                    position: u64::from(n) * 960,
+                    data: timed_payload(OPUS, at),
+                });
+            }
+        });
+        source
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_both_tracks_point_to_the_same_moment_of_capture() {
+        let (session, _relay, _packets, _frames, _failed, _viewer, received) =
+            connected_session(true).await;
+        let audio_ssrc = |received: &Received| {
+            let other = received.packets.keys().find(|&&s| s != session.ssrc);
+            other.copied()
+        };
+        wait_until("three reports of each", Duration::from_secs(10), || {
+            let received = received.lock().expect("not poisoned");
+            let of = |ssrc| received.reports_of(ssrc).len();
+            of(session.ssrc) >= 3 && audio_ssrc(&received).is_some_and(|ssrc| of(ssrc) >= 3)
+        })
+        .await;
+        let received = received.lock().expect("not poisoned");
+        // As a browser does: the wall clock at which a packet was captured, by the last report of
+        // its stream. Less the capture time it really had, what is left is the same for both
+        // streams if they are in sync, and as long as the captures' clock is off the wall clock
+        let offset = |ssrc: u32, rate: f64| {
+            let (_, report) = received.reports_of(ssrc).pop().expect("a report");
+            let (timestamp, captured) = received.last[&ssrc];
+            let since = f64::from(timestamp.wrapping_sub(report.rtp_time) as i32) / rate;
+            // From a fixed moment: f64 has no room for a whole NTP time
+            let base = received.reports[0].1.ntp_time;
+            let wall = report.ntp_time.wrapping_sub(base) as i64 as f64 / 2f64.powi(32);
+            wall + since - captured.as_secs_f64()
+        };
+        let video = offset(session.ssrc, 90_000.0);
+        let audio = offset(audio_ssrc(&received).expect("audio"), 48_000.0);
+        let apart = (video - audio).abs() * 1000.0;
+        // Their packets left with sound and picture almost 2 s apart (see CAPTURE_AGE)
+        assert!(apart < 5.0, "{apart} ms apart");
+        // The reports of each: one a second
+        for ssrc in [session.ssrc, audio_ssrc(&received).expect("audio")] {
+            for pair in received.reports_of(ssrc).windows(2) {
+                let apart = pair[1].0.duration_since(pair[0].0);
+                assert!(apart > Duration::from_millis(700), "{apart:?} apart");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_with_audio_the_link_counts_the_video_alone_over_a_real_connection() {
+        let (session, _relay, _packets, _frames, _failed, _viewer, received) =
+            connected_session(true).await;
+        let link = Arc::clone(&session.link);
+        let mut rtt = None;
+        wait_until("a report with an RTT", Duration::from_secs(10), || {
+            let last = feedback::snapshot(&link).last_report;
+            rtt = rtt.or(last.and_then(|r| r.rtt));
+            rtt.is_some() && last.is_some_and(|r| r.highest_seq > 0)
+        })
+        .await;
+        assert!(rtt < Some(Duration::from_millis(500)), "{rtt:?}");
+        let got = |ssrc| received.lock().expect("not poisoned").packets[&ssrc];
+        // The viewer's count, then ours, then the viewer's a little later: ours is in between
+        let before = got(session.ssrc);
+        let counted = feedback::snapshot(&link);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let after = got(session.ssrc);
+        let range = before..=after;
+        assert!(range.contains(&counted.packets_sent), "{range:?}");
+        let audio: u64 = {
+            let received = received.lock().expect("not poisoned");
+            let others = received.packets.iter().filter(|(s, _)| **s != session.ssrc);
+            others.map(|(_, count)| count).sum()
+        };
+        assert!(
+            audio > 50,
+            "{audio} packets of audio: the test proves nothing"
+        );
+        assert_eq!((counted.nacks, counted.packets_resent), (0, 0));
+        assert_eq!(counted.keyframe_requests, 1, "the viewer's one PLI");
+    }
+
+    const VIDEO_SSRC: u32 = 70;
+    const AUDIO_SSRC: u32 = 71;
+
+    /// One session's interceptors without a connection, and the rate controller on what they
+    /// record: the same video and the same RTCP about it go in, with or without audio beside it.
+    struct Bench {
+        chain: Box<dyn Interceptor>,
+        audio: bool,
+        link: SharedLink,
+        controller: crate::rate_adapt::RateController,
+        previous: feedback::LinkCounters,
+        audio_clock: SharedAudioClock,
+        audio_stamper: AudioStamper,
+        audio_packets: u32,
+        /// The video's packets that went out, resends included, and its sender reports
+        video_out: Vec<u16>,
+        reports: Vec<Duration>,
+        /// Those of the audio
+        audio_out: Vec<u16>,
+        started: std::time::Instant,
+    }
+
+    impl Bench {
+        fn new(audio: bool, started: std::time::Instant) -> Self {
+            let clock = crate::video::clock_since(started);
+            let link = SharedLink::default();
+            let audio_clock = SharedAudioClock::default();
+            // Set by a session's first frame
+            let rtp_clock = SharedRtpClock::default();
+            RtpStamper::new(VIDEO_SSRC, 102, 0, 0)
+                .with_clock(Arc::clone(&rtp_clock))
+                .timestamp_for(Duration::ZERO);
+            let mut reports = SenderReports::new(VIDEO_SSRC, Arc::clone(&clock), rtp_clock);
+            let target = crate::video::TargetRate::default();
+            target.set(4_000_000);
+            let responder = NackResponder::new(Arc::clone(&link), target);
+            let mut media = MediaEngine::default();
+            if audio {
+                media
+                    .register_codec(audio_codec(), RtpCodecKind::Audio)
+                    .expect("codec");
+                reports = reports.with_audio(AUDIO_SSRC, clock, Arc::clone(&audio_clock));
+            }
+            let registry = interceptors(&mut media, Some(responder), reports, &link, VIDEO_SSRC);
+            let mut chain: Box<dyn Interceptor> = Box::new(registry.expect("registry").build());
+            chain.bind_local_stream(&StreamInfo {
+                ssrc: VIDEO_SSRC,
+                clock_rate: 90_000,
+                rtcp_feedback: vec![rtc::interceptor::RTCPFeedback {
+                    typ: "nack".to_owned(),
+                    parameter: String::new(),
+                }],
+                ..Default::default()
+            });
+            if audio {
+                chain.bind_local_stream(&StreamInfo {
+                    ssrc: AUDIO_SSRC,
+                    clock_rate: 48_000,
+                    ..Default::default()
+                });
+            }
+            Self {
+                chain,
+                audio,
+                link,
+                controller: crate::rate_adapt::RateController::new(
+                    crate::rate_adapt::FLOOR_1080P30_BPS,
+                    4_000_000,
+                    crate::rate_adapt::Tuning::default(),
+                ),
+                previous: feedback::LinkCounters::default(),
+                audio_stamper: AudioStamper::new(AUDIO_SSRC, 111, 0, 0, Arc::clone(&audio_clock)),
+                audio_clock,
+                audio_packets: 0,
+                video_out: Vec::new(),
+                reports: Vec::new(),
+                audio_out: Vec::new(),
+                started,
+            }
+        }
+
+        fn tagged(&self, now: Duration, packet: Packet) -> TaggedPacket {
+            TaggedPacket {
+                now: self.started + now,
+                transport: Default::default(),
+                message: rtc::interceptor::AttributedPacket::new(packet),
+            }
+        }
+
+        fn send(&mut self, now: Duration, packet: rtc::rtp::Packet) {
+            let packet = self.tagged(now, Packet::Rtp(packet));
+            self.chain.handle_write(packet).expect("written");
+            self.drain(now);
+        }
+
+        fn receive(&mut self, now: Duration, packets: Vec<Box<dyn rtc::rtcp::Packet>>) {
+            let packet = self.tagged(now, Packet::Rtcp(packets));
+            self.chain.handle_read(packet).expect("read");
+            self.drain(now);
+        }
+
+        fn drain(&mut self, now: Duration) {
+            while self.chain.poll_read().is_some() {}
+            while let Some(out) = self.chain.poll_write() {
+                match out.message.packet {
+                    Packet::Rtp(p) if p.header.ssrc == VIDEO_SSRC => {
+                        self.video_out.push(p.header.sequence_number)
+                    }
+                    Packet::Rtp(p) => self.audio_out.push(p.header.sequence_number),
+                    Packet::Rtcp(packets) => {
+                        for packet in &packets {
+                            let report = packet.as_any().downcast_ref::<SenderReport>();
+                            if report.is_some_and(|r| r.ssrc == VIDEO_SSRC) {
+                                self.reports.push(now);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn tick(&mut self, now: Duration) -> crate::rate_adapt::Decision {
+            let current = feedback::snapshot(&self.link);
+            let sample = feedback::sample_between(&self.previous, &current, now, self.started);
+            self.previous = current;
+            self.controller.observe(0, sample);
+            self.controller.tick(now)
+        }
+    }
+
+    #[test]
+    fn test_with_audio_the_video_has_the_same_rtt_nacks_rate_and_control() {
+        use rtc::rtcp::{
+            receiver_report::ReceiverReport,
+            reception_report::ReceptionReport,
+            transport_feedbacks::transport_layer_nack::{NackPair, TransportLayerNack},
+        };
+        let nack = |media_ssrc, packet_id| -> Box<dyn rtc::rtcp::Packet> {
+            Box::new(TransportLayerNack {
+                sender_ssrc: 1,
+                media_ssrc,
+                nacks: vec![NackPair {
+                    packet_id,
+                    lost_packets: 0b11,
+                }],
+            })
+        };
+        let started = std::time::Instant::now();
+        let mut benches = [Bench::new(false, started), Bench::new(true, started)];
+        let mut sequence = 0u16;
+        let mut targets = Vec::new();
+        let ms = Duration::from_millis;
+        for step in 0..12_000u64 {
+            // 120 s in steps of 10 ms
+            let now = ms(step * 10);
+            // 30 frames a second of 14 packets: 4 Mbit/s
+            if step % 10 % 3 == 0 && step % 10 != 9 {
+                for i in 0..14 {
+                    let packet = rtc::rtp::Packet {
+                        header: rtc::rtp::Header {
+                            version: 2,
+                            marker: i == 13,
+                            payload_type: 102,
+                            sequence_number: sequence,
+                            timestamp: (step * 900) as u32,
+                            ssrc: VIDEO_SSRC,
+                            ..Default::default()
+                        },
+                        payload: bytes::Bytes::from(vec![P_FRAME; 1180]),
+                    };
+                    sequence = sequence.wrapping_add(1);
+                    for bench in &mut benches {
+                        bench.send(now, packet.clone());
+                    }
+                }
+            }
+            for bench in benches.iter_mut().filter(|b| b.audio && step % 2 == 0) {
+                let packet = bench.audio_stamper.packetize(audio::AudioPacket {
+                    at: now,
+                    position: u64::from(bench.audio_packets) * 960,
+                    data: bytes::Bytes::from(vec![OPUS; 240]),
+                });
+                bench.audio_packets += 1;
+                bench.send(now, packet);
+            }
+            // The link is congested from 40 s to 50 s
+            let congested = (4_000..5_000).contains(&step);
+            if step % 50 == 20 {
+                let block = |ssrc, lost: u8, highest: u32, rtt: u32| ReceptionReport {
+                    ssrc,
+                    fraction_lost: lost,
+                    last_sequence_number: highest,
+                    // As if the report it echoes had left `rtt` ms ago; another each second
+                    last_sender_report: feedback::ntp_middle(std::time::SystemTime::now())
+                        .wrapping_sub(rtt * 65_536 / 1000),
+                    ..Default::default()
+                };
+                let highest = u32::from(sequence);
+                for bench in &mut benches {
+                    let (lost, rtt) = if congested { (30, 400) } else { (0, 20) };
+                    let mut reports = vec![block(VIDEO_SSRC, lost, highest, rtt)];
+                    let mut packets = Vec::new();
+                    if congested {
+                        packets.push(nack(VIDEO_SSRC, sequence.wrapping_sub(20)));
+                    }
+                    if bench.audio {
+                        // Everything about the audio is bad all the time, and comes first
+                        reports.insert(0, block(AUDIO_SSRC, 200, 9, 900));
+                        packets.insert(0, nack(AUDIO_SSRC, 5));
+                        packets.push(Box::new(PictureLossIndication {
+                            sender_ssrc: 1,
+                            media_ssrc: AUDIO_SSRC,
+                        }));
+                    }
+                    packets.push(Box::new(ReceiverReport {
+                        ssrc: 1,
+                        reports,
+                        ..Default::default()
+                    }));
+                    bench.receive(now, packets);
+                }
+            }
+            for bench in &mut benches {
+                bench.chain.handle_timeout(started + now).expect("woken up");
+                bench.drain(now);
+            }
+            if step % 100 == 99 {
+                let [without, with] = &mut benches;
+                let (a, b) = (without.tick(now), with.tick(now));
+                assert_eq!(a.target_bps, b.target_bps, "at {now:?}");
+                let kind = std::mem::discriminant::<crate::rate_adapt::Action>;
+                assert_eq!(kind(&a.action), kind(&b.action), "at {now:?}");
+                targets.push(a.target_bps);
+
+                let [mut a, mut b] = [&without.link, &with.link].map(feedback::snapshot);
+                let rtt = |c: &feedback::LinkCounters| c.last_report.and_then(|r| r.rtt);
+                let apart = rtt(&a).expect("an RTT").abs_diff(rtt(&b).expect("an RTT"));
+                assert!(apart < ms(5), "{apart:?} at {now:?}");
+                // The RTT and the report it echoes come from the wall clock: compared above
+                for c in [&mut a, &mut b] {
+                    let reports = c.earlier_reports.iter_mut().chain([&mut c.last_report]);
+                    for report in reports.flatten() {
+                        (report.rtt, report.sender_report) = (None, 0);
+                    }
+                }
+                assert_eq!(a, b, "at {now:?}");
+            }
+        }
+        let [without, with] = &benches;
+        assert_eq!(without.video_out, with.video_out, "sent and resent");
+        assert_eq!(without.reports, with.reports);
+        // And there was something to compare
+        let link = feedback::snapshot(&with.link);
+        assert!(link.packets_resent > 0 && link.nacks > 0, "{link:?}");
+        assert!(with.reports.len() >= 118, "{}", with.reports.len());
+        assert!(targets.windows(2).any(|t| t[1] < t[0]), "{targets:?}");
+        assert!(targets.windows(2).any(|t| t[1] > t[0]), "{targets:?}");
+        assert!(with.audio_clock.lock().expect("not poisoned").is_some());
+        // Each packet of the audio once: what the NACKs asked for was not resent
+        assert_eq!(with.audio_out.len(), 6_000);
+        assert!(without.audio_out.is_empty());
     }
 
     #[test]
@@ -1134,7 +1778,9 @@ mod tests {
             crate::video::clock_since(std::time::Instant::now()),
             SharedRtpClock::default(),
         );
-        let registry = interceptors(&mut MediaEngine::default(), None, reports).expect("registry");
+        let link = SharedLink::default();
+        let registry =
+            interceptors(&mut MediaEngine::default(), None, reports, &link, 1).expect("registry");
         let senders: Vec<String> = registry
             .slots()
             .into_iter()
@@ -1147,7 +1793,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_a_session_back_from_disconnected_is_in_use_again() {
         use std::sync::atomic::Ordering;
-        let (session, relay, packets, frames, _failed, _viewer, _) = connected_session().await;
+        let (session, relay, packets, frames, _failed, _viewer, _) = connected_session(false).await;
         // 1.5 s without traffic: Disconnected (after 1 s), not yet Failed (3 s)
         relay.cut.store(true, Ordering::Relaxed);
         wait_until(
@@ -1181,10 +1827,95 @@ mod tests {
         assert!(!session.closing.load(Ordering::Relaxed));
     }
 
+    /// A session whose answer never came, its media tasks started by hand on `rx`.
+    async fn waiting_session(
+        frames: &broadcast::Sender<crate::video::EncodedFrame>,
+        packets: &broadcast::Sender<audio::AudioPacket>,
+        rx: impl FnOnce(&mut Session) -> (Receiver<()>, Receiver<()>),
+    ) -> Session {
+        let source = FrameSource::new(frames.clone(), None, crate::video::TEST_VIDEO_H264_LEVEL);
+        let sound = AudioSource::new(packets.clone(), source.clock());
+        let events = SessionEvents {
+            ice: discarded_outbox(),
+            failed: tokio::sync::mpsc::unbounded_channel().0,
+        };
+        let (_, mut session) = make_offer_with(
+            source.clone(),
+            Some(sound.clone()),
+            Vec::new(),
+            true,
+            ViewerId(3),
+            events,
+            None,
+        )
+        .await
+        .expect("offer");
+        let (video_rx, audio_rx) = rx(&mut session);
+        video::start_session_video(
+            session.track.clone(),
+            RtpStamper::new(1, 102, 0, 0),
+            video_rx,
+            source,
+            Arc::clone(&session.handshake),
+            Arc::clone(&session.closing),
+            Arc::clone(&session.link),
+        );
+        let audio = session.audio.take().expect("audio");
+        audio::start_session_audio(
+            audio.track,
+            AudioStamper::new(2, 111, 0, 0, audio.clock),
+            audio_rx,
+            sound,
+            Arc::clone(&session.closing),
+        );
+        session
+    }
+
+    #[tokio::test]
+    async fn test_a_session_that_takes_long_to_connect_still_gets_its_media() {
+        let (frames, _) = broadcast::channel(64);
+        let (packets, _) = broadcast::channel(64);
+        let (video_tx, video_rx) = channel(1);
+        let (audio_tx, audio_rx) = channel(1);
+        let _session = waiting_session(&frames, &packets, |_| (video_rx, audio_rx)).await;
+        tokio::time::pause();
+        // A phone waking its Wi-Fi up
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        assert_eq!((frames.receiver_count(), packets.receiver_count()), (0, 0));
+        video_tx.send(()).await.expect("the video task still waits");
+        audio_tx.send(()).await.expect("the audio task still waits");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!((frames.receiver_count(), packets.receiver_count()), (1, 1));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn test_a_session_closed_before_it_connected_leaves_no_task_waiting() {
+        let (frames, _) = broadcast::channel(64);
+        let (packets, _) = broadcast::channel(64);
+        let session = waiting_session(&frames, &packets, |session| {
+            (
+                session.connected_rx.take().expect("video"),
+                std::mem::replace(
+                    &mut session.audio.as_mut().expect("audio").connected_rx,
+                    channel(1).1,
+                ),
+            )
+        })
+        .await;
+        let closing = Arc::downgrade(&session.closing);
+        let _ = session.pc.close().await;
+        drop(session);
+        wait_until("both tasks gone", Duration::from_secs(3), || {
+            closing.strong_count() == 0
+        })
+        .await;
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn test_after_failed_the_session_reports_itself_and_its_video_task_ends_on_close() {
         use std::sync::atomic::Ordering;
-        let (session, relay, packets, frames, mut failed, _viewer, _) = connected_session().await;
+        let (session, relay, packets, frames, mut failed, _viewer, _) =
+            connected_session(false).await;
         relay.cut.store(true, Ordering::Relaxed);
         // Failed 1 + 2 s after the last traffic: the session says so on its own
         let reported = tokio::time::timeout(std::time::Duration::from_secs(6), failed.recv())

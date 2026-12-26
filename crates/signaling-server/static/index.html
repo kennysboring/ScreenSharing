@@ -239,6 +239,40 @@
     }
     // page-options: end
 
+    // audio-answer: begin (tested by page-tests/audio.test.mjs)
+    // The answer with stereo=1 for Opus: without it Chrome mixes the sound it receives down to mono
+    // (RFC 7587: stereo is what the one that says it wants to receive). An answer that already says
+    // it (Firefox's does), or without Opus, comes back as it is.
+    function withStereo(sdp) {
+      const opus = [...sdp.matchAll(/^a=rtpmap:(\d+) opus\/48000\/2\r?$/gim)].map((m) => m[1]);
+      let out = sdp;
+      for (const type of opus) {
+        const fmtp = out.match(new RegExp(`^a=fmtp:${type} ([^\\r\\n]*)`, 'm'));
+        if (!fmtp) {
+          out = out.replace(new RegExp(`^(a=rtpmap:${type} [^\\r\\n]*)(\\r?\\n)`, 'm'),
+            `$1$2a=fmtp:${type} stereo=1$2`);
+        } else if (!/(^|;)\s*stereo=/.test(fmtp[1])) {
+          out = out.replace(fmtp[0], `${fmtp[0]};stereo=1`);
+        }
+      }
+      return out;
+    }
+
+    // Applies the answer, with stereo if the browser takes it changed; as it was if it refuses.
+    async function applyAnswer(peer, answer) {
+      const sdp = withStereo(answer.sdp);
+      if (sdp !== answer.sdp) {
+        try {
+          await peer.setLocalDescription({ type: 'answer', sdp });
+          return;
+        } catch (e) {
+          // Mono is better than nothing
+        }
+      }
+      await peer.setLocalDescription(answer);
+    }
+    // audio-answer: end
+
     // viewer-stats: begin (tested by page-tests/viewer_stats.test.mjs)
     // The #stats mode: the receiver's inbound video stats every 500 ms, kept in this page only
     // (never sent anywhere) until "Save CSV" writes them to a local file. The columns are those
@@ -564,7 +598,7 @@
         const answer = await peer.createAnswer();
 
         if (peer !== pc) return;
-        await peer.setLocalDescription(answer);
+        await applyAnswer(peer, answer);
 
         if (peer !== pc) return;
         if (ws && ws.readyState === WebSocket.OPEN) {

@@ -1,4 +1,4 @@
-//! The video's RTCP sender reports, in the place of webrtc-rs's.
+//! The RTCP sender reports of the video and of the audio, in the place of webrtc-rs's.
 //!
 //! A sender report says which RTP timestamp goes with which moment, and the viewer's browser
 //! plays the sound and the picture of the same moment together by it. webrtc-rs's takes a frame's
@@ -7,9 +7,11 @@
 //! - the NTP time is the moment the report leaves, as in webrtc-rs's: the viewer's reports echo
 //!   it, and the RTT the rate controller follows comes from it (see `feedback`);
 //! - the RTP timestamp is that of a frame captured at that same moment, by the clock that times
-//!   the captures.
+//!   the captures;
+//! - the audio's is counted from its last packet, whose samples and capture time go together: the
+//!   sound card's clock drifts from the one that times the captures.
 
-use crate::{feedback, rtp::SharedRtpClock, video::CaptureClock};
+use crate::{audio::SharedAudioClock, feedback, rtp::SharedRtpClock, video::CaptureClock};
 use rtc::{
     interceptor::{AttributedPacket, Interceptor, Packet, StreamInfo, TaggedPacket},
     rtcp::sender_report::SenderReport,
@@ -24,46 +26,75 @@ use std::{
 /// As webrtc-rs's.
 const INTERVAL: Duration = Duration::from_secs(1);
 
-/// Sends a report every [`INTERVAL`] from the first packet on. Goes in webrtc-rs's slot for it:
-/// a slot holds one interceptor, so there is no second report.
-pub struct SenderReports {
+/// The RTP timestamp of what is captured now in a stream; `None` before its first packet.
+type RtpNow = Box<dyn Fn() -> Option<u32> + Send + Sync>;
+
+struct Stream {
     ssrc: u32,
-    capture_clock: CaptureClock,
-    /// Set by the session with its first frame
-    rtp_clock: SharedRtpClock,
+    rtp_now: RtpNow,
     next: Option<Instant>,
     packets: u32,
     octets: u32,
+}
+
+impl Stream {
+    fn new(ssrc: u32, rtp_now: RtpNow) -> Self {
+        Self {
+            ssrc,
+            rtp_now,
+            next: None,
+            packets: 0,
+            octets: 0,
+        }
+    }
+
+    fn report(&self) -> Option<SenderReport> {
+        // One right after the other: the same moment on both clocks
+        let (sent, rtp_time) = (SystemTime::now(), (self.rtp_now)()?);
+        Some(SenderReport {
+            ssrc: self.ssrc,
+            ntp_time: feedback::ntp(sent),
+            rtp_time,
+            packet_count: self.packets,
+            octet_count: self.octets,
+            ..Default::default()
+        })
+    }
+}
+
+/// Sends a report of each stream every [`INTERVAL`] from its first packet on. Goes in webrtc-rs's
+/// slot for it: a slot holds one interceptor, so there is no second report.
+pub struct SenderReports {
+    /// The video, then the audio if there is any: each with its own times
+    streams: Vec<Stream>,
     read_queue: VecDeque<TaggedPacket>,
     write_queue: VecDeque<TaggedPacket>,
 }
 
 impl SenderReports {
+    /// The video's, `ssrc`. `rtp_clock` is set by the session with its first frame.
     pub fn new(ssrc: u32, capture_clock: CaptureClock, rtp_clock: SharedRtpClock) -> Self {
+        let rtp_now = move || Some(rtp_clock.get()?.at(capture_clock()));
         Self {
-            ssrc,
-            capture_clock,
-            rtp_clock,
-            next: None,
-            packets: 0,
-            octets: 0,
+            streams: vec![Stream::new(ssrc, Box::new(rtp_now))],
             read_queue: VecDeque::new(),
             write_queue: VecDeque::new(),
         }
     }
 
-    fn report(&self) -> Option<SenderReport> {
-        let rtp = self.rtp_clock.get()?;
-        // One right after the other: the same moment on both clocks
-        let (sent, captured) = (SystemTime::now(), (self.capture_clock)());
-        Some(SenderReport {
-            ssrc: self.ssrc,
-            ntp_time: feedback::ntp(sent),
-            rtp_time: rtp.at(captured),
-            packet_count: self.packets,
-            octet_count: self.octets,
-            ..Default::default()
-        })
+    /// And the audio's, `ssrc`. `audio_clock` is set by the session with each packet.
+    pub fn with_audio(
+        mut self,
+        ssrc: u32,
+        capture_clock: CaptureClock,
+        audio_clock: SharedAudioClock,
+    ) -> Self {
+        let rtp_now = move || {
+            let last = *audio_clock.lock().ok()?;
+            Some(last?.at(capture_clock()))
+        };
+        self.streams.push(Stream::new(ssrc, Box::new(rtp_now)));
+        self
     }
 }
 
@@ -85,11 +116,14 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for SenderReports {
 
     fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Self::Error> {
         if let Packet::Rtp(packet) = &msg.message.packet
-            && packet.header.ssrc == self.ssrc
+            && let Some(stream) = self
+                .streams
+                .iter_mut()
+                .find(|stream| stream.ssrc == packet.header.ssrc)
         {
-            self.packets = self.packets.wrapping_add(1);
-            self.octets = self.octets.wrapping_add(packet.payload.len() as u32);
-            self.next.get_or_insert(msg.now + INTERVAL);
+            stream.packets = stream.packets.wrapping_add(1);
+            stream.octets = stream.octets.wrapping_add(packet.payload.len() as u32);
+            stream.next.get_or_insert(msg.now + INTERVAL);
         }
         self.write_queue.push_back(msg);
         Ok(())
@@ -100,9 +134,12 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for SenderReports {
     }
 
     fn handle_timeout(&mut self, now: Instant) -> Result<(), Self::Error> {
-        if self.next.is_some_and(|next| now >= next) {
-            self.next = Some(now + INTERVAL);
-            if let Some(report) = self.report() {
+        for stream in &mut self.streams {
+            if stream.next.is_none_or(|next| now < next) {
+                continue;
+            }
+            stream.next = Some(now + INTERVAL);
+            if let Some(report) = stream.report() {
                 self.write_queue.push_back(TaggedPacket {
                     now,
                     transport: TransportContext::default(),
@@ -114,7 +151,7 @@ impl Protocol<TaggedPacket, TaggedPacket, ()> for SenderReports {
     }
 
     fn poll_timeout(&mut self) -> Option<Instant> {
-        self.next
+        self.streams.iter().filter_map(|stream| stream.next).min()
     }
 }
 

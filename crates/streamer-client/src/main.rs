@@ -1,3 +1,4 @@
+mod audio;
 mod feedback;
 mod handshake;
 mod keyframe;
@@ -16,6 +17,7 @@ mod video;
 // The pure parts are the library's (see lib.rs)
 use streamer_client::{proactive_idr, rate_adapt, send_pacer};
 
+use audio::AudioSource;
 use common::secret::Secret;
 use common::stop::StopSignals;
 use common::{HostToServer, ServerToHost, SignalMessage, ViewerId};
@@ -44,7 +46,8 @@ const FRAME_CHANNEL_CAPACITY: usize = 30;
 const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port> \
                      [--source file|vaapi-test|screen] \
                      [--gop-seconds N] [--forget-screen] [--rate-control cqp|cbr|vbr] \
-                     [--bitrate N[k|M]] [--pacer-factor F] [--allow-unsafe-kernel]";
+                     [--bitrate N[k|M]] [--pacer-factor F] [--allow-unsafe-kernel] \
+                     [--audio]";
 
 /// Rate control of the encoding sources, before the encoder crate's type (it only builds with
 /// the `vaapi` feature).
@@ -125,6 +128,9 @@ struct Options {
     /// Encode on a kernel that is not accepted (`vaapi_encoder::kernel`), where the VCE may
     /// hang (an explicit override)
     allow_unsafe_kernel: bool,
+    /// Send sound too, on a second track. So far a test tone, and only with the file source: none
+    /// of this PC's sound is captured
+    audio: bool,
 }
 
 impl Options {
@@ -164,6 +170,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
         bitrate: None,
         pacer_factor: None,
         allow_unsafe_kernel: false,
+        audio: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -184,6 +191,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
             }
             "--forget-screen" => options.forget_screen = true,
             "--allow-unsafe-kernel" => options.allow_unsafe_kernel = true,
+            "--audio" => options.audio = true,
             "--rate-control" => {
                 options.rate_mode = Some(match args.next().as_deref() {
                     Some("cqp") => RateMode::Cqp,
@@ -218,6 +226,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
     }
     if options.forget_screen && options.source != SourceKind::Screen {
         return Err("--forget-screen only applies to --source screen".to_owned());
+    }
+    if options.audio && options.source != SourceKind::File {
+        return Err(
+            "--audio is only a test tone so far: it only applies to --source file".to_owned(),
+        );
     }
     if options.source == SourceKind::File {
         for (given, name) in [
@@ -330,6 +343,18 @@ async fn start_source(
     }
 }
 
+/// Starts the sound of `--audio`: a test tone, on the clock of the video's frames.
+#[cfg(feature = "audio")]
+fn start_audio(video: &FrameSource) -> Result<AudioSource, String> {
+    println!("audio: a test tone, 440 Hz on the left and 1000 Hz on the right");
+    audio::start_test_tone(video.clock())
+}
+
+#[cfg(not(feature = "audio"))]
+fn start_audio(_video: &FrameSource) -> Result<AudioSource, String> {
+    Err("this build has no audio; rebuild with --features audio".to_owned())
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     // First: from here on SIGINT and SIGTERM stop the program in order, whatever its phase
@@ -386,8 +411,16 @@ async fn main() -> ExitCode {
         }
     };
 
+    let audio = match options.audio.then(|| start_audio(&source)).transpose() {
+        Ok(audio) => audio,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+
     let code = tokio::select! {
-        code = serve(&server, &room_secret, &source, &mut running) => code,
+        code = serve(&server, &room_secret, &source, audio.as_ref(), &mut running) => code,
         name = stop.recv() => {
             println!("stopping ({name})");
             ExitCode::SUCCESS
@@ -408,6 +441,7 @@ async fn serve(
     server: &ServerAddr,
     room_secret: &Secret,
     source: &FrameSource,
+    audio: Option<&AudioSource>,
     running: &mut Running,
 ) -> ExitCode {
     let panel: SharedPanel = Arc::new(Mutex::new(Panel {
@@ -594,8 +628,15 @@ async fn serve(
         if let Some(viewer_id) = joined {
             // Before the session subscribes, while the encoder may still be idle
             source.viewer_joining();
-            let Some(offer_json) =
-                start_session(viewer_id, &mut sessions, source, &turn_servers, &events).await
+            let Some(offer_json) = start_session(
+                viewer_id,
+                &mut sessions,
+                source,
+                audio,
+                &turn_servers,
+                &events,
+            )
+            .await
             else {
                 continue;
             };
@@ -988,10 +1029,17 @@ async fn start_session(
     viewer_id: ViewerId,
     sessions: &mut HashMap<ViewerId, Session>,
     source: &FrameSource,
+    audio: Option<&AudioSource>,
     turn_servers: &[common::IceServer],
     events: &SessionEvents,
 ) -> Option<String> {
-    let offer = make_offer(source.clone(), turn_servers, viewer_id, events.clone());
+    let offer = make_offer(
+        source.clone(),
+        audio.cloned(),
+        turn_servers,
+        viewer_id,
+        events.clone(),
+    );
     let (sdp, session) = match offer.await {
         Ok(pair) => pair,
         // Not printed: WebRTC errors can quote the SDP
@@ -1033,6 +1081,7 @@ mod tests {
             bitrate: None,
             pacer_factor: None,
             allow_unsafe_kernel: false,
+            audio: false,
         }
     }
 
@@ -1057,6 +1106,29 @@ mod tests {
             file.contains("only applies to the encoding sources"),
             "{file}"
         );
+    }
+
+    #[test]
+    fn test_audio_is_off_by_default_and_only_for_the_file_source() {
+        assert!(!parse(&["127.0.0.1:3000"]).expect("valid").audio);
+        for args in [
+            &["127.0.0.1:3000", "--audio"][..],
+            &["127.0.0.1:3000", "--audio", "--source", "file"],
+        ] {
+            assert!(parse(args).expect("valid").audio);
+        }
+        for source in ["screen", "vaapi-test"] {
+            let refused = parse(&["127.0.0.1:3000", "--source", source, "--audio"]).unwrap_err();
+            assert!(refused.contains("test tone"), "{refused}");
+        }
+    }
+
+    #[cfg(not(feature = "audio"))]
+    #[test]
+    fn test_audio_needs_the_feature() {
+        let (frames, _) = broadcast::channel(1);
+        let video = FrameSource::new(frames, None, TEST_VIDEO_H264_LEVEL);
+        assert!(start_audio(&video).is_err_and(|e| e.contains("--features audio")));
     }
 
     #[test]

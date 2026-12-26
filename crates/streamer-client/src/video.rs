@@ -459,11 +459,12 @@ pub fn check_encode_kernel(allow_unsafe_kernel: bool) -> Result<(), String> {
 
 pub const TEST_VIDEO_PATH: &str = "test-assets/test.h264";
 const H26X_FRAME_DURATION: Duration = Duration::from_millis(33);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Once the connection is up, subscribes this session to the shared frame source, asks it for a
-/// keyframe and sends the frames to its track, starting at the next keyframe. Gives up if it
-/// does not connect within `CONNECT_TIMEOUT`.
+/// keyframe and sends the frames to its track, starting at the next keyframe. Waits for as long as
+/// the session is there: a phone waking up takes many seconds to connect, and giving up here would
+/// leave it connected without a picture. One that never connects ends with its session (ICE's
+/// Failed, or the viewer left).
 pub fn start_session_video(
     track: Arc<TrackLocalStaticRTP>,
     mut stamper: RtpStamper,
@@ -474,8 +475,8 @@ pub fn start_session_video(
     link: crate::feedback::SharedLink,
 ) {
     tokio::spawn(async move {
-        match tokio::time::timeout(CONNECT_TIMEOUT, connected_rx.recv()).await {
-            Ok(Some(())) => {
+        match connected_rx.recv().await {
+            Some(()) => {
                 // Subscribe only now, so no frames pile up while ICE is negotiating
                 let frames_rx = source.subscribe();
                 crate::feedback::update(&link, |c| {
@@ -582,12 +583,11 @@ pub fn start_session_video(
                     write,
                 )
                 .await;
-                if let Some(line) = end_message(&result) {
+                if let Some(line) = end_message("video", &result) {
                     println!("{line}");
                 }
             }
-            Ok(None) => println!("Connection closed before it was established"),
-            Err(_) => println!("Connection timed out while waiting to connect"),
+            None => println!("Connection closed before it was established"),
         }
     });
 }
@@ -625,7 +625,7 @@ pub type Closing = Arc<std::sync::atomic::AtomicBool>;
 
 /// Why a session's sink stopped.
 #[derive(Debug, PartialEq, Eq)]
-enum SinkError {
+pub enum SinkError {
     /// The session was closing: the viewer left
     Closed,
     /// Anything else, as the kind of failure only: webrtc's error text for a write to a
@@ -634,7 +634,7 @@ enum SinkError {
 }
 
 /// The sink error for a failed RTP write: expected when the session is closing.
-fn write_error(closing: &std::sync::atomic::AtomicBool, e: &webrtc::error::Error) -> SinkError {
+pub fn write_error(closing: &std::sync::atomic::AtomicBool, e: &webrtc::error::Error) -> SinkError {
     if closing.load(std::sync::atomic::Ordering::Relaxed) {
         SinkError::Closed
     } else {
@@ -658,13 +658,13 @@ fn write_error_kind(e: &webrtc::error::Error) -> String {
     }
 }
 
-/// The line to print when a session's video ends with `result`: one informative line when the
-/// viewer left, the kind of failure otherwise, nothing on a clean end.
-fn end_message(result: &Result<(), SinkError>) -> Option<String> {
+/// The line to print when a session's `media` (its video or audio) ends with `result`: one
+/// informative line when the viewer left, the kind of failure otherwise, nothing on a clean end.
+pub fn end_message(media: &str, result: &Result<(), SinkError>) -> Option<String> {
     match result {
         Ok(()) => None,
-        Err(SinkError::Closed) => Some("video: viewer left".to_owned()),
-        Err(SinkError::Failed(kind)) => Some(format!("Error sending video: {kind}")),
+        Err(SinkError::Closed) => Some(format!("{media}: viewer left")),
+        Err(SinkError::Failed(kind)) => Some(format!("Error sending {media}: {kind}")),
     }
 }
 
@@ -1540,7 +1540,10 @@ mod tests {
         let (result, writes) = send_until_failure(true, driver_stopped()).await;
         assert_eq!(result, Err(SinkError::Closed));
         assert_eq!(writes, 3, "the loop ends at the failed write");
-        assert_eq!(end_message(&result).as_deref(), Some("video: viewer left"));
+        assert_eq!(
+            end_message("video", &result).as_deref(),
+            Some("video: viewer left")
+        );
         // A closed track fails the same way
         let unbound = webrtc::error::Error::Other("track is not binding yet".to_owned());
         assert_eq!(
@@ -1553,7 +1556,7 @@ mod tests {
     async fn test_a_write_error_while_open_is_reported_without_its_text() {
         let (result, writes) = send_until_failure(false, driver_stopped()).await;
         assert_eq!(writes, 3, "the loop still ends at the first error");
-        let line = end_message(&result).unwrap();
+        let line = end_message("video", &result).unwrap();
         assert_eq!(
             line,
             "Error sending video: RTP write: connection driver stopped"
@@ -1562,10 +1565,10 @@ mod tests {
 
         let (result, _) = send_until_failure(false, webrtc::error::Error::ErrBindFailed).await;
         assert_eq!(
-            end_message(&result).as_deref(),
+            end_message("video", &result).as_deref(),
             Some("Error sending video: RTP write: webrtc error ErrBindFailed")
         );
-        assert_eq!(end_message(&Ok(())), None);
+        assert_eq!(end_message("video", &Ok(())), None);
     }
 
     #[tokio::test]
