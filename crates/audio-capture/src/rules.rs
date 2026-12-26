@@ -116,6 +116,10 @@ const MIXERS: &[&str] = &[
     "pwloopback",
 ];
 
+/// Wine's loaders, Proton's too, as [`folded`] names: the binary of every program run in it. What
+/// tells one from the other is the name, the `.exe`'s.
+const WINE_LOADERS: &[&str] = &["wine", "wine64", "winepreloader", "wine64preloader"];
+
 /// Lower case, letters and digits only.
 fn folded(name: &str) -> String {
     name.chars()
@@ -186,8 +190,13 @@ impl Identity {
         // A browser's name on something else: an Electron or CEF program
         let generic_name = without_version(&name) == "electron"
             || name == "webrtcvoiceengine"
+            || WINE_LOADERS.contains(&name.as_str())
             || (has_browser_word(&self.name) && !self.is_browser());
         generic_binary || generic_name
+    }
+
+    fn runs_in_wine(&self) -> bool {
+        known(&self.binary).is_some_and(|binary| WINE_LOADERS.contains(&binary.as_str()))
     }
 
     /// Whether both are the same program, by anything that says so. Too wide rather than too
@@ -197,6 +206,17 @@ impl Identity {
             let (a, b) = (known(a), known(b));
             a.is_some() && a == b
         };
+        // Two programs in Wine share the loader, and the sandbox's names if Steam runs in one.
+        // One that gives no name of its own could be the other
+        if self.runs_in_wine() && other.runs_in_wine() {
+            let nameless = |identity: &Self| {
+                known(&identity.name).is_none_or(|name| WINE_LOADERS.contains(&name.as_str()))
+            };
+            return same(&self.name, &other.name)
+                || (self.pid.is_some() && self.pid == other.pid)
+                || nameless(self)
+                || nameless(other);
+        }
         same(&self.name, &other.name)
             || same(&self.binary, &other.binary)
             || same(&self.app_id, &other.app_id)
@@ -228,7 +248,8 @@ pub struct Allowed {
 impl Allowed {
     /// `browsers`: the browsers to capture. `microphone`: the programs to capture even while they
     /// use the microphone; it does nothing for a browser. An error, for the person streaming, if
-    /// one of them is a Discord client: it would stay out anyway, but they must know.
+    /// one of them is a Discord client (it would stay out anyway, but they must know) or Wine's
+    /// loader (it would let in everything that runs in Wine).
     pub fn new(browsers: &[String], microphone: &[String]) -> Result<Self, String> {
         let list = |names: &[String]| {
             names
@@ -243,6 +264,10 @@ impl Allowed {
                         folded if folded.is_empty() => {
                             Err(format!("{name:?} is not a program's name"))
                         }
+                        folded if WINE_LOADERS.contains(&folded.as_str()) => Err(format!(
+                            "{name:?} runs every Wine and Proton program: give the program's own \
+                             name, like \"game.exe\""
+                        )),
                         folded => Ok(folded),
                     }
                 })
@@ -320,7 +345,8 @@ mod tests {
             ("Spotify", "spotify"),
             ("SuperTuxKart", "supertuxkart"),
             ("PipeWire ALSA [game]", "game"),
-            ("Game.exe", "wine64-preloader"),
+            // As seen on this PC, 2026-12-26
+            ("deadlock.exe", "wine64-preloader"),
             ("Phone Operator", "operator"),
         ] {
             assert_eq!(alone(program(name, binary)), Verdict::Capture, "{name}");
@@ -329,7 +355,7 @@ mod tests {
 
     #[test]
     fn test_vesktop_as_seen_on_this_pc_is_out() {
-        // pw-dump, 2026-12-24: every name says vesktop, through pipewire-pulse
+        // pw-dump, 2026-12-24 and 26: every name says vesktop, through pipewire-pulse
         let vesktop = Identity {
             node_name: Some("vesktop".to_owned()),
             pid: Some(2373),
@@ -351,6 +377,8 @@ mod tests {
             program("legcord", "electron"),
             program("WebCord", "webcord"),
             program("Chromium", "Equibop"),
+            program("Discord.exe", "wine64-preloader"),
+            program("DiscordCanary.exe", "wine"),
             Identity {
                 portal_app_id: Some("com.discordapp.Discord".to_owned()),
                 ..program("Chromium", "electron")
@@ -384,6 +412,11 @@ mod tests {
             // An Electron program under its own binary: could be a client not on the list
             ("Chromium", "someclient"),
             ("Google Chrome", "someclient"),
+            // Steam's windows, as seen on this PC, 2026-12-26
+            ("Chromium", "steamwebhelper"),
+            // In Wine: only the loader's name, or a browser
+            ("wine64-preloader", "wine64-preloader"),
+            ("chrome.exe", "wine64-preloader"),
             ("WEBRTC VoiceEngine", "someclient"),
             ("Player", "WebKitWebProcess"),
             ("Player", "QtWebEngineProcess"),
@@ -520,6 +553,46 @@ mod tests {
             decide(&playback, &others, &Allowed::default()),
             Verdict::Capture
         );
+    }
+
+    #[test]
+    fn test_a_wine_program_on_the_microphone_does_not_take_another_out() {
+        let in_wine = |name: &str, pid: u32| Identity {
+            pid: Some(pid),
+            // Steam's flatpak gives it to every game
+            portal_app_id: Some("com.valvesoftware.Steam".to_owned()),
+            ..program(name, "wine64-preloader")
+        };
+        let game = playing(in_wine("deadlock.exe", 10));
+        let verdict =
+            |recording: &[Identity], names: &[&str]| decide(&game, recording, &allowed(&[], names));
+        let out = Verdict::Exclude(Reason::Microphone);
+        assert_eq!(verdict(&[in_wine("other.exe", 20)], &[]), Verdict::Capture);
+        assert_eq!(
+            verdict(&[in_wine("Discord.exe", 20)], &[]),
+            Verdict::Capture
+        );
+        // Its own, by the name or the process
+        assert_eq!(verdict(&[in_wine("Deadlock.exe", 20)], &[]), out);
+        assert_eq!(verdict(&[in_wine("other.exe", 10)], &[]), out);
+        // One that does not say which program it is may be its own
+        assert_eq!(verdict(&[in_wine("", 20)], &[]), out);
+        assert_eq!(verdict(&[in_wine("wine64-preloader", 20)], &[]), out);
+        // The option takes the game's name, and only the game's
+        let own = [in_wine("deadlock.exe", 10)];
+        assert_eq!(verdict(&own, &["deadlock.exe"]), Verdict::Capture);
+        assert_eq!(verdict(&own, &["other.exe"]), out);
+    }
+
+    #[test]
+    fn test_wines_loader_cannot_be_allowed() {
+        for name in ["wine64-preloader", "Wine-Preloader", "wine", "wine64"] {
+            let names = [name.to_owned()];
+            for result in [Allowed::new(&names, &[]), Allowed::new(&[], &names)] {
+                let e = result.expect_err(name);
+                assert!(e.contains("own name"), "{e}");
+            }
+        }
     }
 
     #[test]
