@@ -7,11 +7,15 @@ edition = "2024"
 # The capture itself: the PipeWire client. Off by default: it needs libpipewire and libclang
 # (bindgen) to build. Without it only the pure parts compile (the rules and the graph).
 capture = ["dep:pipewire", "dep:libc"]
+# The Opus encoder. Off by default: it builds libopus, whose source comes with the crate, and that
+# needs cmake and a C compiler. It is linked into the program: nothing to install to run it
+opus = ["dep:opus"]
 
 [dependencies]
 pipewire = { version = "0.10", features = ["v1_0_0"], optional = true }
 # CLOCK_MONOTONIC, the clock of the blocks' capture times
 libc = { version = "0.2", optional = true }
+opus = { version = "0.4", optional = true }
 
 # Lists what would be captured and records a few seconds to a WAV file. It connects to the
 # PipeWire of whoever runs it: container-test/run.sh runs it in a container of its own
