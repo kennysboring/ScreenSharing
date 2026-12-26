@@ -215,7 +215,7 @@ pub fn spawn(
 }
 
 /// CLOCK_MONOTONIC, the clock of `spa_meta_header.pts` (when the producer fills it).
-fn monotonic_now() -> Duration {
+pub fn monotonic_now() -> Duration {
     let mut ts = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

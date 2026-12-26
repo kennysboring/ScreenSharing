@@ -144,14 +144,18 @@ pub fn packets_asked(nack: &TransportLayerNack) -> u64 {
         .sum()
 }
 
-/// The middle 32 bits of the NTP time of `t`, the unit of a report's LSR (1/65536 s).
-pub fn ntp_middle(t: SystemTime) -> u32 {
+/// The NTP time of `t`: seconds in the high 32 bits, their fraction in the low ones.
+pub fn ntp(t: SystemTime) -> u64 {
     let since_unix = t.duration_since(UNIX_EPOCH).unwrap_or_default();
     // NTP counts from 1900: 2_208_988_800 s before the Unix epoch
     let seconds = since_unix.as_secs() + 2_208_988_800;
     let fraction = (u64::from(since_unix.subsec_nanos()) << 32) / 1_000_000_000;
-    let ntp = (seconds << 32) | fraction;
-    (ntp >> 16) as u32
+    (seconds << 32) | fraction
+}
+
+/// The middle 32 bits of the NTP time of `t`, the unit of a report's LSR (1/65536 s).
+pub fn ntp_middle(t: SystemTime) -> u32 {
+    (ntp(t) >> 16) as u32
 }
 
 /// RTT from a reception report (RFC 3550 6.4.1): now − LSR − DLSR, all in 1/65536 s. `None`
@@ -178,8 +182,8 @@ pub fn jitter(units: u32) -> Duration {
 /// Takes what the RTCP in `packets` says about the video stream, `video_ssrc`: its NACKs and its
 /// blocks of the receiver reports. What it says about any other stream of the session is left
 /// out: the rate controller, the resend interval and the backpressure follow the video alone.
-/// The sender report times are the wall clock, as webrtc-rs's sender reports use (`now` for
-/// when).
+/// The sender report times are the wall clock, as our sender reports use (see `sender_report`;
+/// `now` for when).
 pub fn record_rtcp(
     link: &SharedLink,
     video_ssrc: u32,

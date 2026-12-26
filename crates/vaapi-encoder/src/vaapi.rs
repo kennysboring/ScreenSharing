@@ -654,7 +654,7 @@ impl Encoder {
 }
 
 /// Starts a thread that encodes synthetic frames at `config.fps` and calls `publish` with each
-/// NAL and the pts of its picture (time since the source started, taken when the frame is
+/// NAL and the pts of its picture (time since `start`, taken when the frame is
 /// produced, so a frame delayed by a stall gets the time it really has).
 /// A message on `keyframe_requests` asks for an IDR, rate limited by
 /// `config.min_forced_idr_interval`. While `has_receivers` says nobody listens, nothing is
@@ -662,6 +662,7 @@ impl Encoder {
 /// Returns once the encoder is open, or with the error that prevented opening it.
 pub fn spawn_test_source(
     config: Config,
+    start: Instant,
     keyframe_requests: mpsc::Receiver<IdrReason>,
     has_receivers: impl Fn() -> bool + Send + 'static,
     mut publish: impl FnMut(Nal, Duration) + Send + 'static,
@@ -689,8 +690,7 @@ pub fn spawn_test_source(
                     .with_first_idr_exempt(),
             );
             let period = Duration::from_secs(1) / config.fps;
-            let start = Instant::now();
-            let mut next = start;
+            let mut next = Instant::now();
             // For one log line per IDR that serves requests
             let mut requests = IdrRequests::default();
             for index in 0u32.. {

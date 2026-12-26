@@ -4,15 +4,16 @@ use crate::feedback::{self, RESEND_COUNTER_SLOT, ResendCounter, SharedLink};
 use crate::handshake::{self, Handshake, Phase, SharedHandshake};
 use crate::keyframe::{FORWARDER_SLOT, KeyframeRequestForwarder};
 use crate::nack_responder::NackResponder;
+use crate::rtp::{RtpStamper, SharedRtpClock};
+use crate::sender_report::SenderReports;
 use crate::video::{self, FrameSource};
 use common::{IceServer, SignalMessage, ViewerId};
 use rtc::{
-    interceptor::{Registry, Slot},
+    interceptor::{ReceiverReportBuilder, Registry, Slot},
     media_stream::MediaStreamTrack,
     peer_connection::configuration::{
         interceptor_registry::{
-            configure_rtcp_reports, configure_simulcast_extension_headers,
-            configure_twcc_receiver_only,
+            configure_simulcast_extension_headers, configure_twcc_receiver_only,
         },
         media_engine::MIME_TYPE_H264,
     },
@@ -187,6 +188,9 @@ pub struct Session {
     pub closing: video::Closing,
     /// What the browser's RTCP and the departing packets say about this viewer's link
     pub link: SharedLink,
+    ssrc: u32,
+    /// The RTP timestamps' clock, for the sender reports
+    rtp_clock: SharedRtpClock,
 }
 
 impl Session {
@@ -204,9 +208,17 @@ impl Session {
 
                 if let Ok(payload_type) = negotiated_payload_type(&self.sender).await {
                     if let Some(rx) = self.connected_rx.take() {
+                        // Random sequence start and timestamp base, as RFC 3550 asks
+                        let stamper = RtpStamper::new(
+                            self.ssrc,
+                            payload_type,
+                            rand::random(),
+                            rand::random(),
+                        )
+                        .with_clock(Arc::clone(&self.rtp_clock));
                         video::start_session_video(
                             self.track.clone(),
-                            payload_type,
+                            stamper,
                             rx,
                             self.source.clone(),
                             Arc::clone(&self.handshake),
@@ -261,10 +273,12 @@ fn nack_disabled_for_test() -> bool {
 /// `nack` responder: generic NACK offered (`a=rtcp-fb:<pt> nack`, as configure_nack registers
 /// it) and answered by ours, in webrtc-rs's responder slot (see `nack_responder`); webrtc-rs's
 /// NACK generator is left out, as the streamer receives no media. Without, no generic NACK
-/// (PLI and FIR stay).
+/// (PLI and FIR stay). The sender reports are ours too, in the slot of webrtc-rs's (see
+/// `sender_report`).
 fn interceptors(
     media_engine: &mut MediaEngine,
     nack: Option<NackResponder>,
+    sender_reports: SenderReports,
 ) -> Result<Registry, rtc::shared::error::Error> {
     let mut registry = Registry::new();
     if let Some(responder) = nack {
@@ -279,7 +293,10 @@ fn interceptors(
     }
     configure_simulcast_extension_headers(media_engine)?;
     let registry = configure_twcc_receiver_only(registry, media_engine)?;
-    Ok(configure_rtcp_reports(registry))
+    // configure_rtcp_reports would add webrtc-rs's sender reports
+    Ok(registry
+        .with(Slot::ReceiverReport, ReceiverReportBuilder::new().build())
+        .with(Slot::SenderReport, sender_reports))
 }
 
 /// How often each session prints its retransmission counts.
@@ -394,7 +411,9 @@ async fn make_offer_with(
     // receiver reports; on the wire side, the counter of new and resent packets
     let link = SharedLink::default();
     let responder = nack.then(|| NackResponder::new(Arc::clone(&link), source.target_rate()));
-    let registry = interceptors(&mut media_engine, responder)?
+    let rtp_clock = SharedRtpClock::default();
+    let sender_reports = SenderReports::new(ssrc, source.clock(), Arc::clone(&rtp_clock));
+    let registry = interceptors(&mut media_engine, responder, sender_reports)?
         .with(
             Slot::from(FORWARDER_SLOT),
             KeyframeRequestForwarder::new(Arc::clone(&link), ssrc),
@@ -462,6 +481,8 @@ async fn make_offer_with(
         handshake,
         closing,
         link,
+        ssrc,
+        rtp_clock,
     };
     Ok((offer_sdp, session))
 }
@@ -482,8 +503,17 @@ async fn negotiated_payload_type(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rtc::rtcp::payload_feedbacks::picture_loss_indication::PictureLossIndication;
-    use std::time::Duration;
+    use rtc::{
+        interceptor::{Interceptor, Packet, StreamInfo, TaggedPacket},
+        peer_connection::configuration::interceptor_registry::configure_rtcp_reports,
+        rtcp::{
+            payload_feedbacks::picture_loss_indication::PictureLossIndication,
+            sender_report::SenderReport,
+        },
+        sansio::Protocol,
+        shared::error::Error,
+    };
+    use std::{collections::VecDeque, sync::Mutex, time::Duration};
     use tokio::sync::broadcast;
     use webrtc::media_stream::Track;
 
@@ -819,11 +849,72 @@ mod tests {
         }
     }
 
+    /// What reached the viewer: the sender reports, with when each came, and the last RTP
+    /// timestamp.
+    #[derive(Default)]
+    struct Received {
+        reports: Vec<(std::time::Instant, SenderReport)>,
+        last_rtp: u32,
+    }
+
+    /// Records it on the viewer's side, and changes nothing.
+    #[derive(Default)]
+    struct Recorder {
+        received: Arc<Mutex<Received>>,
+        read_queue: VecDeque<TaggedPacket>,
+        write_queue: VecDeque<TaggedPacket>,
+    }
+
+    impl Protocol<TaggedPacket, TaggedPacket, ()> for Recorder {
+        type Rout = TaggedPacket;
+        type Wout = TaggedPacket;
+        type Eout = ();
+        type Error = Error;
+        type Time = std::time::Instant;
+
+        fn handle_read(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+            let mut received = self.received.lock().expect("not poisoned");
+            match &msg.message.packet {
+                Packet::Rtp(packet) => received.last_rtp = packet.header.timestamp,
+                Packet::Rtcp(packets) => {
+                    let reports = packets.iter().map(|p| p.as_any().downcast_ref());
+                    let reports = reports.flatten().cloned();
+                    received.reports.extend(reports.map(|r| (msg.now, r)));
+                }
+                _ => {}
+            }
+            drop(received);
+            self.read_queue.push_back(msg);
+            Ok(())
+        }
+        fn poll_read(&mut self) -> Option<TaggedPacket> {
+            self.read_queue.pop_front()
+        }
+        fn handle_write(&mut self, msg: TaggedPacket) -> Result<(), Error> {
+            self.write_queue.push_back(msg);
+            Ok(())
+        }
+        fn poll_write(&mut self) -> Option<TaggedPacket> {
+            self.write_queue.pop_front()
+        }
+    }
+
+    impl Interceptor for Recorder {
+        fn bind_local_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_local_stream(&mut self, _info: &StreamInfo) {}
+        fn bind_remote_stream(&mut self, _info: &StreamInfo) {}
+        fn unbind_remote_stream(&mut self, _info: &StreamInfo) {}
+    }
+
+    /// How long before they are published the frames of [`connected_session`] were captured: as
+    /// if encoding and the queue took this long.
+    const CAPTURE_AGE: Duration = Duration::from_secs(2);
+
     /// A session connected to a local viewer through a [`Relay`], ICE timeouts shortened
     /// (disconnected after 1 s without traffic, failed 2 s later), fed an SPS/PPS/IDR and P
-    /// frames every 33 ms. Returns the session, the relay, the viewer's packet count, the
+    /// frames every 33 ms, each captured [`CAPTURE_AGE`] before. Returns the session, the relay, the viewer's packet count, the
     /// frames' sender (its receiver count shows whether the session's video task still
-    /// runs), the failed sessions' inbox, and the viewer's peer connection.
+    /// runs), the failed sessions' inbox, the viewer's peer connection, and what it received.
     async fn connected_session() -> (
         Session,
         Relay,
@@ -831,9 +922,12 @@ mod tests {
         broadcast::Sender<crate::video::EncodedFrame>,
         tokio::sync::mpsc::UnboundedReceiver<ViewerId>,
         Arc<dyn PeerConnection>,
+        Arc<Mutex<Received>>,
     ) {
         let (frames, _) = broadcast::channel(64);
-        let source = FrameSource::new(frames.clone(), None, crate::video::TEST_VIDEO_H264_LEVEL);
+        let start = std::time::Instant::now();
+        let source = FrameSource::new(frames.clone(), None, crate::video::TEST_VIDEO_H264_LEVEL)
+            .with_clock(Arc::new(move || CAPTURE_AGE + start.elapsed()));
         let (failed_tx, failed_rx) = tokio::sync::mpsc::unbounded_channel();
         let events = SessionEvents {
             ice: discarded_outbox(),
@@ -860,6 +954,8 @@ mod tests {
         media.register_default_codecs().expect("codecs");
         let (gathered_tx, mut gathered_rx) = channel(1);
         let packets = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let recorder = Recorder::default();
+        let received = Arc::clone(&recorder.received);
         let viewer: Arc<dyn PeerConnection> = Arc::new(
             PeerConnectionBuilder::new()
                 .with_media_engine(media)
@@ -868,7 +964,10 @@ mod tests {
                     packets: Arc::clone(&packets),
                 }))
                 .with_udp_addrs(vec!["127.0.0.1:0"])
-                .with_interceptor_registry(configure_rtcp_reports(Registry::new()))
+                .with_interceptor_registry(
+                    configure_rtcp_reports(Registry::new())
+                        .with(Slot::from(RESEND_COUNTER_SLOT), recorder),
+                )
                 .build()
                 .await
                 .expect("viewer peer"),
@@ -932,39 +1031,41 @@ mod tests {
         // Frames: a keyframe, then P frames every 33 ms
         let feed = frames.clone();
         tokio::spawn(async move {
-            let frame = |nal: u8, ms: u64| crate::video::EncodedFrame {
+            let frame = |nal: u8, pts: Duration| crate::video::EncodedFrame {
                 data: bytes::Bytes::from(vec![nal, 0x88, 0x84, 0x21]),
-                pts: std::time::Duration::from_millis(ms),
+                pts,
                 last_in_frame: nal == 5 || nal == 1,
                 published: std::time::Instant::now(),
             };
             let mut ms = 0;
+            let pts = start.elapsed();
             for nal in [0x67, 0x68, 0x65] {
-                let _ = feed.send(frame(nal, ms));
+                let _ = feed.send(frame(nal, pts));
             }
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(33)).await;
                 ms += 33;
+                let pts = start.elapsed();
                 // Every second a new keyframe, for a session that waits for one
                 if ms % 990 == 0 {
                     for nal in [0x67, 0x68, 0x65] {
-                        let _ = feed.send(frame(nal, ms));
+                        let _ = feed.send(frame(nal, pts));
                     }
                 } else {
                     // Fails while nobody is subscribed (yet, or any more): the clock goes on
-                    let _ = feed.send(frame(0x41, ms));
+                    let _ = feed.send(frame(0x41, pts));
                 }
             }
         });
-        let start = std::time::Instant::now();
+        let waiting = std::time::Instant::now();
         while packets.load(std::sync::atomic::Ordering::Relaxed) < 10 {
             assert!(
-                start.elapsed() < std::time::Duration::from_secs(10),
+                waiting.elapsed() < std::time::Duration::from_secs(10),
                 "no video reached the viewer"
             );
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        (session, relay, packets, frames, failed_rx, viewer)
+        (session, relay, packets, frames, failed_rx, viewer, received)
     }
 
     async fn wait_until(what: &str, limit: std::time::Duration, mut done: impl FnMut() -> bool) {
@@ -980,7 +1081,7 @@ mod tests {
         // The SSRC the RTCP is filtered by is the one on the wire: over a real connection the
         // viewer's reports come through, with an RTT, and so does the PLI for the stream it
         // gets, but not the one for another stream
-        let (session, _relay, _packets, _frames, _failed, _viewer) = connected_session().await;
+        let (session, _relay, _packets, _frames, _failed, _viewer, _) = connected_session().await;
         let link = Arc::clone(&session.link);
         let mut rtt = None;
         wait_until(
@@ -993,14 +1094,60 @@ mod tests {
             },
         )
         .await;
+        // Far below CAPTURE_AGE: the time since the capture is not in it
         assert!(rtt < Some(std::time::Duration::from_millis(500)), "{rtt:?}");
         assert_eq!(feedback::snapshot(&link).keyframe_requests, 1);
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn test_the_viewer_gets_one_sender_report_a_second_on_the_capture_clock() {
+        let (_session, _relay, _packets, _frames, _failed, _viewer, received) =
+            connected_session().await;
+        wait_until("five sender reports", Duration::from_secs(10), || {
+            received.lock().expect("not poisoned").reports.len() >= 5
+        })
+        .await;
+        let received = received.lock().expect("not poisoned");
+        // A second sender of them would put its own in between
+        for pair in received.reports.windows(2) {
+            let apart = pair[1].0.duration_since(pair[0].0);
+            assert!(apart > Duration::from_millis(700), "{apart:?} apart");
+            // The two clocks advance together
+            let (ntp, rtp) = (
+                (pair[1].1.ntp_time - pair[0].1.ntp_time) as f64 / 2f64.powi(32),
+                f64::from(pair[1].1.rtp_time.wrapping_sub(pair[0].1.rtp_time)) / 90_000.0,
+            );
+            assert!((ntp - rtp).abs() < 0.02, "{ntp} s and {rtp} s");
+        }
+        // At the last one, the newest picture there was had been captured CAPTURE_AGE before
+        let (at, report) = received.reports.last().expect("five");
+        let since = at.elapsed().as_secs_f64();
+        let ahead = f64::from(report.rtp_time.wrapping_sub(received.last_rtp) as i32) / 90_000.0;
+        let age = ahead + since;
+        assert!((1.8..2.5).contains(&age), "{age} s");
+    }
+
+    #[test]
+    fn test_the_sender_reports_are_ours_alone() {
+        let reports = SenderReports::new(
+            1,
+            crate::video::clock_since(std::time::Instant::now()),
+            SharedRtpClock::default(),
+        );
+        let registry = interceptors(&mut MediaEngine::default(), None, reports).expect("registry");
+        let senders: Vec<String> = registry
+            .slots()
+            .into_iter()
+            .map(|(_, name)| name)
+            .filter(|name| name.contains("SenderReport"))
+            .collect();
+        assert_eq!(senders, ["SenderReports"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn test_a_session_back_from_disconnected_is_in_use_again() {
         use std::sync::atomic::Ordering;
-        let (session, relay, packets, frames, _failed, _viewer) = connected_session().await;
+        let (session, relay, packets, frames, _failed, _viewer, _) = connected_session().await;
         // 1.5 s without traffic: Disconnected (after 1 s), not yet Failed (3 s)
         relay.cut.store(true, Ordering::Relaxed);
         wait_until(
@@ -1037,7 +1184,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn test_after_failed_the_session_reports_itself_and_its_video_task_ends_on_close() {
         use std::sync::atomic::Ordering;
-        let (session, relay, packets, frames, mut failed, _viewer) = connected_session().await;
+        let (session, relay, packets, frames, mut failed, _viewer, _) = connected_session().await;
         relay.cut.store(true, Ordering::Relaxed);
         // Failed 1 + 2 s after the last traffic: the session says so on its own
         let reported = tokio::time::timeout(std::time::Duration::from_secs(6), failed.recv())

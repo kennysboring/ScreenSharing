@@ -4,15 +4,14 @@ use crate::{
     send_pacer::{Pacing, SendStats, TokenBucket, queue_limit},
 };
 use bytes::Bytes;
-use rtc::{media::io::h26x_reader::H26xSampleReader, rtp_transceiver::PayloadType};
+use rtc::media::io::h26x_reader::H26xSampleReader;
 use std::{fs::File, io::BufReader, sync::Arc, time::Duration};
 use tokio::{
     sync::{broadcast, mpsc::Receiver},
     time::{Instant, Interval, interval},
 };
-use webrtc::media_stream::{
-    Track,
-    track_local::{TrackLocal, TrackLocalEvent, static_rtp::TrackLocalStaticRTP},
+use webrtc::media_stream::track_local::{
+    TrackLocal, TrackLocalEvent, static_rtp::TrackLocalStaticRTP,
 };
 
 #[derive(Default)]
@@ -87,6 +86,14 @@ pub fn idr_reason(reason: KeyframeReason) -> vaapi_encoder::schedule::IdrReason 
 /// test encoder, a PipeWire channel for the screen).
 pub type RequestKeyframe = Arc<dyn Fn(KeyframeReason) + Send + Sync>;
 
+/// The time now on the clock of a source's pts.
+pub type CaptureClock = Arc<dyn Fn() -> Duration + Send + Sync>;
+
+/// The clock of a source whose pts count from `start`.
+pub fn clock_since(start: std::time::Instant) -> CaptureClock {
+    Arc::new(move || start.elapsed())
+}
+
 /// How a source's encoder takes a new rate (the CBR rate or the VBR peak) while it runs, and
 /// the most it may be given (the `--bitrate`).
 #[derive(Clone)]
@@ -154,6 +161,8 @@ pub struct FrameSource {
     /// Frames the encoder skipped for the queues, in all (a source with an encoder sets it)
     skipped: Arc<std::sync::atomic::AtomicU64>,
     h264_level: u8,
+    /// For the sender reports (see `sender_report`)
+    clock: CaptureClock,
 }
 
 impl FrameSource {
@@ -187,7 +196,20 @@ impl FrameSource {
             pressure: QueuePressure::new(),
             skipped: Arc::default(),
             h264_level,
+            clock: clock_since(std::time::Instant::now()),
         }
+    }
+
+    /// The clock of the frames' pts. Without it they count from the source's creation, as the
+    /// test file's do.
+    #[cfg_attr(not(feature = "vaapi"), allow(dead_code))]
+    pub fn with_clock(mut self, clock: CaptureClock) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    pub fn clock(&self) -> CaptureClock {
+        Arc::clone(&self.clock)
     }
 
     /// Sessions pace their packets (see `send_pacer`) for a stream of `peak_bps` at `fps`, the
@@ -387,15 +409,22 @@ pub fn start_vaapi_test_source(
     let watch = frames.clone();
     let has_receivers = move || watch.receiver_count() > 0;
     // The thread runs for the life of the process; its handle is not needed
-    vaapi_encoder::vaapi::spawn_test_source(config, keyframe_rx, has_receivers, move |nal, pts| {
-        // Fails only if the last session left after the encoder checked: nothing to do
-        let _ = publish.send(EncodedFrame {
-            data: Bytes::from(nal.data),
-            pts,
-            last_in_frame: nal.last_in_frame,
-            published: std::time::Instant::now(),
-        });
-    })
+    let start = std::time::Instant::now();
+    vaapi_encoder::vaapi::spawn_test_source(
+        config,
+        start,
+        keyframe_rx,
+        has_receivers,
+        move |nal, pts| {
+            // Fails only if the last session left after the encoder checked: nothing to do
+            let _ = publish.send(EncodedFrame {
+                data: Bytes::from(nal.data),
+                pts,
+                last_in_frame: nal.last_in_frame,
+                published: std::time::Instant::now(),
+            });
+        },
+    )
     .map_err(|e| format!("VA-API source: {e}"))?;
     // The same level the encoder writes in its SPS (4.0 for 1080p30)
     let level = vaapi_encoder::bitstream::level_for(width, height, VAAPI_TEST_FPS) as u8;
@@ -403,13 +432,13 @@ pub fn start_vaapi_test_source(
         // Fails only if the encoder thread is gone: nothing to ask then
         let _ = keyframe_tx.send(idr_reason(reason));
     });
-    Ok(
-        FrameSource::with_requester(frames, Some(request), level).with_pacing(
+    Ok(FrameSource::with_requester(frames, Some(request), level)
+        .with_clock(clock_since(start))
+        .with_pacing(
             rate_control.peak_bits_per_second(),
             VAAPI_TEST_FPS,
             pacer_factor,
-        ),
-    )
+        ))
 }
 
 /// The kernel check of the sources that encode on the VCE, before anything is opened: an
@@ -437,7 +466,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// does not connect within `CONNECT_TIMEOUT`.
 pub fn start_session_video(
     track: Arc<TrackLocalStaticRTP>,
-    payload_type: PayloadType,
+    mut stamper: RtpStamper,
     mut connected_rx: Receiver<()>,
     source: FrameSource,
     handshake: crate::handshake::SharedHandshake,
@@ -485,13 +514,6 @@ pub fn start_session_video(
                 let on_lag = keyframes.clone();
                 spawn_keyframe_listener(Arc::clone(&track), keyframes);
 
-                let Some(&ssrc) = track.ssrcs().await.first() else {
-                    println!("Track has no SSRC");
-                    return;
-                };
-                // Random sequence start and timestamp base, as RFC 3550 asks
-                let mut stamper =
-                    RtpStamper::new(ssrc, payload_type, rand::random(), rand::random());
                 let mut bucket = pacing.as_ref().map(|p| TokenBucket::new(*p.borrow()));
                 // Locked only to record one NAL, never across an await
                 let stats = Arc::new(std::sync::Mutex::new(SendStats::new(

@@ -12,12 +12,35 @@
 
 use crate::video::EncodedFrame;
 use rtc::rtp::{Header, Packet, codec::h264::H264Payloader, packetizer::Payloader};
-use std::time::Duration;
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 /// Largest RTP packet, as webrtc-rs uses for its own packetizer.
 pub const RTP_MTU: usize = 1200;
 pub const RTP_HEADER_SIZE: usize = 12;
 const VIDEO_CLOCK_RATE: u128 = 90_000;
+
+/// Which RTP timestamp goes with which capture time, in one session.
+#[derive(Debug, Clone, Copy)]
+pub struct RtpClock {
+    base: u32,
+    /// The capture time that has `base`
+    first: Duration,
+}
+
+impl RtpClock {
+    /// The RTP timestamp of what is captured at `time`: 90 kHz ticks since the first frame.
+    pub fn at(&self, time: Duration) -> u32 {
+        let ticks = time.saturating_sub(self.first).as_nanos() * VIDEO_CLOCK_RATE / 1_000_000_000;
+        // 32-bit RTP timestamps wrap (after about 13 hours at 90 kHz)
+        self.base.wrapping_add(ticks as u32)
+    }
+}
+
+/// Set by the session's first frame, read by its sender reports.
+pub type SharedRtpClock = Arc<OnceLock<RtpClock>>;
 
 /// Turns a session's frames into RTP packets.
 ///
@@ -32,7 +55,7 @@ pub struct RtpStamper {
     payload_type: u8,
     next_sequence: u16,
     timestamp_base: u32,
-    first_pts: Option<Duration>,
+    clock: SharedRtpClock,
 }
 
 impl RtpStamper {
@@ -44,16 +67,22 @@ impl RtpStamper {
             payload_type,
             next_sequence: first_sequence,
             timestamp_base,
-            first_pts: None,
+            clock: SharedRtpClock::default(),
         }
+    }
+
+    /// Shares the timestamps' clock through `clock`, not set yet.
+    pub fn with_clock(mut self, clock: SharedRtpClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// RTP timestamp of a frame captured at `pts`: 90 kHz ticks since the session's first frame.
     pub fn timestamp_for(&mut self, pts: Duration) -> u32 {
-        let first = *self.first_pts.get_or_insert(pts);
-        let ticks = pts.saturating_sub(first).as_nanos() * VIDEO_CLOCK_RATE / 1_000_000_000;
-        // 32-bit RTP timestamps wrap (after about 13 hours at 90 kHz)
-        self.timestamp_base.wrapping_add(ticks as u32)
+        let base = self.timestamp_base;
+        self.clock
+            .get_or_init(|| RtpClock { base, first: pts })
+            .at(pts)
     }
 
     /// Packets of one NAL. SPS and PPS give none: the payloader keeps them and sends them in a

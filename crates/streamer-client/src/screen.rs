@@ -199,6 +199,7 @@ pub async fn start_screen_source(
     let request: RequestKeyframe =
         Arc::new(move |reason| control.request_keyframe(crate::video::idr_reason(reason)));
     let mut source = FrameSource::with_requester(frames, Some(request), level)
+        .with_clock(Arc::new(thread::monotonic_now))
         .with_backpressure(pressure, skipped)
         .with_warm_up(Arc::new(move || warm.warm_up()))
         .with_pacing(

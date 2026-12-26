@@ -8,6 +8,7 @@ mod pressure;
 mod rtp;
 #[cfg(feature = "screen")]
 mod screen;
+mod sender_report;
 mod signaling;
 mod tls;
 mod video;
