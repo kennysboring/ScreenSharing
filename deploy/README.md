@@ -90,7 +90,7 @@ rustup target add x86_64-unknown-linux-musl
 # ring builds C code: it needs a musl C compiler (Arch: pacman -S musl; Debian: musl-tools)
 CC_x86_64_unknown_linux_musl=musl-gcc \
   cargo build --release -p signaling-server --target x86_64-unknown-linux-musl
-file target/x86_64-unknown-linux-musl/release/signaling-server   # "statically linked"
+file target/x86_64-unknown-linux-musl/release/signaling-server   # "static-pie linked"
 ```
 
 ## Certificate

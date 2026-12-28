@@ -45,8 +45,8 @@ Once `dig` shows the Elastic IP. The binary: README, "Build".
 ```sh
 dig +short SERVER_NAME @1.1.1.1
 ssh -i ~/.ssh/screensharing admin@SERVER_NAME mkdir -p screensharing
-scp -i ~/.ssh/screensharing target/release/signaling-server deploy/scripts/*.sh \
-  deploy/systemd/* admin@SERVER_NAME:screensharing/
+scp -i ~/.ssh/screensharing target/x86_64-unknown-linux-musl/release/signaling-server \
+  deploy/scripts/*.sh deploy/systemd/* admin@SERVER_NAME:screensharing/
 ssh -i ~/.ssh/screensharing admin@SERVER_NAME
 ```
 
@@ -318,3 +318,161 @@ echo "BLOCK OFF OK"
 
 Without SSH, or to stop everything: "Stop instance" in the AWS console (the Elastic IP stays
 associated, and billed). To turn coturn on again: 2.3, 2.4, 2.5, then 2.6.
+
+## Updating
+
+The signaling server first, then the streamer: an older page does not know what a newer streamer
+may send. Only the binary changes here; if `deploy/` changed too, its files go as in 1.8 and 2.1.
+
+**With nobody watching.** The restart loses the open rooms: the streamer exits, the picture stops
+for everyone, and their pages stay on "connecting...". The old link does not come back: start the
+streamer again and send the new one. coturn is not touched.
+
+### U.1 PC: build and check
+
+In the repository, with everything committed.
+
+```sh
+(
+set -euo pipefail
+[ -z "$(git status --porcelain)" ] || { echo "ERROR: uncommitted changes"; exit 1; }
+CC_x86_64_unknown_linux_musl=musl-gcc \
+  cargo build --release -p signaling-server --target x86_64-unknown-linux-musl
+cd target/x86_64-unknown-linux-musl/release
+file signaling-server | grep -E 'statically linked|static-pie linked'
+sha256sum signaling-server | tee signaling-server.sha256
+echo "BLOCK U.1 OK"
+)
+```
+
+### U.2 PC: send
+
+Under another name: nothing is replaced yet. The last command checks the copy on the server.
+
+```sh
+(
+set -euo pipefail
+D=SERVER_NAME
+[[ $D == *.* ]] || { echo "ERROR: put the domain in D="; exit 1; }
+cd target/x86_64-unknown-linux-musl/release
+ssh -i ~/.ssh/screensharing admin@$D mkdir -p screensharing/update
+scp -i ~/.ssh/screensharing signaling-server signaling-server.sha256 "admin@${D}:screensharing/update/"
+ssh -i ~/.ssh/screensharing admin@$D 'cd screensharing/update && sha256sum -c signaling-server.sha256'
+echo "BLOCK U.2 OK"
+)
+```
+
+### U.3 Server: swap and restart
+
+`ssh -i ~/.ssh/screensharing admin@SERVER_NAME`, then `sudo -i`. The version that was running stays
+in `signaling-server.previous`. If the new one does not answer, the block puts that one back by
+itself and ends with an error.
+
+```sh
+(
+set -euo pipefail
+D=SERVER_NAME
+[[ $D == *.* ]] || { echo "ERROR: put the domain in D="; exit 1; }
+BIN=/usr/local/bin/signaling-server
+OLD=/usr/local/lib/screensharing/signaling-server.previous
+cd /home/admin/screensharing/update
+sha256sum -c signaling-server.sha256
+if cmp -s signaling-server $BIN; then echo "Already installed: nothing to do"; exit 0; fi
+healthy() {
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1
+    systemctl is-active --quiet signaling-server &&
+      curl -fsS -o /dev/null --max-time 5 --resolve $D:443:127.0.0.1 https://$D/health 2>/dev/null &&
+      return 0
+  done
+  return 1
+}
+install -m 0755 $BIN $OLD
+install -m 0755 signaling-server $BIN.new
+mv -f $BIN.new $BIN
+systemctl restart signaling-server || true
+if ! healthy; then
+  journalctl -u signaling-server -n 20 --no-pager || true
+  install -m 0755 $OLD $BIN.new
+  mv -f $BIN.new $BIN
+  systemctl reset-failed signaling-server || true
+  systemctl restart signaling-server
+  if healthy; then echo "ERROR: the new version did not answer; the previous one is back"
+  else echo "ERROR: neither version answers"; fi
+  exit 1
+fi
+systemctl is-active signaling-server
+sha256sum $BIN $OLD
+echo "BLOCK U.3 OK"
+)
+```
+
+### U.4 PC: the new page is up
+
+Compares the page served with the repository's. The room in the address does not have to exist.
+
+```sh
+(
+set -euo pipefail
+D=SERVER_NAME
+[[ $D == *.* ]] || { echo "ERROR: put the domain in D="; exit 1; }
+curl -fsS -o /dev/null -w 'health %{http_code}\n' https://$D/health
+curl -fsS https://$D/room/check | cmp - crates/signaling-server/static/index.html
+echo "BLOCK U.4 OK"
+)
+```
+
+### U.5 Server: back to the previous version
+
+Only if needed, as root. It restarts the server too: the same warning.
+
+```sh
+(
+set -euo pipefail
+BIN=/usr/local/bin/signaling-server
+OLD=/usr/local/lib/screensharing/signaling-server.previous
+[ -s $OLD ]
+install -m 0755 $OLD $BIN.new
+mv -f $BIN.new $BIN
+systemctl reset-failed signaling-server || true
+systemctl restart signaling-server
+sleep 2
+systemctl is-active signaling-server
+cmp $OLD $BIN
+echo "BLOCK U.5 OK"
+)
+```
+
+### U.6 PC: the streamer
+
+Not while streaming. The backup is named after the date of the build it keeps, outside `target`,
+which `cargo clean` empties.
+
+```sh
+(
+set -euo pipefail
+B=~/.local/share/screensharing
+F=target/release/streamer-client
+mkdir -p $B
+if [ -e $F ]; then
+  K=$B/streamer-client-$(date -r $F +%Y%m%d-%H%M%S)
+  [ -e $K ] || cp -p $F $K
+  cmp $F $K
+  echo "backup: $K"
+fi
+cargo build --release -p streamer-client --features screen,audio
+ls -l $F
+echo "BLOCK U.6 OK"
+)
+```
+
+To go back, copy the backup over `target/release/streamer-client`.
+
+### U.7 PC: stream the screen with sound
+
+```sh
+SCREENSHARING_ROOM_SECRET_FILE=~/.config/screensharing/room-secret-stream \
+  target/release/streamer-client https://SERVER_NAME --source screen --audio
+```
+
+It asks for the mode (`--mode game` or `--mode watch` skips the question), then for the screen.
