@@ -457,6 +457,29 @@ mod tests {
     }
 
     #[test]
+    fn test_the_sps_shows_the_size_sent() {
+        use cros_codecs::codec::h264::parser::{Nalu, Parser};
+        // 720p is whole macroblocks high; the others are cropped, 1280x536 and 1366 wide too
+        for (width, height) in [
+            (1280, 720),
+            (1152, 720),
+            (1280, 536),
+            (720, 1280),
+            (1366, 768),
+        ] {
+            let (sps, _) = build_headers(width, height, Level::L4, Vui::default()).unwrap();
+            let bytes = sps_bytes(&sps).unwrap();
+            let nalu = Nalu::next(&mut std::io::Cursor::new(&bytes[..])).unwrap();
+            let parsed = Rc::clone(Parser::default().parse_sps(&nalu).unwrap());
+            assert_eq!(parsed.width(), width.next_multiple_of(16));
+            assert_eq!(parsed.height(), height.next_multiple_of(16));
+            let shown = parsed.visible_rectangle();
+            assert_eq!((shown.min.x, shown.min.y), (0, 0));
+            assert_eq!((shown.max.x, shown.max.y), (width, height));
+        }
+    }
+
+    #[test]
     fn test_level_for() {
         assert_eq!(level_for(1920, 1080, 30) as u8, Level::L4 as u8);
         assert_eq!(level_for(1920, 1080, 60) as u8, Level::L4_2 as u8);

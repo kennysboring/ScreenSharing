@@ -1,6 +1,7 @@
 //! Capture frames into the encoder: an XRGB8888 DMA-BUF imported as a VA surface (DRM PRIME 2)
 //! and the VideoProc (VPP) converting it to NV12 BT.709 limited range, straight into
-//! [`crate::vaapi::Encoder::input_surface`] with no CPU copy. As validated in spikes/encoder
+//! [`crate::vaapi::Encoder::input_surface`] with no CPU copy, made smaller in the same pass when
+//! that surface is smaller. As validated in spikes/encoder
 //! (`--vpp-only`, `--encode-vpp`) on radeonsi. The VPP runs on the GPU's graphics/compute
 //! queues, not on the VCE.
 
@@ -127,11 +128,19 @@ pub fn import(display: &Rc<Display>, buffer: DmaBufXrgb) -> Result<Surface<DmaBu
 
 /// The VideoProc pipeline converting RGB to NV12 BT.709 limited range.
 ///
-/// Input and output must have the same size: the whole input maps onto the whole output.
+/// The whole input maps onto the whole output, so a smaller output is a scaled picture: without
+/// regions, Mesa takes each surface's own size (`vlVaRegionDefault`, `postproc.c`, 26.3.1).
 /// Explicit regions do not work through cros-libva (rev 59384456ac): its Buffer keeps only the
 /// VA id and drops the parameter struct, so the region pointers inside
 /// VAProcPipelineParameterBuffer dangle when Mesa reads them at vaRenderPicture, and the output
 /// comes out empty with no error.
+///
+/// The scaling filter is bilinear, the only one there is on this GPU: Mesa's compositor samples
+/// with a linear sampler whatever `filter_flags` says (`vl_compositor.c`; the flags only reach
+/// the VPE of newer chips). One sample for each luma pixel blends the 2x2 pixels around it, so
+/// down to half the size every captured pixel counts (1080 to 720 rows is 1.5 to 1, 1440 to 720
+/// is an exact 2x2 average). Beyond that (2160 to 720 rows, 3 to 1) some are left out and thin
+/// lines can shimmer.
 pub struct Vpp {
     _config: Config,
     context: Rc<Context>,
@@ -163,19 +172,16 @@ impl Vpp {
         })
     }
 
-    /// Converts `input` (XRGB8888) into `output` (NV12) and waits until it is written.
+    /// Converts `input` (XRGB8888) into `output` (NV12), scaled down to its size, and waits
+    /// until it is written.
     pub fn convert(
         &mut self,
         input: &Surface<DmaBufXrgb>,
         output: &Surface<()>,
     ) -> Result<(), Error> {
-        if input.size() != output.size() {
-            return Err(format!(
-                "VPP input {:?} and output {:?} differ in size (regions are not supported)",
-                input.size(),
-                output.size()
-            )
-            .into());
+        let (from, to) = (input.size(), output.size());
+        if to.0 > from.0 || to.1 > from.1 {
+            return Err(format!("VPP output {to:?} is larger than the input {from:?}").into());
         }
         let params = ProcPipelineParameterBuffer::new(
             input.id(),
@@ -188,7 +194,7 @@ impl Vpp {
             0xff00_0000,
             libva::_VAProcColorStandardType_VAProcColorStandardExplicit as u8,
             0,
-            0,
+            libva::VA_FILTER_SCALING_DEFAULT, // see the note on `Vpp`
             None,
             None,
             None,

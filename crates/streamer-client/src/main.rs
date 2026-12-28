@@ -4,6 +4,7 @@ mod captured_sound;
 mod feedback;
 mod handshake;
 mod keyframe;
+mod mode;
 mod nack_responder;
 mod panel;
 mod peer;
@@ -24,6 +25,7 @@ use common::secret::Secret;
 use common::stop::StopSignals;
 use common::{HostToServer, ServerToHost, SignalMessage, ViewerId};
 use futures_util::{SinkExt, StreamExt};
+use mode::Mode;
 use panel::{PANEL_URL, Panel, Phase, SharedPanel, apply_server_message, run_panel};
 use peer::{Session, SessionEvents, make_offer};
 use signaling::{ServerAddr, build_ws_request, connect_host, create_room, http_client};
@@ -46,7 +48,7 @@ use webrtc::peer_connection::RTCIceCandidateInit;
 const FRAME_CHANNEL_CAPACITY: usize = 30;
 
 const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port> \
-                     [--source file|vaapi-test|screen] \
+                     [--source file|vaapi-test|screen] [--mode game|watch] \
                      [--gop-seconds N] [--forget-screen] [--rate-control cqp|cbr|vbr] \
                      [--bitrate N[k|M]] [--pacer-factor F] [--allow-unsafe-kernel] \
                      [--audio [--audio-allow BROWSER]... [--audio-allow-mic PROGRAM]...]";
@@ -116,6 +118,8 @@ enum SourceKind {
 struct Options {
     addr: String,
     source: SourceKind,
+    /// How large the screen is sent (asked on the terminal without it, see `mode`)
+    mode: Option<Mode>,
     /// Periodic IDR interval of the VA-API sources (default per source)
     gop_seconds: Option<u32>,
     /// Ask the portal for the screen again instead of restoring the stored choice
@@ -170,6 +174,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
     let mut options = Options {
         addr,
         source: SourceKind::File,
+        mode: None,
         gop_seconds: None,
         forget_screen: false,
         rate_mode: None,
@@ -189,6 +194,11 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
                     Some("screen") => SourceKind::Screen,
                     other => return Err(format!("unknown source {other:?}\n{USAGE}")),
                 }
+            }
+            "--mode" => {
+                let mode = args.next().as_deref().and_then(Mode::from_option);
+                options.mode =
+                    Some(mode.ok_or_else(|| format!("--mode needs game or watch\n{USAGE}"))?);
             }
             "--gop-seconds" => {
                 let seconds = args
@@ -245,6 +255,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
     }
     if options.forget_screen && options.source != SourceKind::Screen {
         return Err("--forget-screen only applies to --source screen".to_owned());
+    }
+    if options.mode.is_some() && options.source != SourceKind::Screen {
+        return Err("--mode only applies to --source screen".to_owned());
     }
     if options.audio && options.source == SourceKind::VaapiTest {
         return Err("--audio only applies to --source file (a test tone) and screen".to_owned());
@@ -342,9 +355,15 @@ async fn start_source(
         }
         #[cfg(feature = "screen")]
         SourceKind::Screen => {
+            // Before the portal's dialog
+            let mode = match options.mode {
+                Some(mode) => mode,
+                None => mode::ask().await?,
+            };
             let gop = options.gop_seconds.unwrap_or(screen::SCREEN_GOP_SECONDS);
             let (source, capture) = screen::start_screen_source(
                 frames,
+                mode,
                 gop,
                 options.forget_screen,
                 options.rate_control(),
@@ -442,7 +461,8 @@ async fn main() -> ExitCode {
     // portal dialog) stops the program before a room is created. No session listens yet, so
     // the first receiver is dropped: sessions subscribe later.
     let (frames_tx, _) = broadcast::channel(FRAME_CHANNEL_CAPACITY);
-    // A signal here abandons the start (a portal dialog may wait for the user indefinitely).
+    // A signal here abandons the start (the mode's menu and the portal's dialog may wait for the
+    // user indefinitely).
     // Nothing is encoded yet; the process exits and the portal ends its session with the
     // process's D-Bus connection.
     let started = tokio::select! {
@@ -1123,6 +1143,7 @@ mod tests {
         Options {
             addr: "127.0.0.1:3000".to_owned(),
             source,
+            mode: None,
             gop_seconds: None,
             forget_screen: false,
             rate_mode: None,
@@ -1156,6 +1177,41 @@ mod tests {
             file.contains("only applies to the encoding sources"),
             "{file}"
         );
+    }
+
+    #[test]
+    fn test_mode_is_for_the_screen_and_one_of_two() {
+        let screen =
+            |more: &[&str]| parse(&[&["127.0.0.1:3000", "--source", "screen"][..], more].concat());
+        assert_eq!(screen(&[]).expect("asked later").mode, None);
+        for (name, mode) in [("game", Mode::Game), ("watch", Mode::Watch)] {
+            assert_eq!(screen(&["--mode", name]).expect("valid").mode, Some(mode));
+        }
+        for wrong in [&["--mode"][..], &["--mode", "1"], &["--mode", "--audio"]] {
+            let refused = screen(wrong).unwrap_err();
+            assert!(refused.contains("--mode needs game or watch"), "{refused}");
+        }
+        for source in ["file", "vaapi-test"] {
+            let args = ["127.0.0.1:3000", "--mode", "game", "--source", source];
+            let refused = parse(&args).unwrap_err();
+            assert!(refused.contains("only applies to --source screen"));
+        }
+    }
+
+    /// 4 Mbit/s without `--bitrate`, and up to 20 with it, whatever the mode.
+    #[cfg(feature = "vaapi")]
+    #[test]
+    fn test_the_mode_does_not_change_the_bitrate() {
+        for mode in ["game", "watch"] {
+            let peak = |more: &[&str]| {
+                let args = ["127.0.0.1:3000", "--source", "screen", "--mode", mode];
+                let options = parse(&[&args[..], more].concat()).expect("valid");
+                options.rate_control().peak_bits_per_second()
+            };
+            assert_eq!(peak(&[]), Some(4_000_000));
+            assert_eq!(peak(&["--bitrate", "8M"]), Some(8_000_000));
+            assert_eq!(peak(&["--bitrate", "20M"]), Some(20_000_000));
+        }
     }
 
     #[test]

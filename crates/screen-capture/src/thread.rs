@@ -1,6 +1,7 @@
 //! The capture thread: owns the PipeWire loop and every VA object (they are `Rc`, not `Send`),
 //! negotiates a BGRx DMA-BUF LINEAR stream from the portal's node, imports each PipeWire buffer
-//! once (see [`SurfaceCache`]) and converts every frame with the VPP into the "last frame".
+//! once (see [`SurfaceCache`]) and converts every frame with the VPP into the "last frame",
+//! scaled down there to [`EncodeOptions::bounds`].
 //!
 //! With [`EncodeOptions`] the last frame is the encoder's input surface, and a [`FramePacer`]
 //! decides when to encode it (new frame under a max-fps cap, requested IDR, 1 s keepalive, idle
@@ -51,6 +52,7 @@ use vaapi_encoder::{
     libva::{self, Display, Image, Surface, UsageHint, VAImageFormat},
     pacer::{FramePacer, KEEPALIVE, Reason},
     rate::RateControl,
+    scale::Bounds,
     schedule::{IdrReason, IdrRequests, IdrScheduler},
     vaapi::{Config as EncoderConfig, Encoder},
     vpp::{self, DRM_FORMAT_MOD_LINEAR, DmaBufLayout, DmaBufXrgb, Vpp},
@@ -117,6 +119,8 @@ impl CaptureControl {
 
 /// Encoding the captured frames (3c).
 pub struct EncodeOptions {
+    /// The largest picture to send: a larger capture is scaled down to it. `None`: as captured
+    pub bounds: Option<Bounds>,
     /// Cap on encoded frames per second (30 for the screen source); also the level's rate
     pub max_fps: u32,
     pub gop_frames: u32,
@@ -138,8 +142,15 @@ pub struct EncodeOptions {
     pub skipped_total: Option<std::sync::Arc<std::sync::atomic::AtomicU64>>,
 }
 
-/// Called once with the negotiated picture size, when the capture is ready.
-pub type OnFormat = Box<dyn FnOnce(u32, u32) + Send>;
+/// The sizes of the picture, width and height: they differ when it is scaled down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sizes {
+    pub captured: (u32, u32),
+    pub sent: (u32, u32),
+}
+
+/// Called once with the negotiated sizes, when the capture is ready.
+pub type OnFormat = Box<dyn FnOnce(Sizes) + Send>;
 
 pub struct CaptureOptions {
     /// How often to print a statistics line
@@ -247,6 +258,9 @@ impl Target {
 
 /// The negotiated picture: its VPP and where the last frame lives.
 struct Picture {
+    /// As captured: the size of the DMA-BUFs and of their damage
+    captured: (u32, u32),
+    /// Of the last frame, which is what is sent
     width: u32,
     height: u32,
     vpp: Vpp,
@@ -710,17 +724,20 @@ fn import(
 impl State {
     /// A (new) format was negotiated: new VPP and last frame (the encoder's input surface when
     /// encoding, on the encoder's display), and a new pacer. Every imported surface belongs to
-    /// the old buffers. Whether anything changed.
-    fn configure(&mut self, width: u32, height: u32) -> Result<bool, String> {
+    /// the old buffers. The sizes, or `None` if nothing changed.
+    fn configure(&mut self, captured: (u32, u32)) -> Result<Option<Sizes>, String> {
         if self
             .picture
             .as_ref()
-            .is_some_and(|p| (p.width, p.height) == (width, height))
+            .is_some_and(|p| p.captured == captured)
         {
             // The same format again (PipeWire repeats it after fixation): keep everything;
             // buffers that change come through remove_buffer, or with a new layout
-            return Ok(false);
+            return Ok(None);
         }
+        let bounds = self.encoding.as_ref().and_then(|e| e.options.bounds);
+        let sent = bounds.map_or(captured, |b| b.fit(captured.0, captured.1));
+        let (width, height) = sent;
         self.cache.clear();
         self.picture = None;
         let target = match &mut self.encoding {
@@ -762,12 +779,13 @@ impl State {
         };
         let vpp = Vpp::new(&self.display, width, height).map_err(|e| e.to_string())?;
         self.picture = Some(Picture {
+            captured,
             width,
             height,
             vpp,
             target,
         });
-        Ok(true)
+        Ok(Some(Sizes { captured, sent }))
     }
 
     /// Imports (or reuses) the buffer's surface and converts it into the last frame.
@@ -788,6 +806,7 @@ impl State {
         let Some(picture) = picture else {
             return Ok(None); // no format yet
         };
+        let (width, height) = picture.captured;
         let (fd, stride, offset, maxsize, empty, regions, header_pts) =
             match unsafe { read_buffer(buffer) }? {
                 Incoming::Corrupted => {
@@ -804,7 +823,7 @@ impl State {
                     header_pts,
                 } => (fd, stride, offset, maxsize, empty, regions, header_pts),
             };
-        let damage = damage::classify(regions.as_deref(), picture.width, picture.height);
+        let damage = damage::classify(regions.as_deref(), width, height);
         stats.empty += u64::from(empty);
         stats.window_damage.add(damage);
         stats.total_damage.add(damage);
@@ -817,11 +836,11 @@ impl State {
         let size = if maxsize > 0 {
             maxsize
         } else {
-            offset.saturating_add(stride.saturating_mul(picture.height))
+            offset.saturating_add(stride.saturating_mul(height))
         };
         let layout = DmaBufLayout {
-            width: picture.width,
-            height: picture.height,
+            width,
+            height,
             stride,
             offset,
             size,
@@ -1609,12 +1628,18 @@ fn negotiate(state: &mut State, param: &Pod) -> Result<Vec<Vec<u8>>, String> {
             "negotiated size {width}x{height}; NV12 needs even sides"
         ));
     }
-    if state.configure(width, height)? {
+    if let Some(sizes) = state.configure((width, height))? {
         let rate = info.framerate();
+        let (w, h) = sizes.sent;
         eprintln!(
-            "capture: negotiated {width}x{height} BGRx DMA-BUF LINEAR, framerate {}/{}{}",
+            "capture: negotiated {width}x{height} BGRx DMA-BUF LINEAR, framerate {}/{}{}{}",
             rate.num,
             rate.denom,
+            if sizes.sent == sizes.captured {
+                String::new()
+            } else {
+                format!(", scaled to {w}x{h}")
+            },
             if state.encoding.is_some() {
                 ", encoder open"
             } else {
@@ -1622,7 +1647,7 @@ fn negotiate(state: &mut State, param: &Pod) -> Result<Vec<Vec<u8>>, String> {
             }
         );
         if let Some(on_format) = state.on_format.take() {
-            on_format(width, height);
+            on_format(sizes);
         }
     }
     let mut params = vec![params::buffers_param()];

@@ -695,6 +695,7 @@ async fn run() -> Result<(), String> {
     let encode = output.as_ref().map(|output| {
         let sink = Arc::clone(output);
         EncodeOptions {
+            bounds: None,
             max_fps: MAX_FPS,
             gop_frames: GOP_FRAMES,
             min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,

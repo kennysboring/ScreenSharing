@@ -1,6 +1,6 @@
 //! `--source screen` (feature `screen`): the screen through the ScreenCast portal, captured and
 //! encoded on a dedicated thread (crates/screen-capture), with the same structure as the VA-API
-//! test source:
+//! test source, and scaled down to what the [`Mode`] sends:
 //! - the capture thread publishes each NAL on the shared broadcast;
 //! - it idles while no session is subscribed (`receiver_count() == 0`);
 //! - IDRs on request (subscribe, PLI/FIR) go through its PipeWire channel, at most one per second.
@@ -8,12 +8,13 @@
 //! If the share ends outside the app (KDE's indicator, the portal), [`ScreenCapture::ended`]
 //! resolves with an error and the program exits with it.
 
+use crate::mode::Mode;
 use crate::video::{EncodedFrame, FrameSource, RequestKeyframe, gop_frames};
 use bytes::Bytes;
 use screen_capture::{
     portal,
     shutdown::StopReason,
-    thread::{self, CaptureControl, CaptureOptions, EncodeOptions},
+    thread::{self, CaptureControl, CaptureOptions, EncodeOptions, Sizes},
     token::TokenStore,
 };
 use std::{sync::Arc, time::Duration};
@@ -66,9 +67,11 @@ impl ScreenCapture {
 }
 
 /// Opens the portal (dialog, or the restored choice), starts the capture thread publishing on
-/// `frames`, and waits for the negotiated size: the SDP offer announces the H.264 level for it.
+/// `frames`, and waits for the negotiated size: the SDP offer announces the H.264 level for the
+/// size sent.
 pub async fn start_screen_source(
     frames: broadcast::Sender<EncodedFrame>,
+    mode: Mode,
     gop_seconds: u32,
     forget_screen: bool,
     rate_control: vaapi_encoder::rate::RateControl,
@@ -104,10 +107,11 @@ pub async fn start_screen_source(
     let skipped = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let options = CaptureOptions {
         stats_interval: STATS_INTERVAL,
-        on_format: Some(Box::new(move |width, height| {
-            let _ = format_tx.send((width, height));
+        on_format: Some(Box::new(move |sizes| {
+            let _ = format_tx.send(sizes);
         })),
         encode: Some(EncodeOptions {
+            bounds: Some(mode.bounds()),
             max_fps: SCREEN_FPS,
             gop_frames: gop,
             min_forced_idr_interval: MIN_FORCED_IDR_INTERVAL,
@@ -171,8 +175,8 @@ pub async fn start_screen_source(
         outcome: None,
     };
 
-    let (width, height) = match tokio::time::timeout(FORMAT_TIMEOUT, format_rx).await {
-        Ok(Ok(size)) => size,
+    let sizes = match tokio::time::timeout(FORMAT_TIMEOUT, format_rx).await {
+        Ok(Ok(sizes)) => sizes,
         // The thread ended before negotiating: its outcome says why
         Ok(Err(_)) => {
             let why = capture.ended().await.err().unwrap_or_default();
@@ -186,10 +190,12 @@ pub async fn start_screen_source(
             ));
         }
     };
-    let level = level_for(width, height, SCREEN_FPS) as u8;
+    let level = level_for(sizes.sent.0, sizes.sent.1, SCREEN_FPS) as u8;
     eprintln!(
-        "screen: {width}x{height}, up to {SCREEN_FPS} fps, H.264 level {}.{}, IDR every \
+        "screen: mode {}, {}, up to {SCREEN_FPS} fps, H.264 level {}.{}, IDR every \
          {gop_seconds} s, rate control {}",
+        mode.describe(),
+        describe_sizes(sizes),
         level / 10,
         level % 10,
         describe(rate_control)
@@ -221,6 +227,12 @@ pub async fn start_screen_source(
     Ok((source, capture))
 }
 
+/// `captured 1920x1080, sending 1280x720`, for the startup line.
+fn describe_sizes(sizes: Sizes) -> String {
+    let ((from_w, from_h), (to_w, to_h)) = (sizes.captured, sizes.sent);
+    format!("captured {from_w}x{from_h}, sending {to_w}x{to_h}")
+}
+
 /// `VBR, peak 4000 kbit/s` and the like, for the startup line.
 fn describe(rate_control: vaapi_encoder::rate::RateControl) -> String {
     use vaapi_encoder::rate::{RateControl, VBR_TARGET_PERCENT};
@@ -235,5 +247,40 @@ fn describe(rate_control: vaapi_encoder::rate::RateControl) -> String {
             "VBR, peak {} kbit/s, target {VBR_TARGET_PERCENT}%",
             peak_bits_per_second / 1000
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_the_startup_line_tells_both_sizes() {
+        let sizes = Sizes {
+            captured: (1920, 1080),
+            sent: Mode::Game.bounds().fit(1920, 1080),
+        };
+        assert_eq!(
+            describe_sizes(sizes),
+            "captured 1920x1080, sending 1280x720"
+        );
+    }
+
+    /// Whatever the screen, neither mode sends more than level 4.0 allows at 30 fps: the level of
+    /// the SDP offer still holds if the capture changes size while it runs.
+    #[test]
+    fn test_both_modes_stay_at_level_4() {
+        for mode in [Mode::Game, Mode::Watch] {
+            for (w, h) in [
+                (1920, 1080),
+                (1920, 1200),
+                (3440, 1440),
+                (3840, 2160),
+                (2160, 3840),
+            ] {
+                let (w, h) = mode.bounds().fit(w, h);
+                assert_eq!(level_for(w, h, SCREEN_FPS) as u8, 40, "{mode:?} {w}x{h}");
+            }
+        }
     }
 }

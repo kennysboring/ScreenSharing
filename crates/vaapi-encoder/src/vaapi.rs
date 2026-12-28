@@ -114,7 +114,8 @@ pub struct Encoder {
     config: Config,
     _va_config: VaConfig,
     context: Rc<Context>,
-    /// [0] input, at the picture size: a capture has 1080 rows and the VPP writes it 1:1.
+    /// [0] input, at the picture size: the VPP writes the whole capture there, scaled if this is
+    /// smaller (1080 or 720 rows, say).
     /// [1] and [2] reconstructions that alternate (current and reference), at the 16-aligned
     /// coded size like the context; the SPS crops the difference.
     surfaces: Vec<Surface<()>>,

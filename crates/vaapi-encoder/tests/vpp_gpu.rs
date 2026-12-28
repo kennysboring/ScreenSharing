@@ -118,7 +118,22 @@ impl Drop for Gbm {
 #[test]
 #[ignore = "needs the GPU (VPP only, no encode): run with --features gpu-tests -- --ignored"]
 fn test_vpp_converts_a_linear_xrgb_dmabuf_to_bt709_limited_nv12() {
-    let (width, height) = (1920u32, 1080u32);
+    check_bars((1920, 1080), (1920, 1080));
+}
+
+#[test]
+#[ignore = "needs the GPU (VPP only, no encode): run with --features gpu-tests -- --ignored"]
+fn test_vpp_scales_down_in_the_same_pass() {
+    // The game mode's, one with its rows cropped by the SPS, and a screen on its side
+    check_bars((1920, 1080), (1280, 720));
+    check_bars((3440, 1440), (1280, 536));
+    check_bars((1080, 1920), (720, 1280));
+}
+
+/// Eight vertical bars captured at `captured`, converted into a surface of `sent`: each bar has to
+/// be in its place there, in its colour, down to the last rows, and as sharp as scaling allows.
+fn check_bars(captured: (u32, u32), sent: (u32, u32)) {
+    let (width, height) = captured;
     let gbm = Gbm::xrgb_linear(width, height);
     let stride = gbm.fill_bars(width, height);
     let layout = DmaBufLayout {
@@ -138,15 +153,15 @@ fn test_vpp_converts_a_linear_xrgb_dmabuf_to_bt709_limited_nv12() {
         .create_surfaces(
             libva::VA_RT_FORMAT_YUV420,
             Some(libva::VA_FOURCC_NV12),
-            width,
-            height,
+            sent.0,
+            sent.1,
             Some(UsageHint::USAGE_HINT_ENCODER | UsageHint::USAGE_HINT_VPP_WRITE),
             vec![()],
         )
         .unwrap()
         .pop()
         .unwrap();
-    let mut vpp = Vpp::new(&display, width, height).unwrap();
+    let mut vpp = Vpp::new(&display, sent.0, sent.1).unwrap();
     vpp.convert(&input, &output).unwrap();
     // A second conversion through the same import, as every captured frame will do
     vpp.convert(&input, &output).unwrap();
@@ -157,24 +172,32 @@ fn test_vpp_converts_a_linear_xrgb_dmabuf_to_bt709_limited_nv12() {
         .into_iter()
         .find(|f| f.fourcc == libva::VA_FOURCC_NV12)
         .unwrap();
-    let image = Image::create_from(&output, nv12, (width, height), (width, height)).unwrap();
+    let image = Image::create_from(&output, nv12, sent, sent).unwrap();
     let va_image = *image.image();
     let (pitches, offsets) = (va_image.pitches, va_image.offsets);
     let data: &[u8] = image.as_ref();
 
-    let bar_width = width as usize / BARS.len();
+    let bar_width = sent.0 as usize / BARS.len();
     for (k, rgb) in BARS.iter().enumerate() {
-        // Center of the bar, away from the chroma filter at the edges
-        let (col, row) = (k * bar_width + bar_width / 2, height as usize / 2);
-        let y = data[offsets[0] as usize + row * pitches[0] as usize + col];
-        let c = offsets[1] as usize + (row / 2) * pitches[1] as usize + (col / 2) * 2;
-        let measured = [y, data[c], data[c + 1]].map(f64::from);
         let expected = rgb_to_bt709_limited(*rgb);
-        for i in 0..3 {
-            assert!(
-                (measured[i] - expected[i]).abs() <= 2.0,
-                "bar {k} {rgb:?}: measured {measured:?}, expected {expected:?}"
-            );
+        // Away from the filter at the edges, across and down to them
+        for col in [
+            k * bar_width + 4,
+            k * bar_width + bar_width / 2,
+            (k + 1) * bar_width - 6,
+        ] {
+            for row in [0, sent.1 as usize / 2, sent.1 as usize - 1] {
+                let y = data[offsets[0] as usize + row * pitches[0] as usize + col];
+                let c = offsets[1] as usize + (row / 2) * pitches[1] as usize + (col / 2) * 2;
+                let measured = [y, data[c], data[c + 1]].map(f64::from);
+                for i in 0..3 {
+                    assert!(
+                        (measured[i] - expected[i]).abs() <= 2.0,
+                        "{captured:?} to {sent:?}, bar {k} {rgb:?} at {col}, {row}: measured \
+                         {measured:?}, expected {expected:?}"
+                    );
+                }
+            }
         }
     }
 }
