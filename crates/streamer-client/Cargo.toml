@@ -45,7 +45,8 @@ tower = { version = "0.5", features = ["util"] }
 vaapi = ["vaapi-encoder/vaapi"]
 # `--source screen`: the screen through the ScreenCast portal, encoded by VA-API (accepted
 # kernels only); needs libpipewire too
-screen = ["vaapi", "dep:screen-capture", "screen-capture/capture"]
-# `--audio`: a second track with sound, encoded in Opus (builds libopus: needs cmake). So far a
-# test tone beside the file source: nothing of this PC's sound is captured
+# (with `audio`, the sound of this PC's programs too)
+screen = ["vaapi", "dep:screen-capture", "screen-capture/capture", "audio-capture?/capture"]
+# `--audio`: a second track with sound, encoded in Opus (builds libopus: needs cmake): a test
+# tone beside the file source, what this PC's programs play beside the screen
 audio = ["dep:audio-capture", "audio-capture/opus"]

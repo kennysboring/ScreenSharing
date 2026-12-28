@@ -29,7 +29,7 @@ pub const FMTP: &str = "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1";
 /// Packets a session can fall behind before the oldest are thrown away: 200 ms. Late sound is
 /// not worth sending.
 #[cfg_attr(not(feature = "audio"), allow(dead_code))]
-const CHANNEL_CAPACITY: usize = 10;
+pub const CHANNEL_CAPACITY: usize = 10;
 
 /// 20 ms of sound, in Opus.
 #[derive(Debug, Clone, PartialEq)]
@@ -60,7 +60,7 @@ impl AudioSource {
         Arc::clone(&self.clock)
     }
 
-    fn subscribe(&self) -> broadcast::Receiver<AudioPacket> {
+    pub fn subscribe(&self) -> broadcast::Receiver<AudioPacket> {
         self.packets.subscribe()
     }
 }
@@ -176,6 +176,27 @@ pub fn start_session_audio(
     });
 }
 
+/// Gives the sessions the packets that are ready.
+#[cfg(feature = "audio")]
+pub fn send_packets(
+    encoder: &mut audio_capture::encoder::Encoder,
+    now: Duration,
+    packets: &broadcast::Sender<AudioPacket>,
+) -> Result<(), String> {
+    while let Some(packet) = encoder
+        .poll(now)
+        .map_err(|e| format!("Opus encoder: {e}"))?
+    {
+        // Fails while no session listens
+        let _ = packets.send(AudioPacket {
+            at: packet.at,
+            position: packet.position,
+            data: Bytes::from(packet.data),
+        });
+    }
+    Ok(())
+}
+
 /// The test tone's frequencies, left and right: none is a harmonic of the other, so what leaks
 /// from one channel to the other can be told apart.
 #[cfg(feature = "audio")]
@@ -221,22 +242,9 @@ pub fn start_test_tone(clock: CaptureClock) -> Result<AudioSource, String> {
             };
             done += count;
             encoder.push(&block, now);
-            loop {
-                match encoder.poll(now) {
-                    Ok(Some(packet)) => {
-                        // Fails while no session listens
-                        let _ = packets.send(AudioPacket {
-                            at: packet.at,
-                            position: packet.position,
-                            data: Bytes::from(packet.data),
-                        });
-                    }
-                    Ok(None) => break,
-                    Err(e) => {
-                        eprintln!("audio: stopped: Opus encoder: {e}");
-                        return;
-                    }
-                }
+            if let Err(e) = send_packets(&mut encoder, now, &packets) {
+                eprintln!("audio: stopped: {e}");
+                return;
             }
         }
     };

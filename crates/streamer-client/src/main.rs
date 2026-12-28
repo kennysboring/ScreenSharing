@@ -1,4 +1,6 @@
 mod audio;
+#[cfg(all(feature = "audio", feature = "screen"))]
+mod captured_sound;
 mod feedback;
 mod handshake;
 mod keyframe;
@@ -34,7 +36,7 @@ use std::{
 use tokio::sync::broadcast;
 use tokio_tungstenite::tungstenite::Message;
 use video::{
-    EncodedFrame, FrameSource, RateSetter, TEST_VIDEO_H264_LEVEL, TEST_VIDEO_PATH,
+    CaptureClock, EncodedFrame, FrameSource, RateSetter, TEST_VIDEO_H264_LEVEL, TEST_VIDEO_PATH,
     start_test_source,
 };
 use webrtc::peer_connection::RTCIceCandidateInit;
@@ -47,7 +49,7 @@ const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port
                      [--source file|vaapi-test|screen] \
                      [--gop-seconds N] [--forget-screen] [--rate-control cqp|cbr|vbr] \
                      [--bitrate N[k|M]] [--pacer-factor F] [--allow-unsafe-kernel] \
-                     [--audio]";
+                     [--audio [--audio-allow BROWSER]... [--audio-allow-mic PROGRAM]...]";
 
 /// Rate control of the encoding sources, before the encoder crate's type (it only builds with
 /// the `vaapi` feature).
@@ -128,9 +130,13 @@ struct Options {
     /// Encode on a kernel that is not accepted (`vaapi_encoder::kernel`), where the VCE may
     /// hang (an explicit override)
     allow_unsafe_kernel: bool,
-    /// Send sound too, on a second track. So far a test tone, and only with the file source: none
-    /// of this PC's sound is captured
+    /// Send sound too, on a second track: with the file source a test tone, with the screen what
+    /// this PC's programs play, less those `audio_capture::rules` keeps out
     audio: bool,
+    /// Browsers to capture, by name (they are out otherwise)
+    audio_allow: Vec<String>,
+    /// Programs to capture even while they use the microphone, by name (never a browser)
+    audio_allow_mic: Vec<String>,
 }
 
 impl Options {
@@ -171,6 +177,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
         pacer_factor: None,
         allow_unsafe_kernel: false,
         audio: false,
+        audio_allow: Vec::new(),
+        audio_allow_mic: Vec::new(),
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -192,6 +200,17 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
             "--forget-screen" => options.forget_screen = true,
             "--allow-unsafe-kernel" => options.allow_unsafe_kernel = true,
             "--audio" => options.audio = true,
+            "--audio-allow" | "--audio-allow-mic" => {
+                let name = args
+                    .next()
+                    .filter(|name| !name.starts_with("--"))
+                    .ok_or_else(|| format!("{arg} needs a program's name\n{USAGE}"))?;
+                if arg == "--audio-allow" {
+                    options.audio_allow.push(name);
+                } else {
+                    options.audio_allow_mic.push(name);
+                }
+            }
             "--rate-control" => {
                 options.rate_mode = Some(match args.next().as_deref() {
                     Some("cqp") => RateMode::Cqp,
@@ -227,9 +246,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
     if options.forget_screen && options.source != SourceKind::Screen {
         return Err("--forget-screen only applies to --source screen".to_owned());
     }
-    if options.audio && options.source != SourceKind::File {
+    if options.audio && options.source == SourceKind::VaapiTest {
+        return Err("--audio only applies to --source file (a test tone) and screen".to_owned());
+    }
+    if !(options.audio_allow.is_empty() && options.audio_allow_mic.is_empty())
+        && !(options.audio && options.source == SourceKind::Screen)
+    {
         return Err(
-            "--audio is only a test tone so far: it only applies to --source file".to_owned(),
+            "--audio-allow and --audio-allow-mic only apply to --source screen --audio".to_owned(),
         );
     }
     if options.source == SourceKind::File {
@@ -343,15 +367,33 @@ async fn start_source(
     }
 }
 
-/// Starts the sound of `--audio`: a test tone, on the clock of the video's frames.
+/// What starts the sound of `--audio`, on the clock of the video's frames.
+type StartAudio = Box<dyn FnOnce(CaptureClock) -> Result<AudioSource, String>>;
+
+/// Checks what `--audio` asks for before anything starts, the portal's dialog above all: an error
+/// here is the command line's, or this build's.
 #[cfg(feature = "audio")]
-fn start_audio(video: &FrameSource) -> Result<AudioSource, String> {
-    println!("audio: a test tone, 440 Hz on the left and 1000 Hz on the right");
-    audio::start_test_tone(video.clock())
+fn prepare_audio(options: &Options) -> Result<StartAudio, String> {
+    let allowed =
+        audio_capture::rules::Allowed::new(&options.audio_allow, &options.audio_allow_mic)?;
+    if options.source == SourceKind::Screen {
+        #[cfg(feature = "screen")]
+        return Ok(Box::new(|clock| {
+            println!("audio: capturing what the programs on this PC play, Discord never");
+            captured_sound::start(allowed, clock)
+        }));
+        #[cfg(not(feature = "screen"))]
+        return Err("this build has no screen capture; rebuild with --features screen".to_owned());
+    }
+    drop(allowed);
+    Ok(Box::new(|clock| {
+        println!("audio: a test tone, 440 Hz on the left and 1000 Hz on the right");
+        audio::start_test_tone(clock)
+    }))
 }
 
 #[cfg(not(feature = "audio"))]
-fn start_audio(_video: &FrameSource) -> Result<AudioSource, String> {
+fn prepare_audio(_options: &Options) -> Result<StartAudio, String> {
     Err("this build has no audio; rebuild with --features audio".to_owned())
 }
 
@@ -374,6 +416,13 @@ async fn main() -> ExitCode {
     };
     let server = match ServerAddr::parse(&options.addr) {
         Ok(server) => server,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let start_audio = match options.audio.then(|| prepare_audio(&options)).transpose() {
+        Ok(start) => start,
         Err(msg) => {
             eprintln!("{msg}");
             return ExitCode::FAILURE;
@@ -411,13 +460,12 @@ async fn main() -> ExitCode {
         }
     };
 
-    let audio = match options.audio.then(|| start_audio(&source)).transpose() {
-        Ok(audio) => audio,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::FAILURE;
-        }
-    };
+    // Without sound if it cannot start: the video does not depend on it
+    let audio = start_audio.and_then(|start| {
+        start(source.clock())
+            .inspect_err(|e| eprintln!("audio: {e}: the video goes on, without sound"))
+            .ok()
+    });
 
     let code = tokio::select! {
         code = serve(&server, &room_secret, &source, audio.as_ref(), &mut running) => code,
@@ -1082,6 +1130,8 @@ mod tests {
             pacer_factor: None,
             allow_unsafe_kernel: false,
             audio: false,
+            audio_allow: Vec::new(),
+            audio_allow_mic: Vec::new(),
         }
     }
 
@@ -1109,26 +1159,74 @@ mod tests {
     }
 
     #[test]
-    fn test_audio_is_off_by_default_and_only_for_the_file_source() {
+    fn test_audio_is_off_by_default_and_for_the_file_and_the_screen() {
         assert!(!parse(&["127.0.0.1:3000"]).expect("valid").audio);
         for args in [
             &["127.0.0.1:3000", "--audio"][..],
             &["127.0.0.1:3000", "--audio", "--source", "file"],
+            &["127.0.0.1:3000", "--audio", "--source", "screen"],
         ] {
             assert!(parse(args).expect("valid").audio);
         }
-        for source in ["screen", "vaapi-test"] {
-            let refused = parse(&["127.0.0.1:3000", "--source", source, "--audio"]).unwrap_err();
-            assert!(refused.contains("test tone"), "{refused}");
+        let refused = parse(&["127.0.0.1:3000", "--source", "vaapi-test", "--audio"]).unwrap_err();
+        assert!(refused.contains("--audio only applies"), "{refused}");
+    }
+
+    #[test]
+    fn test_programs_are_allowed_by_name_only_for_the_screens_sound() {
+        let screen = ["127.0.0.1:3000", "--source", "screen"];
+        let with = |more: &[&str]| parse(&[&screen[..], more].concat());
+        let options = with(&[
+            "--audio",
+            "--audio-allow",
+            "firefox",
+            "--audio-allow-mic",
+            "obs",
+            "--audio-allow",
+            "brave",
+        ])
+        .expect("valid");
+        assert_eq!(options.audio_allow, ["firefox", "brave"]);
+        assert_eq!(options.audio_allow_mic, ["obs"]);
+        for option in ["--audio-allow", "--audio-allow-mic"] {
+            for missing in [&["--audio", option][..], &[option, "--audio"]] {
+                let refused = with(missing).unwrap_err();
+                assert!(refused.contains("needs a program's name"), "{refused}");
+            }
+            let silent = with(&[option, "firefox"]).unwrap_err();
+            let file = parse(&["127.0.0.1:3000", "--audio", option, "firefox"]).unwrap_err();
+            for refused in [silent, file] {
+                assert!(
+                    refused.contains("only apply to --source screen"),
+                    "{refused}"
+                );
+            }
+        }
+    }
+
+    #[cfg(all(feature = "audio", feature = "screen"))]
+    #[test]
+    fn test_discord_cannot_be_allowed_and_the_refusal_comes_before_the_portal() {
+        for option in ["--audio-allow", "--audio-allow-mic"] {
+            let args = [
+                "127.0.0.1:3000",
+                "--source",
+                "screen",
+                "--audio",
+                option,
+                "Vesktop",
+            ];
+            let options = parse(&args).expect("the names are checked next");
+            let refused = prepare_audio(&options).err().expect("refused");
+            assert!(refused.contains("never captured"), "{refused}");
         }
     }
 
     #[cfg(not(feature = "audio"))]
     #[test]
     fn test_audio_needs_the_feature() {
-        let (frames, _) = broadcast::channel(1);
-        let video = FrameSource::new(frames, None, TEST_VIDEO_H264_LEVEL);
-        assert!(start_audio(&video).is_err_and(|e| e.contains("--features audio")));
+        let refused = prepare_audio(&options(SourceKind::File)).err();
+        assert!(refused.is_some_and(|e| e.contains("--features audio")));
     }
 
     #[test]
