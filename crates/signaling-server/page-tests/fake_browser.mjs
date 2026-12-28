@@ -64,6 +64,9 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
     constructor() {
       super('video');
       this.muted = true;
+      this.style = {};
+      this.videoWidth = 0;
+      this.videoHeight = 0;
     }
     async play() {
       seen.plays.push(this.muted ? 'muted' : 'sound');
@@ -79,6 +82,26 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
   // As the page's HTML has them
   elements.soundBtn.hidden = true;
   elements.muteBtn.hidden = true;
+  // The container's place in the window; `resize` changes its size, `picture` the picture's
+  const box = { left: 0, top: 0, width: 400, height: 225 };
+  elements.videoContainer.getBoundingClientRect = () => ({ ...box });
+  const observers = [];
+  class FakeResizeObserver {
+    constructor(f) {
+      this.f = f;
+    }
+    observe() {
+      observers.push(this.f);
+    }
+  }
+  const resize = (width, height) => {
+    Object.assign(box, { width, height });
+    for (const f of observers) f();
+  };
+  const picture = (width, height) => {
+    Object.assign(elements.remoteVideo, { videoWidth: width, videoHeight: height });
+    elements.remoteVideo.listeners.resize();
+  };
   const controls = new Element('div');
   const sockets = [];
   const peers = [];
@@ -168,7 +191,9 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
     window: {
       location: { hash, pathname: '/room/room-abc-123', protocol: 'https:', host: 'pc.example.ts.net:8443' },
       addEventListener: (type, f) => { events.window[type] = f; },
+      ResizeObserver: FakeResizeObserver,
     },
+    ResizeObserver: FakeResizeObserver,
     document: {
       visibilityState: 'visible',
       addEventListener: (type, f) => { events.document[type] = f; },
@@ -247,5 +272,6 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
   const turn = (servers) =>
     sockets[0].onmessage({ data: JSON.stringify({ type: 'iceServers', servers }) });
   return { seen, elements, controls, sockets, peers, offer, turn, flush, pass, events,
+    box, resize, picture,
     pending: () => timers.length };
 }

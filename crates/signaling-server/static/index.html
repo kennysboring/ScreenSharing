@@ -31,6 +31,9 @@
       align-items: center;
       justify-content: center;
       overflow: hidden;
+      /* One finger still scrolls the page; two are the page's own zoom (startZoom), not the
+         browser's, which would enlarge the buttons too */
+      touch-action: pan-x pan-y;
     }
     video {
       width: 100%;
@@ -38,6 +41,7 @@
       object-fit: contain;
       display: block;
       background-color: #000;
+      transform-origin: 0 0; /* what the zoom's arithmetic counts from */
     }
     .status-badge {
       position: absolute;
@@ -150,7 +154,9 @@
       border-radius: 6px;
       font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       white-space: pre;
-      pointer-events: none;
+      /* It takes the touches on it, so they are not gestures on the picture behind */
+      user-select: none;
+      -webkit-user-select: none;
       z-index: 10;
     }
     @media (max-width: 600px) {
@@ -341,6 +347,66 @@
       await peer.setLocalDescription(answer);
     }
     // audio-answer: end
+
+    // zoom: begin (tested by page-tests/zoom.test.mjs)
+    // The picture's zoom, { scale, x, y }: a point p of the video element, in CSS pixels from the
+    // container's corner, shows at scale * p + (x, y). `view` is what it is seen in: the size of
+    // the container, which the element fills at 1x, and the picture's `ratio` (width / height),
+    // centred there with black bars on two sides (object-fit: contain).
+    const NO_ZOOM = { scale: 1, x: 0, y: 0 };
+    const MAX_ZOOM = 4;
+
+    // The picture's size at 1x, without the bars
+    function pictureSize(view) {
+      const width = Math.min(view.width, view.height * view.ratio);
+      return { width, height: width / view.ratio };
+    }
+
+    // The nearest zoom allowed: 1x to 4x, and no bar let in at an edge the picture reaches. In a
+    // direction where it does not fill the container yet, it stays centred.
+    function limitZoom(zoom, view) {
+      const scale = Math.min(Math.max(zoom.scale, 1), MAX_ZOOM);
+      const picture = pictureSize(view);
+      const along = (offset, size, shown) => {
+        if (scale * shown <= size) return (size - scale * size) / 2;
+        const bar = scale * (size - shown) / 2;
+        return Math.min(Math.max(offset, size - bar - scale * shown), -bar);
+      };
+      return {
+        scale,
+        x: along(zoom.x, view.width, picture.width),
+        y: along(zoom.y, view.height, picture.height),
+      };
+    }
+
+    // `scale`, with what shows at the point `from` now shown at `to` (as far as the limits let)
+    function zoomTo(zoom, view, scale, from, to) {
+      const allowed = Math.min(Math.max(scale, 1), MAX_ZOOM);
+      const by = allowed / zoom.scale;
+      return limitZoom({
+        scale: allowed,
+        x: to.x - by * (from.x - zoom.x),
+        y: to.y - by * (from.y - zoom.y),
+      }, view);
+    }
+
+    // The same zoom in another view (the phone turned, fullscreen, a picture of another shape):
+    // what was in the middle of the container stays there, as far as the limits let.
+    function zoomInView(zoom, before, view) {
+      const was = pictureSize(before);
+      const is = pictureSize(view);
+      const along = (offset, sizeWas, shownWas, size, shown) => {
+        // From the middle of the picture, as a part of it
+        const middle = ((sizeWas / 2 - offset) / zoom.scale - sizeWas / 2) / shownWas;
+        return size / 2 - zoom.scale * (size / 2 + middle * shown);
+      };
+      return limitZoom({
+        scale: zoom.scale,
+        x: along(zoom.x, before.width, was.width, view.width, is.width),
+        y: along(zoom.y, before.height, was.height, view.height, is.height),
+      }, view);
+    }
+    // zoom: end
 
     // viewer-stats: begin (tested by page-tests/viewer_stats.test.mjs)
     // The #stats mode: the receiver's inbound stats every 500 ms, kept in this page only
@@ -1125,6 +1191,122 @@
         }
       }
     });
+
+    // Two fingers on the picture zoom it, one moves it while zoomed, and a double tap goes to 2x
+    // there or back to 1x. Only a transform on the video element, which stays the same one through
+    // reconnections and the sound's changes, and so does the zoom. The buttons and the stats are
+    // the container's, over the video: they stay as they are, and a touch that starts on them is
+    // not the video's (targetTouches). At 1x one finger is left to the browser, to scroll.
+    function startZoom() {
+      const TAP_MS = 300; // a longer touch is no tap, nor a later one the second of two
+      const TAP_MOVE = 10; // CSS pixels a finger may move in a tap
+      const TAPS_APART = 40; // and between the two
+      let zoom = NO_ZOOM;
+      let view = null; // none before the first picture, and no zoom either
+      let start = null; // the fingers now down, and the zoom, when their number last changed
+      let tap = null; // the touch, while it may still be a tap
+      let lastTap = null;
+      let scrolling = false; // the browser scrolls the page with the finger that is down
+
+      function show(next) {
+        zoom = next;
+        const zoomed = zoom.scale > 1;
+        video.style.transform = zoomed
+          ? `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})` : '';
+        // The browser reads it when a touch starts: with zoom, no finger scrolls the page
+        video.style.touchAction = zoomed ? 'none' : '';
+      }
+
+      // The container or the picture has another size. Between connections there is no picture:
+      // the last one's shape stands.
+      function measure() {
+        const ratio = video.videoWidth > 0 && video.videoHeight > 0
+          ? video.videoWidth / video.videoHeight : view && view.ratio;
+        const { width, height } = videoContainer.getBoundingClientRect();
+        if (!ratio || !width || !height) return;
+        const before = view;
+        view = { width, height, ratio };
+        start = null; // fingers still down go on from here
+        if (before && zoom.scale > 1) show(zoomInView(zoom, before, view));
+      }
+
+      // The point between the fingers (two at most), from the container's corner, and how far
+      // apart they are
+      function fingers(touches) {
+        const corner = videoContainer.getBoundingClientRect();
+        const a = touches[0];
+        const b = touches.length > 1 ? touches[1] : a;
+        return {
+          count: Math.min(touches.length, 2),
+          x: (a.clientX + b.clientX) / 2 - corner.left,
+          y: (a.clientY + b.clientY) / 2 - corner.top,
+          spread: Math.max(Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY), 1),
+        };
+      }
+
+      function begin(touches) {
+        start = touches.length > 0 ? { ...fingers(touches), zoom } : null;
+      }
+
+      video.addEventListener('touchstart', (event) => {
+        if (!view) return;
+        const touches = event.targetTouches;
+        begin(touches);
+        tap = touches.length === 1 ? { x: start.x, y: start.y, at: event.timeStamp } : null;
+        if (touches.length === 1) {
+          scrolling = false;
+          return;
+        }
+        if (event.cancelable) event.preventDefault();
+        // Chromium then tells late where the first finger is: the next move has both right
+        if (scrolling) start = null;
+      }, { passive: false });
+
+      video.addEventListener('touchmove', (event) => {
+        if (!view) return;
+        const touches = event.targetTouches;
+        const now = fingers(touches);
+        if (!event.cancelable) scrolling = true;
+        if (tap && Math.hypot(now.x - tap.x, now.y - tap.y) > TAP_MOVE) tap = null;
+        if (now.count === 1 && zoom.scale === 1) return;
+        if (event.cancelable) event.preventDefault();
+        if (!start || start.count !== now.count) begin(touches);
+        // From where the fingers started, so that what was between them comes back there after a
+        // limit held it
+        show(zoomTo(start.zoom, view, start.zoom.scale * (now.spread / start.spread), start, now));
+        // One finger past an edge moves the picture again as soon as it turns back
+        if (now.count === 1) begin(touches);
+      }, { passive: false });
+
+      video.addEventListener('touchend', (event) => {
+        if (!view) return;
+        begin(event.targetTouches);
+        if (event.targetTouches.length > 0) return;
+        if (zoom.scale < 1.05) show(NO_ZOOM);
+        const ended = tap && event.timeStamp - tap.at <= TAP_MS ? tap : null;
+        tap = null;
+        const second = ended && lastTap && ended.at - lastTap.end <= TAP_MS
+          && Math.hypot(ended.x - lastTap.x, ended.y - lastTap.y) <= TAPS_APART;
+        lastTap = ended && !second ? { x: ended.x, y: ended.y, end: event.timeStamp } : null;
+        if (!second) return;
+        if (event.cancelable) event.preventDefault(); // Safari's own double tap
+        show(zoom.scale > 1 ? NO_ZOOM : zoomTo(zoom, view, 2, ended, ended));
+      }, { passive: false });
+
+      // The system took the touch: what was done stays
+      video.addEventListener('touchcancel', (event) => {
+        begin(event.targetTouches);
+        tap = null;
+        lastTap = null;
+        if (zoom.scale < 1.05) show(NO_ZOOM);
+      });
+
+      video.addEventListener('resize', measure); // the picture's own size, the first one too
+      new ResizeObserver(measure).observe(videoContainer);
+    }
+
+    // Without it (browsers before 2020), the page as it was
+    if (window.ResizeObserver) startZoom();
 
     // The #stats option: nothing below sends anything, the samples stay in this page until saved
     function startStats() {
