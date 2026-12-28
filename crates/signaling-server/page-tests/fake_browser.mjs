@@ -102,10 +102,13 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
     constructor(config) {
       this.config = config;
       this.samples = 0;
+      this.offers = []; // every remote description, in order
       peers.push(this);
     }
     async setRemoteDescription(d) {
+      if (this.refuses && this.refuses(d.sdp)) throw new Error('InvalidAccessError');
       this.remoteDescription = d;
+      this.offers.push(d.sdp);
     }
     async createAnswer() {
       return { type: 'answer', sdp: 'v=0 answer' };

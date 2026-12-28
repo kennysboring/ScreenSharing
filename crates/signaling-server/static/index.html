@@ -252,7 +252,7 @@
     //   stats      the overlay and the CSV of the receiver's stats (viewer-stats below)
     //   relay      only through the TURN server (iceTransportPolicy 'relay')
     //   relay-tls  the same, with only the turns: URLs (TURN over TLS); it wins over relay
-    //   nosync     for tests: sound and picture each play as soon as they can, not kept together
+    //   nosync     for tests: sound and picture are not kept together, even with the sound on
     function parsePageOptions(hash) {
       const words = hash.replace(/^#/, '').split(',');
       let relay = null;
@@ -303,10 +303,28 @@
     }
 
     // The offer with the sound in a media stream of its own: a browser keeps together only what
-    // comes in the same one (the nosync option).
+    // comes in the same one.
     function withoutSync(sdp) {
       return sdp.split(/^(?=m=)/m).map((section) => (section.startsWith('m=audio')
         ? section.replace(/^(a=(?:ssrc:\d+ )?msid:)\S+/gm, '$1nosync') : section)).join('');
+    }
+
+    // The offer without the streams of `kinds` ('audio', 'video'): their sections stay, but
+    // announce nothing.
+    function withoutStreams(sdp, kinds) {
+      return sdp.split(/^(?=m=)/m).map((section) => (kinds.some((k) => section.startsWith(`m=${k}`))
+        ? section.replace(/^a=(?:ssrc|ssrc-group|msid):.*\r?\n/gm, '') : section)).join('');
+    }
+
+    // The offers to apply, one after the other, to an open connection, for the browser to start
+    // (`sync`) or stop keeping sound and picture together. The same offer with only another name
+    // for the sound's media stream does nothing in Chromium 158: a stream it already receives
+    // stays as it was made. So the sound goes out and comes in again.
+    // To stop, the picture too: it would keep for good the wait it had for the sound. That costs
+    // a keyframe, with the last picture showing until it comes.
+    function syncOffers(sdp, sync) {
+      return sync ? [withoutStreams(sdp, ['audio']), sdp]
+        : [withoutStreams(sdp, ['audio', 'video']), withoutSync(sdp)];
     }
 
     // Applies the answer, with stereo if the browser takes it changed; as it was if it refuses.
@@ -377,12 +395,18 @@
     };
     // audioAheadMs: how much newer the sound playing is than the picture shown, by when each was
     // captured (negative: the sound is late). soundOn: 1, or 0 while the page is muted. syncOff:
-    // 1 with the nosync option.
+    // 1 while the browser is not to keep sound and picture together.
     const AUDIO_COLUMNS = [...Object.keys(AUDIO_STATS), ...Object.keys(VIDEO_BUFFER_STATS),
       ...Object.keys(AUDIO_OUTPUT_STATS), 'audioAheadMs', 'soundOn', 'syncOff'];
     // Values at the moment, not counters: never summed, empty without video
     const STATS_GAUGES = ['jitter', 'framesPerSecond', 'audioJitter', 'audioAheadMs', 'soundOn',
       'syncOff'];
+    // The counters of each received stream, by the one that tells it was made again (syncOffers):
+    // it only grows, so less than before is a new count from 0
+    const STREAM_COUNTERS = {
+      packetsReceived: [...STATS_FIELDS, ...Object.keys(VIDEO_BUFFER_STATS)],
+      audioPacketsReceived: Object.keys(AUDIO_STATS),
+    };
     const PATH_FIELDS = ['localCandidateType', 'remoteCandidateType', 'relayProtocol'];
     const CANDIDATE_TYPES = ['host', 'srflx', 'prflx', 'relay'];
     const RELAY_PROTOCOLS = ['udp', 'tcp', 'tls'];
@@ -480,16 +504,20 @@
       let hasAudio = false;
       const allFields = [...STATS_FIELDS, ...AUDIO_COLUMNS];
       const value = (fields, k) => (fields && fields[k] !== undefined ? fields[k] : null);
+      // Moves what `last` counted to the sums, for counters about to start from 0
+      const close = (counters) => {
+        for (const k of counters) {
+          const v = value(last, k);
+          if (v === null) continue;
+          if (!STATS_GAUGES.includes(k)) offset[k] = (offset[k] || 0) + v;
+          delete last[k];
+        }
+      };
 
       return {
         // A new peer connection: its counters start from 0
         newGeneration() {
-          if (last) {
-            for (const k of allFields) {
-              const v = value(last, k);
-              if (!STATS_GAUGES.includes(k) && v !== null) offset[k] = (offset[k] || 0) + v;
-            }
-          }
+          close(allFields);
           last = null;
           generation += 1;
         },
@@ -500,7 +528,18 @@
           if (rows.length >= limit) return false;
           const fields = video && { ...video, ...audio };
           if (video && audio) hasAudio = true;
-          if (fields) last = fields;
+          if (fields) {
+            for (const [k, counters] of Object.entries(STREAM_COUNTERS)) {
+              const [before, now] = [value(last, k), value(fields, k)];
+              if (before !== null && now !== null && now < before) close(counters);
+            }
+            // One that this sample does not have keeps its latest: between the two offers of
+            // syncOffers there is a picture and no sound
+            last = { ...last };
+            for (const k of allFields) {
+              if (value(fields, k) !== null) last[k] = fields[k];
+            }
+          }
           // Nothing to repeat before the first video
           if (!fields && rows.length === 0) return true;
           const row = { wall, generation };
@@ -621,6 +660,9 @@
     let ws = null;
     let pc = null;
     let remoteStream = null;
+    // The connection's offer, once applied: { peer, sdp, synced, changing }. `synced`: whether
+    // the browser was told to keep sound and picture together
+    let call = null;
     const iceBuffer = createIceBuffer();
     let reconnectDelay = 1000;
     let reconnectTimeout = null;
@@ -720,6 +762,7 @@
         pc = null;
       }
       remoteStream = null;
+      call = null;
       updateSoundButtons();
       if (keepCandidates) {
         iceBuffer.newConnection();
@@ -815,11 +858,12 @@
     async function handleOffer(offerSdp) {
       const peer = createNewPeerConnection();
       if (!peer) return;
+      const synced = wantsSync();
 
       try {
         await peer.setRemoteDescription(new RTCSessionDescription({
           type: 'offer',
-          sdp: OPTIONS.nosync ? withoutSync(offerSdp) : offerSdp
+          sdp: synced ? offerSdp : withoutSync(offerSdp)
         }));
         if (peer !== pc) return; // Guard against racing offers
         // The host's candidates that arrived before the offer was applied, in order
@@ -841,10 +885,46 @@
             }
           }));
         }
+        call = { peer, sdp: offerSdp, synced, changing: false };
+        // The sound may have changed meanwhile
+        updateSync();
       } catch (err) {
         if (peer === pc) {
           updateStatus('WebRTC error', 'error');
         }
+      }
+    }
+
+    // Sound and picture are kept together only with the sound on. The browser would do it with the
+    // sound muted too, and the picture would wait for a sound nobody hears.
+    function wantsSync() {
+      return !video.muted && !OPTIONS.nosync;
+    }
+
+    // Brings the open connection to what the sound asks for now. All in this browser: the host
+    // hears nothing of it, and its streams, addresses and keys are the same.
+    async function updateSync() {
+      const mine = call;
+      if (!mine || mine.changing || !/^m=audio/m.test(mine.sdp)) return;
+      mine.changing = true;
+      try {
+        while (mine === call && mine.synced !== wantsSync()) {
+          const sync = wantsSync();
+          for (const sdp of syncOffers(mine.sdp, sync)) {
+            await mine.peer.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp }));
+            if (mine !== call) return;
+            const answer = await mine.peer.createAnswer();
+            if (mine !== call) return;
+            await applyAnswer(mine.peer, answer);
+            if (mine !== call) return;
+          }
+          mine.synced = sync;
+        }
+      } catch (e) {
+        // Left halfway, it may have no sound or picture: a new connection starts as it should be
+        if (mine === call) restart();
+      } finally {
+        mine.changing = false;
       }
     }
 
@@ -1002,14 +1082,17 @@
     // must not stop for it.
     function playWithSound() {
       video.muted = false;
+      // Before anything that waits: play() has to be within the tap
       const playing = video.play();
       updateSoundButtons();
+      updateSync();
       if (!playing) return;
       playing.catch((e) => {
         // Any other error is a play() cut short by a new connection, which plays by itself
         if (!e || e.name !== 'NotAllowedError') return;
         video.muted = true;
         updateSoundButtons();
+        updateSync();
         video.play().catch(() => {});
       });
     }
@@ -1019,6 +1102,7 @@
     muteBtn.addEventListener('click', () => {
       video.muted = true;
       updateSoundButtons();
+      updateSync();
     });
 
     // Fullscreen button
@@ -1085,7 +1169,7 @@
               const report = await peer.getStats();
               fields = inboundVideo(report);
               path = selectedPath(report);
-              audio = inboundAudio(report, !video.muted, OPTIONS.nosync);
+              audio = inboundAudio(report, !video.muted, !(call && call.synced));
             } catch (e) {
               // A closed connection: no video in this sample
             }
