@@ -43,13 +43,14 @@ denied-peer-ip=fe80::-febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff
 no-multicast-peers
 
 # Cost limits. max-bps is BYTES per second, for each allocation and direction:
-# 1000000 B/s = 8 Mbit/s, enough for the default 4 Mbit/s target with its IDR bursts (measured,
-# see the README); with --bitrate over about 5 Mbit/s, 1500000
-max-bps=1000000
-# No bps-capacity: it is not a cap on the traffic but an admission limit. Each allocation reserves
-# max-bps from it, whatever it sends, so 3000000 / 1000000 admitted only 3 allocations at once on
-# the whole server (the 4th: "486 Allocation Bandwidth Quota Reached", measured on 4.6.1 and
-# 4.18.0), and one viewer can open several.
+# 1500000 B/s = 12 Mbit/s, for the default 6 Mbit/s target: the pacer may send 7.8 Mbit/s for
+# seconds, over 8 with the IDRs, and what goes over the limit is dropped (measured, see the
+# README)
+max-bps=1500000
+# No bps-capacity: it is not a cap on the traffic but an admission limit. Each allocation
+# reserves max-bps from it, whatever it sends, so 3000000 with max-bps=1000000 admitted only 3
+# allocations at once on the whole server (the 4th: "486 Allocation Bandwidth Quota Reached",
+# measured on 4.6.1 and 4.18.0), and one viewer can open several.
 #bps-capacity=3000000
 # Allocations at once: 8 per username (each viewer gets its own), 40 in all. With max-bps, this
 # is what bounds the traffic (see "Decision" in the README)

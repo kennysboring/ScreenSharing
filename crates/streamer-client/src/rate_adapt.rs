@@ -95,6 +95,29 @@
 //! 1.5 to 4 Mbit/s at 6% takes ~10.4 s; in the rate simulator the ceiling comes at 12-13 s,
 //! against 11-12 s from the old 2 Mbit/s start with no wait (at 5% it would be 14-15 s).
 //!
+//! The first climb is faster ([`Tuning::fast_start`]; the default `--bitrate` is 6M since
+//! 2026-12-29, and 6% of it a second took ~13 s from the floor): each clean second with a new RTT of
+//! every viewer multiplies the target by 1.25, up to 75% of the ceiling, for 15 s at most. It is over
+//! for good at the first viewer that is not clean (congested, or the RTT or the NACKs merely up);
+//! from there on, or from 75% on, everything is as described here. The climb cap holds it as any
+//! other climb. The example `fast-start` (`--sweep --fill 0.9`: links of 2 to 6 Mbit/s 0.25 apart,
+//! 150 seeds, P frames of 0.9 of the target as in the phone's sessions of that day), the first 20 s:
+//! - 4.5 Mbit/s at 7.7 s, not 10.9, on a link with room;
+//! - the price, on links of 2-3 Mbit/s: 2.4 -> 4.0% dropped and 0.4 s more of stalls; of 3-4.5:
+//!   1.2 -> 1.5% and 0.2 s; of 4.5-6: none. The reports show a queue 1-2 s late, and the target went
+//!   up 25% or 56% meanwhile;
+//! - by 1.2: 8.6 s, and 3.0% on 2-3 Mbit/s; by 1.35: 6.5 s and 5.7%. More than 1.35 brings nothing:
+//!   the climb cap is 1.5 times what is sent;
+//! - by 1.25 up to the ceiling itself: 0.2 -> 0.8% dropped on 4.5-6 Mbit/s;
+//! - starting higher instead (nothing measured yet): from 2.5 Mbit/s 8.6% dropped on 2-3 Mbit/s,
+//!   from 4 Mbit/s 26%.
+//!
+//! The ceiling itself costs a weak link more than that: on E2 (2.5 Mbit/s, 60 s, 300 seeds, the
+//! simulator's moving page) 0.30% dropped at a 4 Mbit/s ceiling with the 6%, 0.71 at 6 Mbit/s with
+//! it (6% of more), 0.94 with the fast start.
+//!
+//! It belongs to the stream, not to each viewer: one who joins later finds the rate where it is.
+//!
 //! Capacity memory (the netem runs of 2026-12-15 sawed between ~1.6 and ~2.7 Mbit/s, a
 //! decrease every ~10-15 s): a decrease for congestion with a queue behind it (the RTT over
 //! its baseline by more than 50 ms, or by more than 30 ms with the reports losing 2% or more)
@@ -193,6 +216,19 @@ pub const MIN_INCREASE_CAP_BPS: u32 = 1_000_000;
 /// ([`resend_interval`](crate::resend_rules::resend_interval)).
 pub const RTT_VALID_FOR: Duration = Duration::from_secs(3);
 
+/// The first climb, faster than the ones after it ([`Tuning::fast_start`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FastStart {
+    /// The target is multiplied by this per second, after each second that a new RTT of every
+    /// viewer showed clean (never less than the climb of [`Tuning::first_increase_per_second`])
+    pub factor: f64,
+    /// It is over once the target got to this share of the ceiling: its steps are the largest
+    /// there, and the reports show a queue 1-2 s late
+    pub up_to: f64,
+    /// It is over this long after the first of those seconds, whatever the target got to
+    pub lasts: Duration,
+}
+
 /// What the controller reacts to, and how much.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Tuning {
@@ -203,6 +239,9 @@ pub struct Tuning {
     pub increase_per_second: f64,
     /// ...and before the first congestion (nothing measured yet: the start is the floor)
     pub first_increase_per_second: f64,
+    /// The first climb multiplies the target instead, up to the first sign of congestion (None:
+    /// `first_increase_per_second` only)
+    pub fast_start: Option<FastStart>,
     /// NACKed share of sent packets: at or over `nack_congested` congested, under `nack_clean`
     /// clean
     pub nack_congested: f64,
@@ -345,6 +384,11 @@ impl Default for Tuning {
             hold_after_decrease: Duration::from_secs(2),
             increase_per_second: 0.05,
             first_increase_per_second: 0.06,
+            fast_start: Some(FastStart {
+                factor: 1.25,
+                up_to: 0.75,
+                lasts: Duration::from_secs(15),
+            }),
             nack_congested: 0.05,
             nack_clean: 0.02,
             nack_window: Duration::from_secs(2),
@@ -421,6 +465,15 @@ impl Tuning {
         Self {
             capacity_provisional: false,
             capacity_needs_filling: false,
+            ..Self::before_fast_start()
+        }
+    }
+
+    /// As at 88301e6: the first climb by 6% of the ceiling per second. For the rate simulator's
+    /// comparisons.
+    pub fn before_fast_start() -> Self {
+        Self {
+            fast_start: None,
             ..Self::default()
         }
     }
@@ -1350,6 +1403,36 @@ pub enum FreezeEvent {
     Expired,
 }
 
+/// Why the first, faster climb is over ([`Tuning::fast_start`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FastStartEnd {
+    /// The first sign of trouble in a viewer's link, congested or not yet
+    Signal { viewer: u32, signal: Signal },
+    /// The target got to [`FastStart::up_to`] of the ceiling
+    Reached,
+    /// It lasted [`FastStart::lasts`]
+    Time,
+}
+
+impl std::fmt::Display for FastStartEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Signal { viewer, signal } => write!(f, "viewer {viewer}: {signal}"),
+            Self::Reached => write!(f, "far enough up, the usual climb goes on"),
+            Self::Time => write!(f, "its time is up"),
+        }
+    }
+}
+
+/// The first climb, while it is the faster one.
+#[derive(Debug, Clone, Copy)]
+struct FastClimb {
+    rule: FastStart,
+    /// When it multiplied the target first, and last
+    started: Option<Duration>,
+    stepped: Duration,
+}
+
 /// A viewer left out of the rate calculation for its silence, or back in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SilenceEvent {
@@ -1494,6 +1577,8 @@ pub struct Decision {
     pub probe: Option<ProbeEvent>,
     /// Set on a decrease for one RTT alone that stays for another having been undone this long ago
     pub stays: Option<Duration>,
+    /// Set on the tick the faster first climb is over
+    pub fast_start_over: Option<FastStartEnd>,
     /// The target is at the floor or the ceiling
     pub at_limit: bool,
 }
@@ -1563,6 +1648,8 @@ pub struct RateController {
     provisional: Option<Provisional>,
     last_discarded: Option<Duration>,
     last_undone: Option<Duration>,
+    /// The first climb while it is the faster one (None: over, for good)
+    fast_climb: Option<FastClimb>,
 }
 
 impl RateController {
@@ -1600,6 +1687,19 @@ impl RateController {
             provisional: None,
             last_discarded: None,
             last_undone: None,
+            fast_climb: tuning.fast_start.map(|rule| FastClimb {
+                rule,
+                started: None,
+                stepped: Duration::ZERO,
+            }),
+        }
+    }
+
+    /// The same, starting at `bps`: what the rate simulator compares the faster first climb with.
+    pub fn starting_at(self, bps: u32) -> Self {
+        Self {
+            target_bps: f64::from(bps).clamp(self.floor_bps, self.ceiling_bps),
+            ..self
         }
     }
 
@@ -1687,6 +1787,7 @@ impl RateController {
             .is_some_and(|at| now.saturating_sub(at) < tuning.hold_after_decrease);
         let congested = matches!(worst, Some((_, (Condition::Congested, _))));
         let freeze = self.track_freeze(now, elapsed, congested);
+        let mut fast_start_over = self.end_fast_climb(now, worst);
         let mut hold = None;
         let mut capacity = None;
         let mut probe_event = None;
@@ -1853,7 +1954,8 @@ impl RateController {
                             capacity_cap = Some((limit, estimate));
                         }
                     }
-                    let step = self.ceiling_bps * per_second * elapsed.as_secs_f64();
+                    let step = (self.ceiling_bps * per_second * elapsed.as_secs_f64())
+                        .max(self.fast_step(now, elapsed));
                     let limit = capacity_cap.map_or(cap, |(limit, _)| cap.min(limit));
                     let raised = (self.target_bps + step).min(limit);
                     if raised > self.target_bps {
@@ -1958,6 +2060,12 @@ impl RateController {
             });
         }
         let floor = self.track_floor(now, worst);
+        if let Some(climb) = self.fast_climb
+            && self.target_bps >= self.ceiling_bps * climb.rule.up_to
+        {
+            self.fast_climb = None;
+            fast_start_over = Some(FastStartEnd::Reached);
+        }
         Decision {
             target_bps: self.target_bps(),
             action,
@@ -1969,8 +2077,63 @@ impl RateController {
             discarded,
             probe: probe_event,
             stays,
+            fast_start_over,
             at_limit: self.target_bps <= self.floor_bps || self.target_bps >= self.ceiling_bps,
         }
+    }
+
+    /// Ends the faster first climb, for good, at the first sign of trouble (any viewer that is not
+    /// clean, but for one with no RTT yet) or when its time is up. Before the action: this tick
+    /// already does what any other would.
+    fn end_fast_climb(
+        &mut self,
+        now: Duration,
+        worst: Option<(u32, (Condition, Option<Signal>))>,
+    ) -> Option<FastStartEnd> {
+        let climb = self.fast_climb?;
+        let silent = |viewer| {
+            let last = self.viewers.get(&viewer).map(|v| v.last_feedback);
+            Signal::Silent(now.saturating_sub(last.unwrap_or(now)))
+        };
+        let end = match worst {
+            Some((viewer, (Condition::Uncertain, _))) => FastStartEnd::Signal {
+                viewer,
+                signal: silent(viewer),
+            },
+            Some((viewer, (Condition::Congested | Condition::Neither, Some(signal)))) => {
+                FastStartEnd::Signal { viewer, signal }
+            }
+            _ if climb
+                .started
+                .is_some_and(|at| now.saturating_sub(at) >= climb.rule.lasts) =>
+            {
+                FastStartEnd::Time
+            }
+            _ => return None,
+        };
+        self.fast_climb = None;
+        Some(end)
+    }
+
+    /// How much the faster first climb adds in a clean second: only with an RTT of every viewer
+    /// since the last time it did (what that one brought has been seen).
+    fn fast_step(&mut self, now: Duration, elapsed: Duration) -> f64 {
+        let Some(climb) = self.fast_climb.as_mut() else {
+            return 0.0;
+        };
+        let since = climb.started.map(|_| climb.stepped);
+        let seen = self.viewers.values().filter(|v| !v.ignored).all(|v| {
+            v.rises
+                .back()
+                .is_some_and(|&(at, _)| since.is_none_or(|since| at > since))
+        });
+        if !seen {
+            return 0.0;
+        }
+        climb.started.get_or_insert(now);
+        climb.stepped = now;
+        let to = self.target_bps * climb.rule.factor.powf(elapsed.as_secs_f64());
+        to.min(self.ceiling_bps * climb.rule.up_to) - self.target_bps
     }
 
     /// Whether the next probe is a lenient one ([`Tuning::lenient_probe_after`]).
@@ -2722,7 +2885,7 @@ mod tests {
         Tuning {
             capacity_memory: false,
             first_increase_per_second: 0.05,
-            ..Tuning::default()
+            ..Tuning::before_fast_start()
         }
     }
 
@@ -2759,6 +2922,178 @@ mod tests {
         // The first RTT, clean: it climbs
         let d = run(&mut c, 3, [at_rate(1_500_000)]);
         assert_eq!(d[0].action, Action::Increase);
+    }
+
+    /// The default rate, with the faster first climb or without.
+    fn at_6m(fast: bool) -> RateController {
+        let tuning = if fast {
+            Tuning::default()
+        } else {
+            Tuning::before_fast_start()
+        };
+        RateController::new(FLOOR_1080P30_BPS, 6_000_000, tuning)
+    }
+
+    /// `seconds` of clean samples that fill 0.9 of the target, as a game does.
+    fn fill(c: &mut RateController, start: u32, seconds: u32) -> Vec<Decision> {
+        (start..start + seconds)
+            .flat_map(|t| {
+                let sent = u64::from(c.target_bps()) * 9 / 10;
+                run(c, t, [at_rate(sent)])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_fast_start_multiplies_up_to_75_percent_then_climbs_as_before() {
+        let targets = |fast| {
+            let d = fill(&mut at_6m(fast), 0, 16);
+            let kbps = |d: &Decision| d.target_bps / 1000;
+            (d.iter().map(kbps).collect::<Vec<_>>(), d)
+        };
+        let (fast, decisions) = targets(true);
+        // The first second measures no rate yet; then x1.25 a second (6% where that is more)
+        assert_eq!(fast[..8], [1500, 1875, 2343, 2929, 3662, 4500, 4860, 5220]);
+        assert_eq!(fast[10], 6000);
+        let over: Vec<_> = decisions.iter().filter_map(|d| d.fast_start_over).collect();
+        assert_eq!(over, [FastStartEnd::Reached]);
+        let (before, decisions) = targets(false);
+        assert_eq!(before[..4], [1500, 1860, 2220, 2580]);
+        assert_eq!(before.iter().position(|&t| t == 6000), Some(13));
+        assert!(decisions.iter().all(|d| d.fast_start_over.is_none()));
+    }
+
+    /// The first sign of trouble ends it for good, congested or not: from there on the target moves
+    /// as that of a controller that never had it, put at the same rate.
+    #[test]
+    fn test_fast_start_is_over_at_the_first_sign_of_trouble() {
+        let with_rtt = |ms: u32| Sample {
+            rtt: Some(ms * MS),
+            ..at_rate(1_800_000)
+        };
+        let lost = Sample {
+            interval_losses: [Some(0.03), Some(0.03)],
+            ..sample(12)
+        };
+        for (sign, congested) in [(with_rtt(135), false), (with_rtt(260), true), (lost, false)] {
+            let mut c = at_6m(true);
+            fill(&mut c, 0, 3);
+            let at = c.target_bps();
+            let d = run(&mut c, 3, [sign])[0];
+            assert!(
+                matches!(
+                    d.fast_start_over,
+                    Some(FastStartEnd::Signal { viewer: 1, .. })
+                ),
+                "{d:?}"
+            );
+            let decreased = matches!(d.action, Action::Decrease { .. });
+            assert_eq!(decreased, congested, "{d:?}");
+            assert!(if congested {
+                d.target_bps < at
+            } else {
+                d.target_bps == at
+            });
+            let after = fill(&mut c, 4, 20);
+            assert!(after.iter().all(|d| d.fast_start_over.is_none()));
+            for pair in after.windows(2) {
+                let step = pair[1].target_bps.saturating_sub(pair[0].target_bps);
+                assert!(step <= 360_001, "{step}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_fast_start_waits_for_a_new_rtt() {
+        let mut c = at_6m(true);
+        fill(&mut c, 0, 3);
+        let from = c.target_bps();
+        // A report that echoes the same sender report: clean still, but nothing new seen
+        let blind = Sample {
+            rtt: None,
+            ..at_rate(2_100_000)
+        };
+        let d = run(&mut c, 3, [blind])[0];
+        assert_eq!(d.target_bps, from + 360_000, "as any other climb");
+        let d = run(&mut c, 4, [at_rate(2_500_000)])[0];
+        assert_eq!(
+            d.target_bps,
+            ((from + 360_000) as f64 * 1.25).round() as u32
+        );
+    }
+
+    /// Light content: the climb cap (1.5 times what is sent) holds the target as before, and the
+    /// movement that comes after the 15 s finds the usual climb.
+    #[test]
+    fn test_fast_start_keeps_the_climb_cap_and_ends_with_its_time() {
+        let mut fast = at_6m(true);
+        let mut before = at_6m(false);
+        let light = || (0..25).map(|_| at_rate(1_300_000));
+        let a = run(&mut fast, 0, light());
+        let b = run(&mut before, 0, light());
+        let sent = f64::from(at_rate(1_300_000).bytes_sent as u32) * 8.0;
+        assert!(
+            a.iter()
+                .all(|d| f64::from(d.target_bps) <= sent * 1.5 + 1.0)
+        );
+        assert_eq!(a[24].target_bps, b[24].target_bps);
+        let over: Vec<_> = (a.iter().enumerate())
+            .filter_map(|(t, d)| d.fast_start_over.map(|why| (t, why)))
+            .collect();
+        assert_eq!(over, [(15, FastStartEnd::Time)]);
+        let (a, b) = (fill(&mut fast, 25, 15), fill(&mut before, 25, 15));
+        let targets = |d: &[Decision]| d.iter().map(|d| d.target_bps).collect::<Vec<_>>();
+        assert_eq!(targets(&a), targets(&b));
+    }
+
+    /// Who comes and goes: a viewer who joins at 6 Mbit/s finds that rate and moves nobody's; once
+    /// everyone left it stays, and so the first one back starts at it, whatever that link carries.
+    #[test]
+    fn test_the_rate_stays_for_who_joins_and_for_who_comes_back() {
+        let mut c = at_6m(true);
+        fill(&mut c, 0, 14);
+        assert_eq!(c.target_bps(), 6_000_000);
+        let both = |c: &mut RateController, t: u32, second: Sample| {
+            for (viewer, s) in [(1, at_rate(5_400_000)), (2, second)] {
+                c.observe(viewer, Sample { at: S * t, ..s });
+            }
+            c.tick(S * t)
+        };
+        // The second one: no report yet, then clean, then congested, which lowers everyone's
+        let silent = Sample {
+            new_report: false,
+            rtt: None,
+            ..at_rate(5_400_000)
+        };
+        assert_eq!(both(&mut c, 14, silent).target_bps, 6_000_000);
+        assert_eq!(both(&mut c, 15, at_rate(5_400_000)).target_bps, 6_000_000);
+        let queued = Sample {
+            rtt: Some(400 * MS),
+            ..at_rate(5_400_000)
+        };
+        let mut weak = c.clone();
+        let d = both(&mut weak, 16, queued);
+        assert!(matches!(d.action, Action::Decrease { viewer: 2, .. }));
+        assert!(d.target_bps < 5_000_000);
+        // Everyone leaves
+        c.forget(1);
+        c.forget(2);
+        for t in 16..120 {
+            let d = c.tick(S * t);
+            assert_eq!(d.hold, Some(HoldReason::NoViewers));
+            assert_eq!(d.target_bps, 6_000_000);
+        }
+        assert_eq!(run(&mut c, 120, [silent])[0].target_bps, 6_000_000);
+        // ...and after a congestion: the lower rate stays too, and the fast start does not come back
+        weak.forget(1);
+        weak.forget(2);
+        let low = weak.target_bps();
+        assert_eq!(weak.tick(60 * S).target_bps, low);
+        let back = fill(&mut weak, 61, 6);
+        assert!(
+            back.windows(2)
+                .all(|w| w[1].target_bps <= w[0].target_bps + 360_001)
+        );
     }
 
     /// Whether each second of `samples` raised the target, after 2 s at a 100 ms RTT.
@@ -4139,7 +4474,7 @@ mod tests {
 
     #[test]
     fn test_climbs_6_percent_of_the_ceiling_per_second_from_the_floor_to_the_ceiling() {
-        let mut c = controller();
+        let mut c = RateController::new(FLOOR_1080P30_BPS, 4_000_000, Tuning::before_fast_start());
         // Sending 3 Mbit/s: the cap (4.5) is over the ceiling
         let d = run(&mut c, 0, (0..20).map(|_| at_rate(3_000_000)));
         // The first tick has no elapsed time; then +240 kbit/s per second from 1.5 Mbit/s
@@ -4174,8 +4509,8 @@ mod tests {
 
     #[test]
     fn test_a_6_mbit_ceiling_is_reached_only_with_content_that_fills_the_target() {
-        // Filling it: 1.5 Mbit/s and then 360 kbit/s more each second
-        assert_eq!(climb_to_6_mbit(1.0), (6_000_000, Some(13)));
+        // Filling it: x1.25 a second up to 4.5 Mbit/s, then 360 kbit/s more each second
+        assert_eq!(climb_to_6_mbit(1.0), (6_000_000, Some(10)));
         // At the VBR's own average the cap (1.5 x what is sent) is 5% over the target: slower
         let (target, reached) = climb_to_6_mbit(0.7);
         assert_eq!(target, 6_000_000);
@@ -4265,7 +4600,7 @@ mod tests {
 
     #[test]
     fn test_a_hung_tab_costs_one_decrease_then_leaves_the_calculation() {
-        let mut c = controller();
+        let mut c = RateController::new(FLOOR_1080P30_BPS, 4_000_000, Tuning::before_fast_start());
         let d = run(&mut c, 0, (0..3).map(|_| at_rate(3_000_000)));
         let before = d[2].target_bps;
         // Heard last at t=2; from t=3 only unheard seconds, for 60 s
@@ -4866,6 +5201,7 @@ mod tests {
             probe: None,
             discarded: None,
             stays: None,
+            fast_start_over: None,
             at_limit: false,
         }
     }

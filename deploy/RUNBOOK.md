@@ -477,6 +477,10 @@ SCREENSHARING_ROOM_SECRET_FILE=~/.config/screensharing/room-secret-stream \
 
 It asks for the mode (`--mode game`, `balanced` or `watch` skips the question), then for the screen.
 
+For games, `balanced` (900p) on a good network and `game` (720p) on a weak one. The rate goes up to
+6 Mbit/s in every mode; `--bitrate 4M` lowers that, also for a network that stalls in the first
+seconds.
+
 The sound is that of every program playing on this PC, with these exceptions:
 
 - **Never in**, whatever is chosen: Discord and its other clients, programs that play or record
@@ -502,3 +506,47 @@ What counts, first to last: what is never in, a switch in the panel, `--audio-ex
 **Discord open in a browser** is only noticed while the browser uses the microphone. Without it (just
 listening, for one) it is a browser like any other, and the voices of the call go into the stream:
 turn the browser off in the panel.
+
+### U.8 Server: the relay's limit for 6 Mbit/s
+
+Once, for streamers with the 6 Mbit/s default: `max-bps` from 8 to 12 Mbit/s per allocation (what was
+measured, and the new worst case, are in the README). With nobody watching: coturn restarts, and that
+drops the viewers on the relay. The signaling server and the direct viewers are not touched.
+
+`ssh -i ~/.ssh/screensharing admin@SERVER_NAME`, then `sudo -i`. If coturn does not come back with
+the new limit, the block puts the old one back and ends with an error.
+
+```sh
+(
+set -euo pipefail
+T=/etc/coturn/turnserver.conf.template
+R=/run/coturn-screensharing/turnserver.conf
+K=/etc/coturn/turnserver.conf.template.8mbit
+# Stopped by hand or by the traffic cutoff: not started here
+systemctl is-active --quiet coturn || { echo "ERROR: coturn is not running; nothing changed"; exit 1; }
+if grep -qx 'max-bps=1500000' $T && grep -qx 'max-bps=1500000' $R; then echo "Already done"; exit 0; fi
+[ "$(grep -c '^max-bps=1000000$' $T)" = 1 ] || { echo "ERROR: unexpected max-bps; nothing changed"; exit 1; }
+healthy() {
+  sleep 3
+  systemctl is-active --quiet coturn && grep -qx "max-bps=$1" $R
+}
+cp -p $T $K
+sed -i 's/^max-bps=1000000$/max-bps=1500000/' $T
+systemctl restart coturn || true
+if ! healthy 1500000; then
+  cp -p $K $T
+  systemctl reset-failed coturn || true
+  systemctl restart coturn || true
+  if healthy 1000000; then echo "ERROR: coturn did not take it; the old limit is back"
+  else echo "ERROR: coturn is not running"; fi
+  exit 1
+fi
+stat -c '%U:%G %a' $T
+grep '^max-bps=' $R
+echo "BLOCK U.8 OK"
+)
+```
+
+`stat` must say `root:turnserver 640`. Then watch with `#relay` in the link, as in 2.7. To go back:
+`cp -p /etc/coturn/turnserver.conf.template.8mbit /etc/coturn/turnserver.conf.template`, then
+`systemctl restart coturn`.

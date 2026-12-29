@@ -312,8 +312,8 @@ them.
   `stale-nonce=3`, coturn asked for a new nonce (438) and accepted the expired credential
   again.
 
-**Measured only on 4.6.1: does the pacer's traffic fit in `max-bps`?** Bursts as
-`send_pacer.rs` makes them at the default 4 Mbit/s target (an IDR of 100 KB at 3x, 12 Mbit/s,
+**Measured only on 4.6.1: does the pacer's traffic fit in `max-bps`?** Bursts as `send_pacer.rs`
+makes them at a 4 Mbit/s target, the default until 2026-12-29 (an IDR of 100 KB at 3x, 12 Mbit/s,
 then 1.3x, 5.2 Mbit/s, without a pause), in 1200-byte packets, for 15 to 20 s:
 
 | Traffic | Mean | Lost, `max-bps=1000000` | Lost, `max-bps=1500000` |
@@ -324,8 +324,20 @@ then 1.3x, 5.2 Mbit/s, without a pause), in 1200-byte packets, for 15 to 20 s:
 | IDR every 1 s + 7.8 Mbit/s | 8.2 Mbit/s | 7.6% | 0 |
 | IDR every 1 s + 9.1 Mbit/s | 9.4 Mbit/s | 18.6% | 0 |
 
-So 1000000 is enough for the default target, IDR boost included. With `--bitrate` over about
-5 Mbit/s, raise it (1500000), and the worst case below with it.
+At the default 6 Mbit/s target (2026-12-29; an IDR at 18 Mbit/s, then at most 7.8), 24 s each:
+
+| Traffic | Mean | Lost, `max-bps=1000000` | Lost, `max-bps=1500000` |
+|---|---|---|---|
+| A game as measured: 4.1 Mbit/s, 2 s at 6.9 in every 8, IDR of 107 KB every 4 s | 4.1 Mbit/s | 0 | 0 |
+| The whole target, IDR of 150 KB every 4 s | 6.3 Mbit/s | 0 | 0 |
+| 0.9 of the target, IDR of 107 KB every 1 s | 6.1 Mbit/s | 0 | 0 |
+| The pacer full, IDR of 107 KB every 4 s | 7.9 Mbit/s | 0.8% | 0 |
+| The pacer full, IDR of 107 KB every 1 s | 8.3 Mbit/s | 3.6% | 0 |
+
+The IDRs alone lose nothing: at 18 Mbit/s one lasts ~50 ms, and coturn counts by the second. What
+goes over 8 Mbit/s is a picture that keeps the pacer full for seconds, and resends come on top. So
+the template has 1500000. With `--bitrate` over about 8 Mbit/s, raise it again (1.4 times the
+bitrate), and the worst case below with it.
 
 **Measured only on 4.18.0** (an earlier test): refreshing an allocation with a different, valid
 credential fails with 441 (Wrong Credentials): a session's credential cannot be swapped.
@@ -334,19 +346,19 @@ So the 6-hour validity limits how long a credential can **start** allocations, n
 they last. Any viewer page receives a credential, so whoever copies one can keep a relay open.
 
 **Decision: accept the limits rather than restart coturn every day.** A daily restart would
-drop legitimate sessions too. What bounds the traffic instead: `max-bps` (8 Mbit/s per
+drop legitimate sessions too. What bounds the traffic instead: `max-bps` (12 Mbit/s per
 allocation and direction), `total-quota` (40 allocations; `user-quota`, 8 per username),
 `denied-peer-ip` (no private targets but the machine's own address), and the 90 GB monthly
 traffic cutoff. Revisit if the traffic graphs show relaying that no room explains.
 
 **Decision: no `bps-capacity`,** since it refused viewers instead of slowing them. The price is
-a higher worst case: 40 x 8 Mbit/s = **320 Mbit/s, about 144 GB/h**, with every allocation full
+a higher worst case: 40 x 12 Mbit/s = **480 Mbit/s, about 216 GB/h**, with every allocation full
 in one direction, as video is. `max-bps` counts each direction apart, so a client that fills
-both reaches twice that (640 Mbit/s, 288 GB/h). At 144 GB/h the 90 GB last under 40 minutes:
+both reaches twice that (960 Mbit/s, 432 GB/h). At 216 GB/h the 90 GB last 25 minutes:
 the cutoff, not coturn, is what bounds the month's bill.
 
 The cutoff checks every minute (`AccuracySec=1s`), so the month can end over the 90 GB by what
-leaves in one interval: **2.4 GB at 320 Mbit/s, 4.9 GB at 640**, still under the 100 GB free.
+leaves in one interval: **3.6 GB at 480 Mbit/s, 7.2 GB at 960**, still under the 100 GB free.
 
 **How many viewers fit: the 5 a room admits.** Each viewer gets its own username, shared by the
 two ends of its connection: the browser and the streamer's side (`admit_viewer`, in the

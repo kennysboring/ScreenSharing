@@ -69,9 +69,10 @@ enum RateMode {
     Vbr,
 }
 
-/// Default rate of CBR and peak of VBR.
+/// Default rate of CBR and peak of VBR, in every mode. 6 Mbit/s since 2026-12-29: a game in 720p on
+/// 5 GHz Wi-Fi had a mean QP of 31.8 with it, 35.5 with 4 Mbit/s, and no frame skipped.
 #[cfg_attr(not(feature = "vaapi"), allow(dead_code))]
-const DEFAULT_BITRATE: u32 = 4_000_000;
+const DEFAULT_BITRATE: u32 = 6_000_000;
 /// Accepted rates; the same as `vaapi_encoder::rate` (level 4 Constrained Baseline: 20 Mbit/s).
 const MIN_BITRATE: u32 = 100_000;
 const MAX_BITRATE: u32 = 20_000_000;
@@ -916,6 +917,12 @@ impl Adaptation {
         if let Some(change) = self.applier.update(now, &decision) {
             self.apply(&change, source);
         }
+        if let Some(why) = decision.fast_start_over {
+            println!(
+                "rate: fast start over at {} kbit/s: {why}",
+                decision.target_bps / 1000
+            );
+        }
         if let Some(c) = decision.capacity {
             println!(
                 "rate: capacity: viewer got {:.0} kbit/s (sent {:.0}, {:.1}% lost over 2 s); the \
@@ -1231,7 +1238,7 @@ mod tests {
         }
     }
 
-    /// 4 Mbit/s without `--bitrate`, and up to 20 with it, whatever the mode.
+    /// 6 Mbit/s without `--bitrate`, and up to 20 with it, whatever the mode.
     #[cfg(feature = "vaapi")]
     #[test]
     fn test_the_mode_does_not_change_the_bitrate() {
@@ -1241,8 +1248,8 @@ mod tests {
                 let options = parse(&[&args[..], more].concat()).expect("valid");
                 options.rate_control().peak_bits_per_second()
             };
-            assert_eq!(peak(&[]), Some(4_000_000));
-            assert_eq!(peak(&["--bitrate", "6M"]), Some(6_000_000));
+            assert_eq!(peak(&[]), Some(6_000_000));
+            assert_eq!(peak(&["--bitrate", "4M"]), Some(4_000_000));
             assert_eq!(peak(&["--bitrate", "8M"]), Some(8_000_000));
             assert_eq!(peak(&["--bitrate", "20M"]), Some(20_000_000));
         }
@@ -1429,12 +1436,12 @@ mod tests {
 
     #[cfg(feature = "vaapi")]
     #[test]
-    fn test_rate_control_defaults_to_vbr_at_4_mbit() {
+    fn test_rate_control_defaults_to_vbr_at_6_mbit() {
         use vaapi_encoder::rate::RateControl;
         assert_eq!(
             options(SourceKind::Screen).rate_control(),
             RateControl::Vbr {
-                peak_bits_per_second: 4_000_000
+                peak_bits_per_second: 6_000_000
             }
         );
         assert_eq!(

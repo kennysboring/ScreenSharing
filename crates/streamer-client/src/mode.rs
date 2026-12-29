@@ -1,5 +1,5 @@
-//! The ways to send the screen, `--mode` or the menu that asks for it: 720p for heavy games, 900p
-//! for games where 720p is not sharp enough, 1080p for videos and light games. A mode is only the
+//! The ways to send the screen, `--mode` or the menu that asks for it: 720p for games on a weak
+//! network, 900p for games on a good one, 1080p for videos and light games. A mode is only the
 //! largest picture sent: the capture scales a larger screen down to it, and never scales one up
 //! (`vaapi_encoder::scale`).
 //!
@@ -12,9 +12,9 @@ use vaapi_encoder::scale::{self, Bounds};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
-    /// 720p, for heavy games
+    /// 720p, for games on a weak network
     Game,
-    /// 900p, for games where 720p is not sharp enough
+    /// 900p, for games on a good network
     Balanced,
     /// 1080p, for videos and light games
     Watch,
@@ -22,9 +22,9 @@ pub enum Mode {
 
 const MENU: &str = "\
 What will you share?
-  1) game      720p, for heavy games: fewer pixels, so the motion stays smooth
+  1) game      720p, for games on a weak network: fewer pixels, so the motion stays smooth
   2) watch     1080p, for videos and light games: the sharpest picture
-  3) balanced  900p, for games on a good network: sharper than 720p, lighter than 1080p
+  3) balanced  900p, recommended for games on a good network: sharper than 720p
 ";
 const QUESTION: &str = "Mode [1, 2 or 3]: ";
 
@@ -213,9 +213,9 @@ mod tests {
             assert_eq!(text, format!("{MENU}{QUESTION}"));
         }
         for says in [
-            "1) game      720p, for heavy games",
+            "1) game      720p, for games on a weak network",
             "2) watch     1080p, for videos",
-            "3) balanced  900p, for games on a good network",
+            "3) balanced  900p, recommended for games on a good network",
         ] {
             assert!(MENU.contains(says), "{says}");
         }

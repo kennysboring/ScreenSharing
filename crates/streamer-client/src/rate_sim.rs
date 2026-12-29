@@ -33,10 +33,11 @@
 //! - the browser (libwebrtc's receiver, simplified): the RFC 3550 jitter between frames, the
 //!   report's loss fraction from its cumulative loss, NACKs as libwebrtc's `NackRequester`: a
 //!   gap's packets at once, again every 100 ms (its RTT without one), for as long as it lacks
-//!   them (item 50: 100 times at most), none for packets before a frame that was decoded; a decoder that shows a frame when it and the
-//!   chain before it are whole, freezes on a frame it lacks until that frame completes or a
-//!   later IDR is whole, and asks for a keyframe (PLI) after 3 s without a frame to show (200
-//!   ms before its first keyframe; not while keyframe packets are arriving).
+//!   them (item 50: 100 times at most), none for packets before a frame that was decoded; a decoder
+//!   that shows a frame when it and the chain before it are whole, freezes on a frame it lacks
+//!   until that frame completes or a later IDR is whole, and asks for a keyframe (PLI) after 3 s
+//!   without a frame to show (200 ms before its first keyframe; not while keyframe packets are
+//!   arriving).
 //!
 //! NACKs under reordering (item 48): libwebrtc's `NackRequester` would hold a gap's NACK until
 //! the median reordering distance has passed, but its reordering statistics are never updated
@@ -169,10 +170,12 @@
 //!   report every 0.5-1.5 s, a tick every 1 s; 1 of 20 without item 51's IDR). Its queue passes:
 //!   at most 4 s over 80% per fall of the link's rate, which replaced 2% of the time from 20 s on
 //!   (19 of 20 failed it): a rate that goes to the right target 1.0 s after the fall already gives
-//!   1.8 s, 1.3 s after 2.2 (netem: 1.3 s after, ~3 s over 80%). Of 200 seeds 23 fail it, 5.2 s at most.
+//!   1.8 s, 1.3 s after 2.2 (netem: 1.3 s after, ~3 s over 80%). Of 200 seeds 23 fail it, 5.2 s at
+//!   most.
 //! - A and E2 pass since the samples take every report of their interval and an unclean RTT holds
 //!   the climb (`rate_adapt`'s doc): E2 seeds 1 and 10 dropped 1.97% at the first overflow, 0.46
-//!   and 0.77 now; never received 0-0.53% (recorded 0-0.61). Of 200 seeds E2 3 and A 1 drop over 1%.
+//!   and 0.77 now; never received 0-0.53% (recorded 0-0.61). Of 200 seeds E2 3 and A 1 drop over
+//!   1%.
 //! - J, stalls over 7490a6f's + 1 s: seed 10 (2.0 s). The streamer's resend budget, neither the
 //!   controller nor the model: the first IDR loses packets in a burst, and 15% of 1.5 Mbit/s with
 //!   100 ms of depth resends two at a time.
@@ -554,12 +557,12 @@ impl Scenario {
         ]
     }
 
-    /// W: the first Wi-Fi session with a phone (`wifi_session`), on a link with room (50 Mbit/s) and
-    /// 2 ms each way: the content's rate, a burst of consecutive packets lost where packets were
-    /// NACKed, and each RTT late by a recorded rise (the report that brings it, on its way back;
-    /// whether the video waited too is not known). The session's values in blocks of 10 s, or 10
-    /// RTTs, from random places. Nothing here has a queue: every decrease for the RTT is for nothing.
-    /// Not in [`Self::all`]: the items' criteria are about the netem links.
+    /// W: the first Wi-Fi session with a phone (`wifi_session`), on a link with room (50 Mbit/s)
+    /// and 2 ms each way: the content's rate, a burst of consecutive packets lost where packets
+    /// were NACKed, and each RTT late by a recorded rise (the report that brings it, on its way
+    /// back; whether the video waited too is not known). The session's values in blocks of 10 s, or
+    /// 10 RTTs, from random places. Nothing here has a queue: every decrease for the RTT is for
+    /// nothing. Not in [`Self::all`]: the items' criteria are about the netem links.
     pub fn wifi() -> Self {
         Self {
             duration: Duration::from_secs(206),
@@ -568,9 +571,9 @@ impl Scenario {
         }
     }
 
-    /// W2: the second session, as W but with the bursts and the RTTs where they were in it, in blocks
-    /// of 30 s: unlike W's, a high RTT there often follows another (27% against 7). It checks what
-    /// was chosen on W: no threshold comes from it.
+    /// W2: the second session, as W but with the bursts and the RTTs where they were in it, in
+    /// blocks of 30 s: unlike W's, a high RTT there often follows another (27% against 7). It
+    /// checks what was chosen on W: no threshold comes from it.
     pub fn wifi_2() -> Self {
         Self {
             name: "W2",
@@ -778,6 +781,18 @@ impl Current {
             applied,
             ramp: None,
             proactive_idr: tuning.proactive_idr,
+        }
+    }
+
+    /// The same, starting at `bps` instead of the floor.
+    pub fn starting_at(self, bps: u32) -> Self {
+        let controller = self.controller.starting_at(bps);
+        let applied = controller.target_bps();
+        Self {
+            controller,
+            applier: RateApplier::new(applied),
+            applied,
+            ..self
         }
     }
 
@@ -3191,6 +3206,14 @@ mod tests {
         run(scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
     }
 
+    /// The same with the first climb of the netem runs and of the criteria recorded from them: 6%
+    /// of the ceiling a second. (What the faster one costs a weak link has its own test.)
+    fn slow_start(scenario: &Scenario, seed: u64) -> Outcome {
+        let model = Model::default();
+        let mut control = Current::new(model.ceiling_bps, Tuning::before_fast_start());
+        run(scenario, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
+    }
+
     /// This build's controller with the start as at item 45.
     fn item_45_start(scenario: &Scenario, seed: u64) -> Outcome {
         let model = Model::default().item_45_start();
@@ -3438,7 +3461,7 @@ mod tests {
         for seed in 1..=5 {
             for name in ["A", "E2", "C", "F", "H", "I1", "I2", "J"] {
                 let sc = scenario(name, Scenario::by_name(name).unwrap().duration.as_secs());
-                let s = current(&sc, seed).summary(4_000_000, link_drop(&sc));
+                let s = slow_start(&sc, seed).summary(4_000_000, link_drop(&sc));
                 let frozen = recorded_7490a6f_stall(name, seed).expect("recorded");
                 let after_20 = sc.duration - 20 * S;
                 assert!(s.probe_failures_in_15_s <= 1, "{s:?}");
@@ -3501,11 +3524,11 @@ mod tests {
         (after.iter().sum::<f64>() / n, long as f64 / n)
     }
 
-    /// Item 44's 3 s, over 200 seeds (it was each of seeds 1-5: one of them at 2.8 s, and at 3.2 with
-    /// 300 ms of resend budget, the mean the same): under 3 s in the mean, at most a fifth of the
-    /// seeds at 3 s or more. 1000 seeds in groups of 200: 2.40-2.59 s, 7-15.5%.
-    /// It does not see the RTT's decreases (without them: 2.67 s, 17.5%): on H the NACKs come as
-    /// soon. E2's, below, does.
+    /// Item 44's 3 s, over 200 seeds (it was each of seeds 1-5: one of them at 2.8 s, and at 3.2
+    /// with 300 ms of resend budget, the mean the same): under 3 s in the mean, at most a fifth of
+    /// the seeds at 3 s or more. 1000 seeds in groups of 200: 2.40-2.59 s, 7-15.5%. It does not see
+    /// the RTT's decreases (without them: 2.67 s, 17.5%): on H the NACKs come as soon. E2's, below,
+    /// does.
     #[test]
     fn test_h_overflows_under_3_s_after_the_drop() {
         let holds = |(mean, long): (f64, f64)| mean < 3.0 && long <= 0.20;
@@ -3542,9 +3565,9 @@ mod tests {
     /// Over 200 seeds, how many are asked a run: 0.63 +- 0.02 in 1000 seeds in groups of 200
     /// (0.60-0.65), so the limits are 5 standard deviations off or more. 1.00 without the RTT's
     /// decreases, 0.89 with two RTTs in a row, 0 with a rule that never asks.
-    /// The share asked with nothing missing (item 51 had a limit on it) is only printed: it falls to 0%
-    /// when the controller gets worse, since every run then overflows and every IDR is needed. Now
-    /// 40.8 +- 2.8% (37.2-44.1).
+    /// The share asked with nothing missing (item 51 had a limit on it) is only printed: it falls
+    /// to 0% when the controller gets worse, since every run then overflows and every IDR is
+    /// needed. Now 40.8 +- 2.8% (37.2-44.1).
     #[test]
     fn test_e2_asks_for_a_proactive_idr_in_half_to_three_quarters_of_the_runs() {
         let holds = |asked: f64| (0.50..=0.75).contains(&asked);
@@ -3556,16 +3579,16 @@ mod tests {
             );
             asked
         };
-        let now = measure("now", Tuning::default(), 200);
+        let now = measure("now", Tuning::before_fast_start(), 200);
         assert!(holds(now), "{now}");
         let no_rtt = Tuning {
             rtt_rise_congested: 60 * S,
             rtt_step_congested: 60 * S,
-            ..Tuning::default()
+            ..Tuning::before_fast_start()
         };
         let late = Tuning {
             rtt_persistence: 2,
-            ..Tuning::default()
+            ..Tuning::before_fast_start()
         };
         for (what, tuning) in [("no decrease for the RTT", no_rtt), ("a late one", late)] {
             let worse = measure(what, tuning, 100);
@@ -3573,10 +3596,10 @@ mod tests {
         }
     }
 
-    /// A real queue that drains before the next report: 2.5 Mbit/s, 25 ms each way, 100 ms of buffer,
-    /// five reports a second, 4 minutes. The capacity is right there, and discarding it lets the link
-    /// fill again: over 200 seeds the drop and the stalls stay within 20% of aa7c515's, and do not
-    /// without the 30 s between two discards (`Tuning::discard_apart`).
+    /// A real queue that drains before the next report: 2.5 Mbit/s, 25 ms each way, 100 ms of
+    /// buffer, five reports a second, 4 minutes. The capacity is right there, and discarding it
+    /// lets the link fill again: over 200 seeds the drop and the stalls stay within 20% of
+    /// aa7c515's, and do not without the 30 s between two discards (`Tuning::discard_apart`).
     #[test]
     fn test_a_short_real_queue_keeps_its_capacity() {
         let sc = Scenario {
@@ -3604,10 +3627,10 @@ mod tests {
             (drop, stall)
         };
         let before = measure("aa7c515", Tuning::before_wifi_2());
-        let now = measure("now", Tuning::default());
+        let now = measure("now", Tuning::before_fast_start());
         let any = Tuning {
             discard_apart: Duration::ZERO,
-            ..Tuning::default()
+            ..Tuning::before_fast_start()
         };
         let any = measure("without the 30 s", any);
         assert!(
@@ -3758,7 +3781,7 @@ mod tests {
     #[test]
     fn test_the_controller_sees_every_rtt_the_reports_bring() {
         for (seed, rtt) in [(10, 164), (63, 293)] {
-            let o = current(&scenario("E2", 12), seed);
+            let o = slow_start(&scenario("E2", 12), seed);
             let is_it = |r: &Duration| r.abs_diff(Duration::from_millis(rtt)) <= MS;
             let mut reports = o.rtts.iter();
             let &(at, _) = reports.find(|(_, r)| is_it(r)).expect("the report");
@@ -3800,7 +3823,8 @@ mod tests {
 
     fn ramped(sc: &Scenario, limits: StartRamp, seed: u64) -> Outcome {
         let model = Model::default();
-        let mut control = Current::with_start_ramp(model.ceiling_bps, Tuning::default(), limits);
+        let mut control =
+            Current::with_start_ramp(model.ceiling_bps, Tuning::before_fast_start(), limits);
         run(sc, &mut control, &model, DEFAULT_PACER_FACTOR, seed)
     }
 
@@ -3850,10 +3874,13 @@ mod tests {
             for seed in 1..=3 {
                 let sc = scenario(name, 40);
                 let same = StartRamp {
-                    slow: Some((1_800_000.0, Tuning::default().first_increase_per_second)),
+                    slow: Some((
+                        1_800_000.0,
+                        Tuning::before_fast_start().first_increase_per_second,
+                    )),
                     gate: None,
                 };
-                let (a, b) = (current(&sc, seed), ramped(&sc, same, seed));
+                let (a, b) = (slow_start(&sc, seed), ramped(&sc, same, seed));
                 assert_eq!(a.changes, b.changes, "{name} {seed}");
                 assert_eq!(a.decoded_windows, b.decoded_windows, "{name} {seed}");
             }
@@ -3861,7 +3888,7 @@ mod tests {
         let sc = scenario("C", 40);
         for seed in 1..=3 {
             let ceiling = |o: &Outcome| o.summary(4_000_000, None).ceiling_at.unwrap();
-            let free = ceiling(&current(&sc, seed));
+            let free = ceiling(&slow_start(&sc, seed));
             let slow = StartRamp {
                 slow: Some((1_800_000.0, 0.03)),
                 gate: None,
@@ -3885,6 +3912,76 @@ mod tests {
             let reports = o.rtts.iter().filter(|r| r.0 < passed).count();
             assert!(reports >= 3, "{seed}: {reports}");
         }
+    }
+
+    /// The first climb at the default 6 Mbit/s, P frames of 0.9 of the target (a game's): per seed,
+    /// when the target got to 4.5 Mbit/s, the share dropped and the time stalled.
+    fn first_climb(tuning: Tuning, link_bps: u32, model: &Model, seeds: u64) -> Vec<[f64; 3]> {
+        let sc = Scenario {
+            link: vec![(Duration::ZERO, link_bps)],
+            ..scenario("C", 20)
+        };
+        let model = Model {
+            ceiling_bps: 6_000_000,
+            qp_ceiling_bps: 0.0,
+            ..*model
+        };
+        over_seeds(seeds, |seed| {
+            let mut control = Current::new(model.ceiling_bps, tuning);
+            let o = run(&sc, &mut control, &model, DEFAULT_PACER_FACTOR, seed);
+            let s = o.summary(model.ceiling_bps, None);
+            let there = o.changes.iter().find(|c| c.2 >= 4_490_000);
+            [
+                there.map_or(f64::INFINITY, |c| c.0.as_secs_f64()),
+                s.dropped_share * 100.0,
+                s.stall_time.as_secs_f64(),
+            ]
+        })
+    }
+
+    fn mean_of(runs: &[[f64; 3]], i: usize) -> f64 {
+        runs.iter().map(|r| r[i]).sum::<f64>() / runs.len() as f64
+    }
+
+    /// With room (and with a 300 ms RTT) the fast start gets to 4.5 Mbit/s 2 s earlier or more, and
+    /// drops nothing.
+    #[test]
+    fn test_the_fast_start_is_faster_on_a_link_with_room() {
+        for one_way in [50 * MS, 150 * MS] {
+            let model = Model {
+                one_way,
+                ..Model::default()
+            };
+            let climb = |tuning| first_climb(tuning, 100_000_000, &model, 20);
+            let now = climb(Tuning::default());
+            let before = climb(Tuning::before_fast_start());
+            let (a, b) = (mean_of(&now, 0), mean_of(&before, 0));
+            assert!(a <= 8.5 && b - a >= 2.0, "{one_way:?}: {b} -> {a}");
+            assert!(now.iter().all(|r| r[1] == 0.0 && r[2] == 0.0));
+        }
+    }
+
+    /// What it costs a link that cannot carry it, the mean of links 0.5 Mbit/s apart (where a step
+    /// meets one link's rate is chance): on 2-3 Mbit/s about 1.5 points more dropped and 0.4 s more
+    /// stalled in the first 20 s (150 seeds, `examples/fast-start.rs --sweep --fill 0.9`), on 5-6
+    /// nothing. A start at 4 Mbit/s would drop 26% on 2-3.
+    #[test]
+    fn test_what_the_fast_start_costs_a_weak_link() {
+        let model = Model::default();
+        let more = |links: [u32; 3]| {
+            let of = |tuning: Tuning| {
+                let all = links
+                    .map(|bps| first_climb(tuning, bps, &model, 40))
+                    .concat();
+                [mean_of(&all, 1), mean_of(&all, 2)]
+            };
+            let (now, before) = (of(Tuning::default()), of(Tuning::before_fast_start()));
+            [now[0] - before[0], now[1] - before[1]]
+        };
+        let [dropped, stalled] = more([2_000_000, 2_500_000, 3_000_000]);
+        assert!(dropped <= 2.5 && stalled <= 1.0, "{dropped} {stalled}");
+        let [dropped, stalled] = more([5_000_000, 5_500_000, 6_000_000]);
+        assert!(dropped <= 0.3 && stalled <= 0.3, "{dropped} {stalled}");
     }
 
     /// Seeds 1-20 of a scenario with `rule` for the IDR before the PLI, a thread per seed.
@@ -3923,7 +4020,8 @@ mod tests {
 
     /// Item 51 on E2, 20 seeds: the median stall at most 2 s, its p90 (the 18th) at most 3 s (4
     /// without); the IDRs asked for with the picture broken but in seeds 2, 7, 8, 14, 16 and 17 (it
-    /// had just been mended; 2 and 8 at a loss of 10%), 1 s or more after the last one, once in 5 s.
+    /// had just been mended; 2 and 8 at a loss of 10%), 1 s or more after the last one, once in 5
+    /// s.
     #[test]
     fn test_item_51_e2_stalls_less() {
         let rule = proactive_idr::Rule::default();
