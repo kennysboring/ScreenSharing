@@ -366,6 +366,16 @@ impl EncodeStats {
     }
 }
 
+/// `1600x900, target 6000 kbit/s`: what the encoder is set to now, at the end of its statistics
+/// lines so that two tests can be compared. The target is the CBR rate or the VBR peak.
+fn describe_encoder((width, height): (u32, u32), rate_control: RateControl) -> String {
+    let rate = rate_control.peak_bits_per_second().map_or_else(
+        || "fixed QP".to_owned(),
+        |bps| format!("target {} kbit/s", bps / 1000),
+    );
+    format!("{width}x{height}, {rate}")
+}
+
 /// The QP of an encoded frame: its first slice's (see `vaapi_encoder::bitstream::slice_qp`).
 fn frame_qp(nals: &[Nal]) -> Option<u8> {
     nals.iter()
@@ -1258,10 +1268,19 @@ impl State {
         }
     }
 
+    /// [`describe_encoder`] of the running encoder; `-` without one.
+    fn encoder_now(&self) -> String {
+        match (&self.encoding, &self.picture) {
+            (Some(e), Some(p)) => describe_encoder((p.width, p.height), e.options.rate_control),
+            _ => "-".to_owned(),
+        }
+    }
+
     /// The encoder's last second, when the statistics interval is longer (the streamer's 10 s):
-    /// frames, IDRs, skips, rate, P and IDR sizes, QP. Nothing while nothing was due.
+    /// frames, IDRs, skips, rate, P and IDR sizes, QP, size and target. Nothing while nothing was due.
     fn report_second(&mut self) {
         let now = Instant::now();
+        let set_to = self.encoder_now();
         let s = &mut self.stats;
         let elapsed = s.second_start.replace(now).map(|t| now - t);
         let e = std::mem::take(&mut s.second_encode);
@@ -1273,7 +1292,7 @@ impl State {
         }
         eprintln!(
             "capture: second: {} frames ({} IDR, {} skipped), {:.0} kbit/s | P avg {:.1} KB, IDR \
-             avg {:.1} KB | {}",
+             avg {:.1} KB | {} | {set_to}",
             e.frames,
             e.idrs,
             e.skipped,
@@ -1288,6 +1307,7 @@ impl State {
     fn report(&mut self) {
         let now = Instant::now();
         let window = self.stats.window_start.replace(now).map(|t| now - t);
+        let set_to = self.encoder_now();
         #[cfg(feature = "diagnostics")]
         let identical = self.identical.as_mut();
         let s = &mut self.stats;
@@ -1337,11 +1357,11 @@ impl State {
             } else {
                 0.0
             };
-            // The P size, QP and skips go last: older readers of this line stop before them
+            // The P size and all after it go last: older readers of this line stop before them
             eprintln!(
                 "capture:   encode: {} frames ({} IDR, avg {:.1} KB, {} keepalive), avg \
                  {encode_avg:.2} ms, max {:.2} ms, {:.0} kbit/s, {} | pts lag avg {lag_avg:.2} \
-                 ms, max {:.2} ms, unusable {} | P avg {:.1} KB, {}, skipped {}, IDRs held {}",
+                 ms, max {:.2} ms, unusable {} | P avg {:.1} KB, {}, skipped {}, IDRs held {} | {set_to}",
                 e.frames,
                 e.idrs,
                 e.idr_avg_kb(),
@@ -1951,6 +1971,21 @@ mod tests {
     use super::*;
 
     const MS: i64 = 1_000_000;
+
+    #[test]
+    fn test_the_statistics_say_the_size_and_the_target() {
+        let vbr = RateControl::Vbr {
+            peak_bits_per_second: 6_000_000,
+        };
+        assert_eq!(
+            describe_encoder((1600, 900), vbr),
+            "1600x900, target 6000 kbit/s"
+        );
+        assert_eq!(
+            describe_encoder((1280, 720), RateControl::Cqp),
+            "1280x720, fixed QP"
+        );
+    }
 
     #[test]
     fn test_pts_gaps_in_the_statistics() {

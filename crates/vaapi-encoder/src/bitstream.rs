@@ -466,6 +466,13 @@ mod tests {
             (1280, 536),
             (720, 1280),
             (1366, 768),
+            // 900 rows are 56.25 macroblocks: 912 coded. And screens that are not 16:9 there
+            (1600, 900),
+            (1440, 900),
+            (1126, 900),
+            (1600, 676),
+            (1600, 670),
+            (900, 1600),
         ] {
             let (sps, _) = build_headers(width, height, Level::L4, Vui::default()).unwrap();
             let bytes = sps_bytes(&sps).unwrap();
@@ -480,10 +487,26 @@ mod tests {
     }
 
     #[test]
+    fn test_900_rows_are_912_coded_and_12_cropped() {
+        let (sps, _) = build_headers(1600, 900, Level::L4, Vui::default()).unwrap();
+        assert_eq!((sps.width(), sps.height()), (1600, 912));
+        assert!(sps.frame_cropping_flag);
+        // In units of 2 rows (4:2:0, frames only)
+        assert_eq!(sps.frame_crop_bottom_offset, 6);
+        let others = [
+            sps.frame_crop_top_offset,
+            sps.frame_crop_left_offset,
+            sps.frame_crop_right_offset,
+        ];
+        assert_eq!(others, [0; 3]);
+    }
+
+    #[test]
     fn test_level_for() {
         assert_eq!(level_for(1920, 1080, 30) as u8, Level::L4 as u8);
         assert_eq!(level_for(1920, 1080, 60) as u8, Level::L4_2 as u8);
         assert_eq!(level_for(1280, 720, 60) as u8, Level::L4 as u8);
+        assert_eq!(level_for(1600, 900, 30) as u8, Level::L4 as u8);
     }
     /// A slice NAL (no start code) as the firmware might write it: `idr` or P, with an
     /// override, list modifications ((idc, value) before the closing 3), adaptive marking

@@ -475,7 +475,7 @@ SCREENSHARING_ROOM_SECRET_FILE=~/.config/screensharing/room-secret-stream \
   target/release/streamer-client https://SERVER_NAME --source screen --audio
 ```
 
-It asks for the mode (`--mode game` or `--mode watch` skips the question), then for the screen.
+It asks for the mode (`--mode game`, `balanced` or `watch` skips the question), then for the screen.
 
 The sound is that of every program playing on this PC, with these exceptions:
 

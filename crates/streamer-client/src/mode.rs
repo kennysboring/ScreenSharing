@@ -1,10 +1,11 @@
-//! The two ways to send the screen, `--mode` or the menu that asks for it: 720p for heavy games,
-//! 1080p for videos and light games. A mode is only the largest picture sent: the capture scales
-//! a larger screen down to it, and never scales one up (`vaapi_encoder::scale`).
+//! The ways to send the screen, `--mode` or the menu that asks for it: 720p for heavy games, 900p
+//! for games where 720p is not sharp enough, 1080p for videos and light games. A mode is only the
+//! largest picture sent: the capture scales a larger screen down to it, and never scales one up
+//! (`vaapi_encoder::scale`).
 //!
 //! A heavy game in 1080p at 30 fps made P-frames of ~20 KB with the QP already at 41, ~5 Mbit/s
 //! (Deadlock, 2026-12-27): with less than that the encoder skips frames. 720p has 44% of the
-//! pixels.
+//! pixels, 900p 69%.
 
 use std::io::{self, BufRead, Write};
 use vaapi_encoder::scale::{self, Bounds};
@@ -13,16 +14,19 @@ use vaapi_encoder::scale::{self, Bounds};
 pub enum Mode {
     /// 720p, for heavy games
     Game,
+    /// 900p, for games where 720p is not sharp enough
+    Balanced,
     /// 1080p, for videos and light games
     Watch,
 }
 
 const MENU: &str = "\
 What will you share?
-  1) game   720p, for heavy games: fewer pixels, so the motion stays smooth
-  2) watch  1080p, for videos and light games: the sharper picture
+  1) game      720p, for heavy games: fewer pixels, so the motion stays smooth
+  2) watch     1080p, for videos and light games: the sharpest picture
+  3) balanced  900p, for games on a good network: sharper than 720p, lighter than 1080p
 ";
-const QUESTION: &str = "Mode [1 or 2]: ";
+const QUESTION: &str = "Mode [1, 2 or 3]: ";
 
 #[cfg_attr(not(feature = "screen"), allow(dead_code))]
 impl Mode {
@@ -30,6 +34,7 @@ impl Mode {
     pub fn from_option(text: &str) -> Option<Self> {
         match text {
             "game" => Some(Self::Game),
+            "balanced" => Some(Self::Balanced),
             "watch" => Some(Self::Watch),
             _ => None,
         }
@@ -40,6 +45,7 @@ impl Mode {
         match line.trim().to_ascii_lowercase().as_str() {
             "1" => Some(Self::Game),
             "2" => Some(Self::Watch),
+            "3" => Some(Self::Balanced),
             name => Self::from_option(name),
         }
     }
@@ -48,6 +54,7 @@ impl Mode {
     pub fn bounds(self) -> Bounds {
         match self {
             Self::Game => scale::HD,
+            Self::Balanced => scale::HD_PLUS,
             Self::Watch => scale::FULL_HD,
         }
     }
@@ -56,12 +63,13 @@ impl Mode {
     pub fn describe(self) -> &'static str {
         match self {
             Self::Game => "game (720p)",
+            Self::Balanced => "balanced (900p)",
             Self::Watch => "watch (1080p)",
         }
     }
 }
 
-/// The mode without `--mode`: asked on a terminal, until the answer is one of the two; 1080p,
+/// The mode without `--mode`: asked on a terminal, until the answer is one of them; 1080p,
 /// saying so, when there is nobody to ask (`terminal` false, or the input ended).
 ///
 /// The question ends without a new line, and the output may be a pipe (`tee`): it is flushed
@@ -73,7 +81,7 @@ pub fn choose(terminal: bool, input: &mut impl BufRead, output: &mut impl Write)
             .and_then(|()| output.flush());
     };
     if !terminal {
-        say("mode: watch (1080p): no terminal to ask on; choose with --mode game|watch\n");
+        say("mode: watch (1080p): no terminal to ask on; choose with --mode game|balanced|watch\n");
         return Mode::Watch;
     }
     say(MENU);
@@ -85,14 +93,14 @@ pub fn choose(terminal: bool, input: &mut impl BufRead, output: &mut impl Write)
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Ok(n) if n > 0 => {}
             Ok(_) | Err(_) => {
-                say("\nmode: watch (1080p): no answer; choose with --mode game|watch\n");
+                say("\nmode: watch (1080p): no answer; choose with --mode game|balanced|watch\n");
                 return Mode::Watch;
             }
         }
         if let Some(mode) = Mode::from_answer(&String::from_utf8_lossy(&line)) {
             return mode;
         }
-        say("Please answer 1 or 2.\n");
+        say("Please answer 1, 2 or 3.\n");
     }
 }
 
@@ -112,7 +120,7 @@ pub async fn ask() -> Result<Mode, String> {
         .map_err(|e| format!("asking for the mode: {e}"))?;
     chosen
         .await
-        .map_err(|_| "asking for the mode failed: use --mode game|watch".to_owned())
+        .map_err(|_| "asking for the mode failed: use --mode game|balanced|watch".to_owned())
 }
 
 #[cfg(test)]
@@ -196,21 +204,29 @@ mod tests {
             (b"2\n", Mode::Watch),
             (b" Game \r\n", Mode::Game),
             (b"WATCH\n", Mode::Watch),
+            (b"3\n", Mode::Balanced),
+            (b"Balanced\n", Mode::Balanced),
             (b"1", Mode::Game),
         ] {
             let (chosen, text) = answers(&[line]);
             assert_eq!(chosen, mode, "{line:?}");
             assert_eq!(text, format!("{MENU}{QUESTION}"));
         }
-        assert!(MENU.contains("720p, for heavy games") && MENU.contains("1080p, for videos"));
+        for says in [
+            "1) game      720p, for heavy games",
+            "2) watch     1080p, for videos",
+            "3) balanced  900p, for games on a good network",
+        ] {
+            assert!(MENU.contains(says), "{says}");
+        }
     }
 
     #[test]
     fn test_a_wrong_answer_is_asked_again() {
-        let (mode, text) = answers(&[b"\n", b"3\n", b"12\n", b"\xff\n", b"1\n"]);
+        let (mode, text) = answers(&[b"\n", b"4\n", b"12\n", b"\xff\n", b"1\n"]);
         assert_eq!(mode, Mode::Game);
         assert_eq!(text.matches(QUESTION).count(), 5);
-        assert_eq!(text.matches("Please answer 1 or 2.").count(), 4);
+        assert_eq!(text.matches("Please answer 1, 2 or 3.").count(), 4);
         assert_eq!(text.matches(MENU).count(), 1, "the menu once");
     }
 
@@ -222,7 +238,7 @@ mod tests {
         assert_eq!(mode, Mode::Watch);
         let text = String::from_utf8(output).unwrap();
         assert!(
-            text.contains("1080p") && text.contains("--mode game|watch"),
+            text.contains("1080p") && text.contains("--mode game|balanced|watch"),
             "{text}"
         );
         assert!(!text.contains(QUESTION));
@@ -235,6 +251,7 @@ mod tests {
     #[test]
     fn test_what_each_mode_sends_of_a_1080p_screen() {
         assert_eq!(Mode::Game.bounds().fit(1920, 1080), (1280, 720));
+        assert_eq!(Mode::Balanced.bounds().fit(1920, 1080), (1600, 900));
         assert_eq!(Mode::Watch.bounds().fit(1920, 1080), (1920, 1080));
     }
 }

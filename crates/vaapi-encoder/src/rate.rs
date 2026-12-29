@@ -258,6 +258,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_what_a_6_mbit_peak_asks_of_the_driver() {
+        let vbr = RateControl::Vbr {
+            peak_bits_per_second: 6_000_000,
+        };
+        let p = vbr.params(30).unwrap();
+        assert_eq!(p.bits_per_second, 6_000_000);
+        assert_eq!(p.mesa_target_bits_per_second(), 4_200_000);
+        assert_eq!(p.vbv_bits, 3_000_000);
+        assert_eq!((p.min_qp, p.max_qp), (MIN_QP, MAX_QP));
+    }
+
+    #[test]
     fn test_a_qp_ceiling_other_than_42() {
         assert!(validate_max_qp(26).is_ok());
         assert!(validate_max_qp(51).is_ok());

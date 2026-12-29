@@ -15,6 +15,11 @@ pub const HD: Bounds = Bounds {
     long: 1280,
     short: 720,
 };
+/// 1600x900, or 900x1600 for a screen on its side.
+pub const HD_PLUS: Bounds = Bounds {
+    long: 1600,
+    short: 900,
+};
 /// 1920x1080, or 1080x1920 for a screen on its side.
 pub const FULL_HD: Bounds = Bounds {
     long: 1920,
@@ -76,8 +81,32 @@ mod tests {
     }
 
     #[test]
+    fn test_common_screens_at_900_rows() {
+        for (screen, sent) in [
+            ((1920, 1080), (1600, 900)),
+            ((2560, 1440), (1600, 900)),
+            ((3840, 2160), (1600, 900)),
+            // 16:10, 4:3, 21:9 and 32:9
+            ((1920, 1200), (1440, 900)),
+            ((1600, 1200), (1200, 900)),
+            ((2560, 1080), (1600, 676)),
+            ((3440, 1440), (1600, 670)),
+            ((5120, 1440), (1600, 450)),
+            ((1080, 1920), (900, 1600)),
+            // Never made larger
+            ((1600, 900), (1600, 900)),
+            ((1366, 768), (1366, 768)),
+            ((1280, 1024), (1126, 900)),
+            ((1280, 720), (1280, 720)),
+            ((800, 600), (800, 600)),
+        ] {
+            assert_eq!(HD_PLUS.fit(screen.0, screen.1), sent, "{screen:?}");
+        }
+    }
+
+    #[test]
     fn test_every_size_is_even_within_bounds_in_proportion_and_not_larger() {
-        for bounds in [HD, FULL_HD] {
+        for bounds in [HD, HD_PLUS, FULL_HD] {
             for width in (2..8192).step_by(37) {
                 for height in (2..8192).step_by(41) {
                     let (w, h) = bounds.fit(width, height);

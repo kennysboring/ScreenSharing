@@ -4157,6 +4157,36 @@ mod tests {
         assert_eq!(d[13].target_bps, 4_000_000);
     }
 
+    /// `--bitrate 6M` on a clean link: how far the target goes with an encoder that sends `share`
+    /// of it (the VBR aims at 0.7), and when it gets there.
+    fn climb_to_6_mbit(share: f64) -> (u32, Option<usize>) {
+        let mut c = RateController::new(FLOOR_1080P30_BPS, 6_000_000, Tuning::default());
+        let mut reached = None;
+        for second in 0..180 {
+            let sent = (f64::from(c.target_bps()) * share) as u64;
+            let d = run(&mut c, second, [at_rate(sent)]);
+            if d[0].target_bps == 6_000_000 {
+                reached.get_or_insert(second as usize);
+            }
+        }
+        (c.target_bps(), reached)
+    }
+
+    #[test]
+    fn test_a_6_mbit_ceiling_is_reached_only_with_content_that_fills_the_target() {
+        // Filling it: 1.5 Mbit/s and then 360 kbit/s more each second
+        assert_eq!(climb_to_6_mbit(1.0), (6_000_000, Some(13)));
+        // At the VBR's own average the cap (1.5 x what is sent) is 5% over the target: slower
+        let (target, reached) = climb_to_6_mbit(0.7);
+        assert_eq!(target, 6_000_000);
+        assert!(
+            reached.is_some_and(|s| (25..=40).contains(&s)),
+            "{reached:?}"
+        );
+        // Under 2/3 of it the cap is under the target: it stays where it is
+        assert_eq!(climb_to_6_mbit(0.6), (FLOOR_1080P30_BPS, None));
+    }
+
     #[test]
     fn test_no_climb_during_the_wait_after_a_decrease() {
         let mut c = plain_at(4_000_000);

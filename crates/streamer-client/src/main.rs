@@ -50,7 +50,7 @@ use webrtc::peer_connection::RTCIceCandidateInit;
 const FRAME_CHANNEL_CAPACITY: usize = 30;
 
 const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port> \
-                     [--source file|vaapi-test|screen] [--mode game|watch] \
+                     [--source file|vaapi-test|screen] [--mode game|balanced|watch] \
                      [--gop-seconds N] [--forget-screen] [--rate-control cqp|cbr|vbr] \
                      [--bitrate N[k|M]] [--pacer-factor F] [--allow-unsafe-kernel] \
                      [--audio [--audio-exclude PROGRAM]... [--audio-allow PROGRAM]... \
@@ -204,8 +204,9 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
             }
             "--mode" => {
                 let mode = args.next().as_deref().and_then(Mode::from_option);
-                options.mode =
-                    Some(mode.ok_or_else(|| format!("--mode needs game or watch\n{USAGE}"))?);
+                options.mode = Some(
+                    mode.ok_or_else(|| format!("--mode needs game, balanced or watch\n{USAGE}"))?,
+                );
             }
             "--gop-seconds" => {
                 let seconds = args
@@ -1205,16 +1206,23 @@ mod tests {
     }
 
     #[test]
-    fn test_mode_is_for_the_screen_and_one_of_two() {
+    fn test_mode_is_for_the_screen_and_one_of_three() {
         let screen =
             |more: &[&str]| parse(&[&["127.0.0.1:3000", "--source", "screen"][..], more].concat());
         assert_eq!(screen(&[]).expect("asked later").mode, None);
-        for (name, mode) in [("game", Mode::Game), ("watch", Mode::Watch)] {
+        for (name, mode) in [
+            ("game", Mode::Game),
+            ("balanced", Mode::Balanced),
+            ("watch", Mode::Watch),
+        ] {
             assert_eq!(screen(&["--mode", name]).expect("valid").mode, Some(mode));
         }
         for wrong in [&["--mode"][..], &["--mode", "1"], &["--mode", "--audio"]] {
             let refused = screen(wrong).unwrap_err();
-            assert!(refused.contains("--mode needs game or watch"), "{refused}");
+            assert!(
+                refused.contains("--mode needs game, balanced or watch"),
+                "{refused}"
+            );
         }
         for source in ["file", "vaapi-test"] {
             let args = ["127.0.0.1:3000", "--mode", "game", "--source", source];
@@ -1227,13 +1235,14 @@ mod tests {
     #[cfg(feature = "vaapi")]
     #[test]
     fn test_the_mode_does_not_change_the_bitrate() {
-        for mode in ["game", "watch"] {
+        for mode in ["game", "balanced", "watch"] {
             let peak = |more: &[&str]| {
                 let args = ["127.0.0.1:3000", "--source", "screen", "--mode", mode];
                 let options = parse(&[&args[..], more].concat()).expect("valid");
                 options.rate_control().peak_bits_per_second()
             };
             assert_eq!(peak(&[]), Some(4_000_000));
+            assert_eq!(peak(&["--bitrate", "6M"]), Some(6_000_000));
             assert_eq!(peak(&["--bitrate", "8M"]), Some(8_000_000));
             assert_eq!(peak(&["--bitrate", "20M"]), Some(20_000_000));
         }

@@ -252,6 +252,11 @@ mod tests {
         assert!((p.bytes_per_second - 650_000.0).abs() < 1e-6); // 5.2 Mbit/s
         assert_eq!(p.keyframe_bytes_per_second, 1_500_000.0); // 12 Mbit/s
         assert!((p.depth_bytes - 25_000.0).abs() < 1e-6, "{}", p.depth_bytes);
+        // --bitrate 6M: 7.8 Mbit/s, 18 for a keyframe, and a burst of 37.5 KB
+        let six = Pacing::for_stream(6_000_000, 30, DEFAULT_PACER_FACTOR);
+        assert_eq!(six.bytes_per_second, 975_000.0);
+        assert_eq!(six.keyframe_bytes_per_second, 2_250_000.0);
+        assert_eq!(six.depth_bytes, 37_500.0);
         // A sustained rate over the boost (a test factor): keyframes are not slowed down
         let fast = Pacing::for_stream(4_000_000, 30, 3.5);
         assert_eq!(fast.bytes_per_second, 1_750_000.0);

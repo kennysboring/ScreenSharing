@@ -264,13 +264,21 @@ mod tests {
             describe_sizes(sizes),
             "captured 1920x1080, sending 1280x720"
         );
+        let sizes = Sizes {
+            sent: Mode::Balanced.bounds().fit(1920, 1080),
+            ..sizes
+        };
+        assert_eq!(
+            describe_sizes(sizes),
+            "captured 1920x1080, sending 1600x900"
+        );
     }
 
-    /// Whatever the screen, neither mode sends more than level 4.0 allows at 30 fps: the level of
+    /// Whatever the screen, no mode sends more than level 4.0 allows at 30 fps: the level of
     /// the SDP offer still holds if the capture changes size while it runs.
     #[test]
-    fn test_both_modes_stay_at_level_4() {
-        for mode in [Mode::Game, Mode::Watch] {
+    fn test_every_mode_stays_at_level_4() {
+        for mode in [Mode::Game, Mode::Balanced, Mode::Watch] {
             for (w, h) in [
                 (1920, 1080),
                 (1920, 1200),
