@@ -91,7 +91,8 @@ becomes() {
 mic() {
     tone Music musicplayer 700
     tone Firefox firefox 440
-    sleep 1; probe mic 9 --audio-allow firefox --audio-allow-mic firefox; sleep 2.5
+    # Allowed by name, which is not to be kept in a call
+    sleep 1; probe mic 9 --audio-allow firefox; sleep 2.5
     # The same browser records, and the call's voices come from another stream of its own
     tone Firefox firefox 3000 mic; sleep 2.5; stop $last
     wait $probe
@@ -157,6 +158,52 @@ wine() {
     tone Discord.exe wine64-preloader 3000 mic
     wait $probe
 }
+# All that can be turned on is, and Discord plays in every way there is: by itself, through the
+# PulseAudio server, in Wine, and inside what others play again or record
+everything() {
+    tone mpv mpv 440
+    tone Discord Discord 3000
+    pulse_tone vesktop vesktop 3400
+    tone Discord.exe wine64-preloader 3000 mic
+    tone Effects easyeffects 4200
+    tone Recorder recorder 1500 records
+    tone Zoom zoom 1900
+    tone Chromium electron37 2300
+    tone Firefox firefox 700 mic
+    pw-loopback --capture-props='{ stream.capture.sink = true target.object = speakers }' \
+        --playback-props='{ target.object = othersink }' >>tone.log 2>&1 & tones+=("$!")
+    sleep 1.5
+    probe everything 8 --audio-allow Effects --audio-allow Recorder --audio-allow pw-loopback \
+        --switch 1.5 on all --switch 1.6 call-on all
+    sleep 4; snapshot everything
+    wait $probe
+}
+# Turned off and on while it plays; Discord is asked for too
+switch() {
+    tone mpv mpv 440; tone Music musicplayer 700; tone Discord Discord 3000
+    sleep 1; probe switch 8 --switch 1 on Discord --switch 2.5 off mpv --switch 5 on mpv
+    wait $probe
+}
+# The same, before it ever plays
+exclude() {
+    tone mpv mpv 440; tone Music musicplayer 700
+    sleep 1; probe exclude 5 --audio-exclude mpv --audio-allow mpv --switch 2.5 on mpv
+    wait $probe
+}
+# A browser starts a call, is kept in it, and no longer
+incall() {
+    tone Music musicplayer 700; tone Firefox firefox 440
+    sleep 1; probe incall 9 --switch 5 call-on Firefox --switch 7 call-off Firefox; sleep 2
+    tone Firefox firefox 1900 mic
+    wait $probe
+}
+# A game opens the microphone for its voice chat
+gamemic() {
+    tone Game game 440
+    sleep 1; probe gamemic 6; sleep 2
+    tone Game game 1900 mic
+    wait $probe
+}
 crash() {
     tone mpv mpv 440; tone Discord Discord 3000
     sleep 1; probe crash 16; sleep 3
@@ -174,7 +221,7 @@ manager() {
 }
 
 scenarios=("$@")
-[ ${#scenarios[@]} -gt 0 ] || scenarios=(mix control reopen late becomes mic wine churn intruder stuck manager crash)
+[ ${#scenarios[@]} -gt 0 ] || scenarios=(mix control reopen late becomes mic everything switch exclude incall gamemic wine churn intruder stuck manager crash)
 daemon
 for scenario in "${scenarios[@]}"; do echo "== $scenario"; "$scenario"; quiet; done
 # What the probe refuses

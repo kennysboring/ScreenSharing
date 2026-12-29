@@ -1,17 +1,29 @@
-//! Local control panel: shows the room state and the viewer count at http://127.0.0.1:8787.
+//! Local control panel at http://127.0.0.1:8787: shows the room state and the viewer count, and
+//! switches the programs whose sound goes into the stream.
+//!
+//! Every web page open on this PC can send requests here, so all of them need a loopback
+//! connection, our Host (see [`ALLOWED_HOSTS`]) and, if they say it, our Origin; those that change
+//! something need the Origin, and a token that is new in every run and only our page has.
 
 use axum::{
     Json, Router,
-    extract::{Request, State},
-    http::{StatusCode, header::HOST},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State},
+    http::{
+        HeaderMap, HeaderName, Method, StatusCode,
+        header::{
+            CACHE_CONTROL, CONTENT_SECURITY_POLICY, HOST, ORIGIN, REFERRER_POLICY,
+            X_CONTENT_TYPE_OPTIONS,
+        },
+    },
     middleware::{self, Next},
-    response::{Html, Response},
+    response::{Html, IntoResponse, Response},
     routing::get,
 };
-use common::{ServerToHost, ViewerId};
-use serde::Serialize;
+use common::{ServerToHost, ViewerId, secret::ct_eq};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
+    net::SocketAddr,
     sync::{Arc, Mutex},
 };
 
@@ -46,6 +58,76 @@ pub struct Panel {
 
 pub type SharedPanel = Arc<Mutex<Panel>>;
 
+/// The programs' sound, as the panel shows and switches it.
+pub trait Sound: Send + Sync {
+    fn view(&self) -> SoundView;
+    /// Counts at once. It can wait for the disk.
+    fn switch(&self, id: &str, switch: Switch) -> Result<(), SwitchError>;
+}
+
+/// `None` without `--audio`, or with the test tone.
+pub type PanelSound = Option<Arc<dyn Sound>>;
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundView {
+    /// Why there is no sound at all
+    pub failure: Option<String>,
+    /// Why the stream has no sound though something plays
+    pub silent: Option<String>,
+    /// What went wrong with the stored choices
+    pub store_problem: Option<String>,
+    pub programs: Vec<ProgramView>,
+}
+
+/// A program playing. Its texts are the program's word: never to be shown as HTML.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProgramView {
+    pub id: String,
+    pub name: String,
+    /// Its sound goes into the stream now
+    pub captured: bool,
+    /// Turned on: a browser can be, and be out during a call
+    pub on: bool,
+    /// Why it is not captured
+    pub reason: Option<String>,
+    pub can_switch: bool,
+    /// A browser's: whether it stays in while it uses the microphone
+    pub in_call: Option<bool>,
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Switch {
+    Sound(bool),
+    InCall(bool),
+}
+
+#[cfg_attr(not(all(feature = "audio", feature = "screen")), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchError {
+    NotPlaying,
+    /// Nothing lets it in, or it is not a browser to keep in a call
+    Never,
+}
+
+/// The body of a change.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SwitchRequest {
+    id: String,
+    what: What,
+    on: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum What {
+    Sound,
+    InCall,
+}
+
 /// Only on this machine: the panel shows the viewer link, which holds the room id.
 const PANEL_ADDR: &str = "127.0.0.1:8787";
 pub const PANEL_URL: &str = "http://127.0.0.1:8787";
@@ -55,31 +137,118 @@ pub const PANEL_URL: &str = "http://127.0.0.1:8787";
 /// viewer link from the visitor's browser. No CORS headers are sent either.
 const ALLOWED_HOSTS: [&str; 2] = ["127.0.0.1:8787", "localhost:8787"];
 
-fn host_allowed(request: &Request) -> bool {
-    request
-        .headers()
-        .get(HOST)
-        .and_then(|h| h.to_str().ok())
-        .is_some_and(|h| ALLOWED_HOSTS.iter().any(|a| a.eq_ignore_ascii_case(h)))
+/// Where the page puts the token. A page of another origin cannot send it without asking first
+/// (CORS), and nothing here answers that.
+const TOKEN_HEADER: HeaderName = HeaderName::from_static("x-panel-token");
+/// More than any change needs.
+const MAX_BODY: usize = 4096;
+
+fn is_our_host(host: &str) -> bool {
+    ALLOWED_HOSTS.iter().any(|a| a.eq_ignore_ascii_case(host))
 }
 
-async fn only_local_host(request: Request, next: Next) -> Result<Response, StatusCode> {
-    if !host_allowed(&request) {
+fn from_loopback(request: &Request) -> bool {
+    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
+    peer.is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback())
+}
+
+fn host_allowed(headers: &HeaderMap) -> bool {
+    let mut hosts = headers.get_all(HOST).iter();
+    let host = hosts.next().and_then(|h| h.to_str().ok());
+    hosts.next().is_none() && host.is_some_and(is_our_host)
+}
+
+/// Browsers say the Origin of every change, and not of the page's own reads.
+fn origin_allowed(headers: &HeaderMap, method: &Method) -> bool {
+    let mut origins = headers.get_all(ORIGIN).iter();
+    match (origins.next(), origins.next()) {
+        (None, _) => method.is_safe(),
+        (Some(origin), None) => origin
+            .to_str()
+            .ok()
+            .and_then(|origin| origin.strip_prefix("http://"))
+            .is_some_and(is_our_host),
+        _ => false,
+    }
+}
+
+async fn only_our_page(request: Request, next: Next) -> Result<Response, StatusCode> {
+    let headers = request.headers();
+    if !(from_loopback(&request)
+        && host_allowed(headers)
+        && origin_allowed(headers, request.method()))
+    {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(request).await)
 }
 
-fn panel_router(panel: SharedPanel) -> Router {
-    Router::new()
-        .route("/api/status", get(panel_status))
-        .route("/", get(panel_page))
-        .layer(middleware::from_fn(only_local_host))
-        .with_state(panel)
+#[derive(Clone)]
+struct Controls {
+    sound: PanelSound,
+    token: Arc<str>,
 }
 
-pub async fn run_panel(panel: SharedPanel) {
-    let app = panel_router(panel);
+fn new_token() -> String {
+    format!(
+        "{:032x}{:032x}",
+        rand::random::<u128>(),
+        rand::random::<u128>()
+    )
+}
+
+fn panel_router(panel: SharedPanel, sound: PanelSound, token: &str) -> Router {
+    let controls = Controls {
+        sound,
+        token: token.into(),
+    };
+    let controls = Router::new()
+        .route("/api/sound", get(sound_view).post(sound_switch))
+        .route("/", get(panel_page))
+        .with_state(controls);
+    Router::new()
+        .route("/api/status", get(panel_status))
+        .with_state(panel)
+        .merge(controls)
+        .layer(DefaultBodyLimit::max(MAX_BODY))
+        .layer(middleware::from_fn(only_our_page))
+}
+
+async fn sound_view(State(controls): State<Controls>) -> Json<Option<SoundView>> {
+    Json(controls.sound.map(|sound| sound.view()))
+}
+
+/// The token is checked before the body is read.
+async fn sound_switch(State(controls): State<Controls>, request: Request) -> Response {
+    let token = request.headers().get(TOKEN_HEADER);
+    if !token.is_some_and(|token| ct_eq(token.as_bytes(), controls.token.as_bytes())) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let change = match Json::<SwitchRequest>::from_request(request, &()).await {
+        Ok(Json(change)) => change,
+        Err(refused) => return refused.into_response(),
+    };
+    let Some(sound) = controls.sound else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let switch = match change.what {
+        What::Sound => Switch::Sound(change.on),
+        What::InCall => Switch::InCall(change.on),
+    };
+    // It waits for the disk
+    let done = tokio::task::spawn_blocking(move || sound.switch(&change.id, switch)).await;
+    let status = match done {
+        Ok(Ok(())) => StatusCode::NO_CONTENT,
+        Ok(Err(SwitchError::NotPlaying)) => StatusCode::NOT_FOUND,
+        Ok(Err(SwitchError::Never)) => StatusCode::CONFLICT,
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    status.into_response()
+}
+
+pub async fn run_panel(panel: SharedPanel, sound: PanelSound) {
+    let app = panel_router(panel, sound, &new_token())
+        .into_make_service_with_connect_info::<SocketAddr>();
 
     let listener = match tokio::net::TcpListener::bind(PANEL_ADDR).await {
         Ok(l) => l,
@@ -108,8 +277,24 @@ async fn panel_status(State(panel): State<SharedPanel>) -> Json<PanelStatus> {
     }
 }
 
-async fn panel_page() -> Html<&'static str> {
-    Html(include_str!("../static/control.html"))
+/// The page, with the token for its changes. It runs no script but its own, whatever a program
+/// calls itself, and no other page can show it in a frame to have it clicked.
+async fn panel_page(State(controls): State<Controls>) -> impl IntoResponse {
+    let nonce = new_token();
+    let page = include_str!("../static/control.html")
+        .replace("{{TOKEN}}", &controls.token)
+        .replace("{{NONCE}}", &nonce);
+    let policy = format!(
+        "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; \
+         connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    );
+    let headers = [
+        (CONTENT_SECURITY_POLICY, policy),
+        (CACHE_CONTROL, "no-store".to_owned()),
+        (REFERRER_POLICY, "no-referrer".to_owned()),
+        (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
+    ];
+    (headers, Html(page))
 }
 
 pub fn apply_server_message(panel: &mut Panel, msg: ServerToHost) {
@@ -135,21 +320,268 @@ mod tests {
     use axum::body::Body;
     use tower::ServiceExt;
 
-    async fn get_with_host(host: Option<&str>, path: &str) -> Response {
-        let panel: SharedPanel = Arc::new(Mutex::new(Panel {
+    const TOKEN: &str = "the token";
+    const OUR_ORIGIN: &str = "http://127.0.0.1:8787";
+
+    /// Remembers what it was asked to switch.
+    #[derive(Default)]
+    struct FakeSound(Mutex<Vec<(String, Switch)>>);
+
+    impl Sound for FakeSound {
+        fn view(&self) -> SoundView {
+            SoundView {
+                silent: Some("why".to_owned()),
+                programs: vec![ProgramView {
+                    id: "mpv".to_owned(),
+                    name: "<img src=x onerror=alert(1)>".to_owned(),
+                    captured: false,
+                    on: false,
+                    reason: Some("turned off".to_owned()),
+                    can_switch: true,
+                    in_call: None,
+                    notes: vec![],
+                }],
+                ..Default::default()
+            }
+        }
+
+        fn switch(&self, id: &str, switch: Switch) -> Result<(), SwitchError> {
+            match id {
+                "gone" => Err(SwitchError::NotPlaying),
+                "discord" => Err(SwitchError::Never),
+                _ => {
+                    self.0.lock().unwrap().push((id.to_owned(), switch));
+                    Ok(())
+                }
+            }
+        }
+    }
+
+    fn live_panel() -> SharedPanel {
+        Arc::new(Mutex::new(Panel {
             phase: Phase::Live {
                 viewer_link: "https://203.0.113.7/room/room-abc".to_string(),
             },
             viewers: HashSet::new(),
-        }));
+        }))
+    }
+
+    /// Sends `request` from `peer` to a panel with `sound`.
+    async fn send(sound: PanelSound, peer: &str, mut request: Request) -> Response {
+        let peer: SocketAddr = peer.parse().unwrap();
+        request.extensions_mut().insert(ConnectInfo(peer));
+        panel_router(live_panel(), sound, TOKEN)
+            .oneshot(request)
+            .await
+            .unwrap()
+    }
+
+    async fn get_with_host(host: Option<&str>, path: &str) -> Response {
         let mut request = Request::get(path);
         if let Some(host) = host {
             request = request.header(HOST, host);
         }
-        panel_router(panel)
-            .oneshot(request.body(Body::empty()).unwrap())
-            .await
-            .unwrap()
+        let request = request.body(Body::empty()).unwrap();
+        send(None, "127.0.0.1:50000", request).await
+    }
+
+    async fn body_of(response: Response) -> String {
+        let body = axum::body::to_bytes(response.into_body(), 1 << 20).await;
+        String::from_utf8(body.unwrap().to_vec()).unwrap()
+    }
+
+    /// A change as the page sends it, with these headers instead of its own.
+    fn change(host: &str, origin: Option<&str>, token: Option<&str>, body: &str) -> Request {
+        let mut request = Request::post("/api/sound")
+            .header(HOST, host)
+            .header("content-type", "application/json");
+        if let Some(origin) = origin {
+            request = request.header(ORIGIN, origin);
+        }
+        if let Some(token) = token {
+            request = request.header(TOKEN_HEADER, token);
+        }
+        request.body(Body::from(body.to_owned())).unwrap()
+    }
+
+    const OFF: &str = r#"{"id":"mpv","what":"sound","on":false}"#;
+    const LOCAL: &str = "127.0.0.1:50000";
+
+    #[tokio::test]
+    async fn test_a_change_from_our_page_is_made() {
+        let sound = Arc::new(FakeSound::default());
+        let in_call = r#"{"id":"firefox","what":"inCall","on":true}"#;
+        for (host, body) in [("127.0.0.1:8787", OFF), ("localhost:8787", in_call)] {
+            let origin = format!("http://{host}");
+            let request = change(host, Some(&origin), Some(TOKEN), body);
+            let response = send(Some(sound.clone()), LOCAL, request).await;
+            assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        }
+        assert_eq!(
+            *sound.0.lock().unwrap(),
+            [
+                ("mpv".to_owned(), Switch::Sound(false)),
+                ("firefox".to_owned(), Switch::InCall(true))
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_a_change_with_a_wrong_host_origin_token_or_address_is_refused() {
+        let sound = Arc::new(FakeSound::default());
+        let us = "127.0.0.1:8787";
+        let origin = Some(OUR_ORIGIN);
+        let token = Some(TOKEN);
+        let mut wrong = vec![
+            // DNS rebinding: the page's own domain, everywhere
+            change(
+                "evil.example:8787",
+                Some("http://evil.example:8787"),
+                token,
+                OFF,
+            ),
+            change("evil.example:8787", origin, token, OFF),
+        ];
+        for origin in [
+            None,
+            Some("null"),
+            Some(""),
+            Some("http://evil.example"),
+            Some("https://127.0.0.1:8787"),
+            Some("http://127.0.0.1"),
+            Some("http://127.0.0.1:8788"),
+            Some("http://127.0.0.1:8787.evil.example"),
+            Some("127.0.0.1:8787"),
+        ] {
+            wrong.push(change(us, origin, token, OFF));
+        }
+        for token in [
+            None,
+            Some(""),
+            Some("the toke"),
+            Some("the token "),
+            Some("x"),
+        ] {
+            wrong.push(change(us, origin, token, OFF));
+        }
+        let mut two = change(us, origin, token, OFF);
+        two.headers_mut()
+            .append(ORIGIN, "http://evil.example".parse().unwrap());
+        wrong.push(two);
+        for request in wrong {
+            let said = format!("{:?}", request.headers());
+            let response = send(Some(sound.clone()), LOCAL, request).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{said}");
+        }
+        for peer in ["192.0.2.1:50000", "[2001:db8::1]:50000"] {
+            let request = change(us, origin, token, OFF);
+            let response = send(Some(sound.clone()), peer, request).await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{peer}");
+        }
+        assert!(sound.0.lock().unwrap().is_empty(), "nothing changed");
+    }
+
+    #[tokio::test]
+    async fn test_a_change_that_cannot_be_made() {
+        let long = format!(
+            r#"{{"id":"{}","what":"sound","on":true}}"#,
+            "a".repeat(MAX_BODY)
+        );
+        for (body, status) in [
+            (r#"{"id":"gone","what":"sound","on":true}"#, 404),
+            (r#"{"id":"discord","what":"sound","on":true}"#, 409),
+            (r#"{"id":"mpv","what":"volume","on":true}"#, 422),
+            (r#"{"id":"mpv","what":"sound","on":true,"x":1}"#, 422),
+            ("{", 400),
+            (long.as_str(), 413),
+        ] {
+            let request = change("127.0.0.1:8787", Some(OUR_ORIGIN), Some(TOKEN), body);
+            let sound = Arc::new(FakeSound::default());
+            let response = send(Some(sound.clone()), LOCAL, request).await;
+            assert_eq!(response.status().as_u16(), status);
+            assert!(sound.0.lock().unwrap().is_empty());
+        }
+        // A form of another page has no JSON type, and no sound to switch without --audio
+        let mut form = change("127.0.0.1:8787", Some(OUR_ORIGIN), Some(TOKEN), OFF);
+        form.headers_mut()
+            .insert("content-type", "text/plain".parse().unwrap());
+        let response = send(Some(Arc::new(FakeSound::default())), LOCAL, form).await;
+        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        let request = change("127.0.0.1:8787", Some(OUR_ORIGIN), Some(TOKEN), OFF);
+        let response = send(None, LOCAL, request).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_another_pages_origin_cannot_read_either() {
+        for path in ["/", "/api/status", "/api/sound"] {
+            for (origin, status) in [(OUR_ORIGIN, 200), ("http://evil.example", 403)] {
+                let request = Request::get(path)
+                    .header(HOST, "127.0.0.1:8787")
+                    .header(ORIGIN, origin)
+                    .body(Body::empty())
+                    .unwrap();
+                let response = send(None, LOCAL, request).await;
+                assert_eq!(response.status().as_u16(), status, "{path} {origin}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_the_page_has_the_token_and_runs_only_its_own_script() {
+        let response = get_with_host(Some("127.0.0.1:8787"), "/").await;
+        let header = |name| response.headers()[name].to_str().unwrap().to_owned();
+        let policy = header(CONTENT_SECURITY_POLICY);
+        assert_eq!(header(CACHE_CONTROL), "no-store");
+        let page = body_of(response).await;
+        assert!(page.contains(&format!("content=\"{TOKEN}\"")));
+        assert!(!page.contains("{{"), "everything filled in");
+        let nonce = policy.split("'nonce-").nth(1).unwrap();
+        let nonce = nonce.split('\'').next().unwrap();
+        assert_eq!(page.matches("<script").count(), 1);
+        assert!(page.contains(&format!("<script nonce=\"{nonce}\">")));
+        assert!(policy.contains("default-src 'none'"));
+        assert!(policy.contains("frame-ancestors 'none'"));
+        assert_ne!(new_token(), new_token());
+        // Names reach the page as data, and it has no way to make HTML of them
+        for html in [
+            "innerHTML",
+            "outerHTML",
+            "insertAdjacentHTML",
+            "document.write",
+        ] {
+            assert!(!page.contains(html), "{html}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_the_sound_is_sent_as_data_and_null_without_it() {
+        let request = || {
+            let request = Request::get("/api/sound").header(HOST, "127.0.0.1:8787");
+            request.body(Body::empty()).unwrap()
+        };
+        let response = send(Some(Arc::new(FakeSound::default())), LOCAL, request()).await;
+        assert_eq!(response.headers()["content-type"], "application/json");
+        let view: serde_json::Value = serde_json::from_str(&body_of(response).await).unwrap();
+        assert_eq!(
+            view,
+            serde_json::json!({
+                "failure": null,
+                "silent": "why",
+                "storeProblem": null,
+                "programs": [{
+                    "id": "mpv",
+                    "name": "<img src=x onerror=alert(1)>",
+                    "captured": false,
+                    "on": false,
+                    "reason": "turned off",
+                    "canSwitch": true,
+                    "inCall": null,
+                    "notes": []
+                }]
+            })
+        );
+        assert_eq!(body_of(send(None, LOCAL, request()).await).await, "null");
     }
 
     #[tokio::test]

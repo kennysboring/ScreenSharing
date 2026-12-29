@@ -1,20 +1,25 @@
-//! Which programs' sound may go into the stream.
+//! Which programs' sound goes into the stream.
 //!
 //! The person streaming is in a Discord call with the viewers: if Discord's sound were captured,
-//! they would hear their own voices back, late. So the rules fail closed: a program is captured
-//! only if every rule lets it through, and what cannot be told apart stays out. In order:
-//! 1. a known Discord client is out, by any of its names, and no option lets it in;
-//! 2. a program that plays other programs' sound (a loopback, an equalizer) is out: Discord's
-//!    could be in it;
-//! 3. a program without a name and a binary, or with only generic ones (Electron's, Chromium's
-//!    in something that is not a browser), is out: it could be a Discord client;
-//! 4. a browser is out unless allowed by name: Discord can run in a tab, and the tabs cannot be
-//!    told apart;
-//! 5. a program using the microphone is out: it may be a call. One that is not a browser can be
-//!    allowed by name; a browser cannot, since the call may be Discord's, in a tab.
+//! they would hear their own voices back, late. So some programs never go in, whatever anyone
+//! chooses ([`Reason::is_final`]):
+//! 1. a known Discord client, by any of its names;
+//! 2. a program that plays other programs' sound (a loopback, an equalizer), or that records it
+//!    (what an output plays, another program's stream): Discord's could be in it;
+//! 3. one that has not said yet who it is.
 //!
-//! Pure functions over what the audio server says of each stream: no PipeWire here.
+//! Every other program goes in unless turned off, except three kinds that are out until turned on:
+//! 4. one that cannot be told apart from others: no name or binary, or only generic ones
+//!    (Electron's, Chromium's in something that is not a browser). It could be a Discord client
+//!    that is not on the list, so turning it on is for that very process, and never stored;
+//! 5. a known app for calls;
+//! 6. a browser while it uses the microphone: the call may be Discord's, in a tab. Keeping it is a
+//!    choice of its own, apart from the one to have the browser in at all.
+//!
+//! What was chosen is in [`Choices`]. Pure functions over what the audio server says of each
+//! stream: no PipeWire here.
 
+use crate::choices::Choices;
 use std::fmt;
 
 /// What a stream says about the program it belongs to: its own properties, or its client's where
@@ -44,23 +49,42 @@ pub struct Playback {
 }
 
 /// Why a program is not captured.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Reason {
     Discord,
     Mixer,
+    RecordsSound,
+    Pending,
     Unknown,
-    Browser,
-    Microphone,
+    CallApp,
+    InCall,
+    /// `--audio-exclude`
+    Option,
+    TurnedOff,
+}
+
+impl Reason {
+    /// No choice lets the program in.
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            Self::Discord | Self::Mixer | Self::RecordsSound | Self::Pending
+        )
+    }
 }
 
 impl fmt::Display for Reason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Discord => "Discord",
-            Self::Mixer => "plays other programs' sound",
+            Self::Discord => "Discord, never captured",
+            Self::Mixer => "plays other programs' sound, never captured",
+            Self::RecordsSound => "records other programs' sound, never captured",
+            Self::Pending => "not identified yet",
             Self::Unknown => "unknown program",
-            Self::Browser => "browser, not allowed",
-            Self::Microphone => "using the microphone",
+            Self::CallApp => "app for calls",
+            Self::InCall => "browser using the microphone",
+            Self::Option => "--audio-exclude",
+            Self::TurnedOff => "turned off",
         })
     }
 }
@@ -120,8 +144,69 @@ const MIXERS: &[&str] = &[
 /// tells one from the other is the name, the `.exe`'s.
 const WINE_LOADERS: &[&str] = &["wine", "wine64", "winepreloader", "wine64preloader"];
 
+/// Apps for calls, as whole [`words`] of a name or a binary, without the version at their end.
+/// The last line's hold other services, Discord's too if it was added to them.
+const CALL_APPS: &[&str] = &[
+    "zoom",
+    "zoomus",
+    "teams",
+    "skype",
+    "skypeforlinux",
+    "slack",
+    "telegram",
+    "whatsapp",
+    "whatsdesk",
+    "whatsie",
+    "wasistlos",
+    "zapzap",
+    "viber",
+    "mumble",
+    "teamspeak",
+    "ts3client",
+    "webex",
+    "ciscocollabhost",
+    "jitsi",
+    "jami",
+    "linphone",
+    "zoiper",
+    "twinkle",
+    "guilded",
+    "revolt",
+    "stoat",
+    "nheko",
+    "fluffychat",
+    "mattermost",
+    "rocketchat",
+    "ferdium",
+    "ferdi",
+    "franz",
+    "rambox",
+    "hamsket",
+];
+
+/// More of them, whose names are also ordinary words: only as a whole [`folded`] name.
+const CALL_APPS_WHOLE: &[&str] = &[
+    "signal",
+    "signaldesktop",
+    "orgsignalsignal",
+    "element",
+    "elementdesktop",
+    "imriotriot",
+    "wire",
+    "wiredesktop",
+    "comwirewiredesktop",
+    "session",
+    "sessiondesktop",
+    "gnomecalls",
+];
+
+/// Binaries that run many programs: which one is in the name.
+const INTERPRETERS: &[&str] = &[
+    "python", "java", "javaw", "node", "mono", "dotnet", "ruby", "perl",
+];
+
 /// Lower case, letters and digits only.
-fn folded(name: &str) -> String {
+pub(crate) fn folded(name: &str) -> String {
     name.chars()
         .filter(|c| c.is_alphanumeric())
         .flat_map(char::to_lowercase)
@@ -145,7 +230,7 @@ fn has_browser_word(name: &Option<String>) -> bool {
         .is_some_and(|name| words(name).any(|word| BROWSERS.contains(&word.as_str())))
 }
 
-fn is_discord_name(name: &str) -> bool {
+pub(crate) fn is_discord_name(name: &str) -> bool {
     let name = folded(name);
     DISCORD.iter().any(|part| name.contains(part))
 }
@@ -181,8 +266,15 @@ impl Identity {
             .any(has_browser_word)
     }
 
+    fn is_call_app(&self) -> bool {
+        self.texts().into_iter().flatten().any(|name| {
+            CALL_APPS_WHOLE.contains(&folded(name).as_str())
+                || words(name).any(|word| CALL_APPS.contains(&without_version(&word)))
+        })
+    }
+
     /// Without a name and a binary, or with one that any program could have.
-    fn is_unknown(&self) -> bool {
+    pub(crate) fn is_unknown(&self) -> bool {
         let (Some(name), Some(binary)) = (known(&self.name), known(&self.binary)) else {
             return true;
         };
@@ -224,13 +316,27 @@ impl Identity {
             || (self.pid.is_some() && self.pid == other.pid)
     }
 
+    /// What its choices go by: the binary, or the name too where the binary runs many programs.
+    /// Letters and digits, with an `@` between the two.
+    pub(crate) fn key(&self) -> String {
+        let name = known(&self.name).unwrap_or_default();
+        let binary = known(&self.binary).unwrap_or_default();
+        if self.runs_in_wine() {
+            format!("{name}@wine")
+        } else if INTERPRETERS.contains(&without_version(&binary)) {
+            format!("{name}@{}", without_version(&binary))
+        } else {
+            binary
+        }
+    }
+
     /// Nothing to tell whose it is.
     fn is_anonymous(&self) -> bool {
         self.pid.is_none() && self.texts().into_iter().all(|name| known(name).is_none())
     }
 
     /// Named by one of `allowed` ([`folded`]): the whole name or binary, whatever the case.
-    fn is_named_in(&self, allowed: &[String]) -> bool {
+    pub(crate) fn is_named_in(&self, allowed: &[String]) -> bool {
         [&self.name, &self.binary]
             .into_iter()
             .filter_map(known)
@@ -238,80 +344,78 @@ impl Identity {
     }
 }
 
-/// The programs let in by name, by the person streaming.
-#[derive(Debug, Clone, Default)]
-pub struct Allowed {
-    browsers: Vec<String>,
-    microphone: Vec<String>,
+/// Whether `folded` is the name of Wine's loader: it says nothing of what runs in it.
+pub(crate) fn is_wine_loader(folded: &str) -> bool {
+    WINE_LOADERS.contains(&folded)
 }
 
-impl Allowed {
-    /// `browsers`: the browsers to capture. `microphone`: the programs to capture even while they
-    /// use the microphone; it does nothing for a browser. An error, for the person streaming, if
-    /// one of them is a Discord client (it would stay out anyway, but they must know) or Wine's
-    /// loader (it would let in everything that runs in Wine).
-    pub fn new(browsers: &[String], microphone: &[String]) -> Result<Self, String> {
-        let list = |names: &[String]| {
-            names
-                .iter()
-                .map(|name| {
-                    if is_discord_name(name) {
-                        return Err(format!(
-                            "{name:?} is a Discord client: its sound is never captured"
-                        ));
-                    }
-                    match folded(name) {
-                        folded if folded.is_empty() => {
-                            Err(format!("{name:?} is not a program's name"))
-                        }
-                        folded if WINE_LOADERS.contains(&folded.as_str()) => Err(format!(
-                            "{name:?} runs every Wine and Proton program: give the program's own \
-                             name, like \"game.exe\""
-                        )),
-                        folded => Ok(folded),
-                    }
-                })
-                .collect::<Result<Vec<_>, _>>()
-        };
-        Ok(Self {
-            browsers: list(browsers)?,
-            microphone: list(microphone)?,
-        })
+/// Who records, and what: the owner of every recording stream.
+#[derive(Debug, Clone, Default)]
+pub struct Recording {
+    /// From a microphone
+    pub microphone: Vec<Identity>,
+    /// What an output or another program plays
+    pub sound: Vec<Identity>,
+}
+
+/// What is decided of a stream, and what the person streaming is told with it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Decision {
+    pub verdict: Verdict,
+    pub browser: bool,
+    /// It uses the microphone, or may be the one that does
+    pub microphone: bool,
+}
+
+/// Whether `playback` may be captured now. `id` is its program's, for `choices`. The answer
+/// changes when any of the others does: decide again then.
+pub fn decide(playback: &Playback, id: &str, recording: &Recording, choices: &Choices) -> Decision {
+    let program = &playback.identity;
+    let browser = program.is_browser();
+    // A recording that cannot be told whose it is may be the browser's, in a call
+    let microphone = recording
+        .microphone
+        .iter()
+        .any(|other| program.same_program(other) || (browser && other.is_anonymous()));
+    let excluded = never(playback, recording).or_else(|| {
+        let unknown = program.is_unknown();
+        match choices.sound(program, id, unknown) {
+            Some((false, true)) => Some(Reason::Option),
+            Some((false, false)) => Some(Reason::TurnedOff),
+            None if program.is_call_app() => Some(Reason::CallApp),
+            None if unknown => Some(Reason::Unknown),
+            _ if browser && microphone && !choices.in_call(program, id) => Some(Reason::InCall),
+            _ => None,
+        }
+    });
+    Decision {
+        verdict: excluded.map_or(Verdict::Capture, Verdict::Exclude),
+        browser,
+        microphone,
     }
 }
 
-/// Whether `playback` may be captured now. `recording`: who every stream recording from a
-/// microphone belongs to. The answer changes when either does: decide again then.
-pub fn decide(playback: &Playback, recording: &[Identity], allowed: &Allowed) -> Verdict {
+/// Why `playback` stays out whatever was chosen, if it does.
+fn never(playback: &Playback, recording: &Recording) -> Option<Reason> {
     let program = &playback.identity;
     if program.is_discord() {
-        return Verdict::Exclude(Reason::Discord);
+        return Some(Reason::Discord);
     }
     let mixer = known(&program.binary).is_some_and(|binary| MIXERS.contains(&binary.as_str()));
     if playback.in_link_group || mixer {
-        return Verdict::Exclude(Reason::Mixer);
+        return Some(Reason::Mixer);
     }
-    if program.is_unknown() {
-        return Verdict::Exclude(Reason::Unknown);
-    }
-    let browser = program.is_browser();
-    if browser && !program.is_named_in(&allowed.browsers) {
-        return Verdict::Exclude(Reason::Browser);
-    }
-    // A recording that cannot be told whose it is may be the browser's, in a call. No option lets
-    // a browser on the microphone in: the call may be Discord's, in a tab
-    let on_microphone = recording
+    let records = recording
+        .sound
         .iter()
-        .any(|other| program.same_program(other) || (browser && other.is_anonymous()));
-    if on_microphone && (browser || !program.is_named_in(&allowed.microphone)) {
-        return Verdict::Exclude(Reason::Microphone);
-    }
-    Verdict::Capture
+        .any(|other| program.same_program(other));
+    records.then_some(Reason::RecordsSound)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::choices::Change;
 
     fn program(name: &str, binary: &str) -> Identity {
         Identity {
@@ -328,15 +432,35 @@ mod tests {
         }
     }
 
-    fn allowed(browsers: &[&str], microphone: &[&str]) -> Allowed {
-        let owned = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
-        Allowed::new(&owned(browsers), &owned(microphone)).expect("no Discord client")
+    fn on_microphone(who: &[Identity]) -> Recording {
+        Recording {
+            microphone: who.to_vec(),
+            ..Default::default()
+        }
     }
 
-    /// With nothing recording and nothing allowed.
-    fn alone(identity: Identity) -> Verdict {
-        decide(&playing(identity), &[], &Allowed::default())
+    /// With the options `--audio-exclude`, `--audio-allow` and `--audio-allow-mic`.
+    fn options(exclude: &[&str], allow: &[&str], in_call: &[&str]) -> Choices {
+        let owned = |names: &[&str]| names.iter().map(|&n| n.to_owned()).collect::<Vec<_>>();
+        Choices::new(&owned(exclude), &owned(allow), &owned(in_call)).expect("valid names")
     }
+
+    fn verdict(identity: &Identity, recording: &Recording, choices: &Choices) -> Verdict {
+        decide(
+            &playing(identity.clone()),
+            &identity.key(),
+            recording,
+            choices,
+        )
+        .verdict
+    }
+
+    /// With nothing recording and nothing chosen.
+    fn alone(identity: Identity) -> Verdict {
+        verdict(&identity, &Recording::default(), &Choices::default())
+    }
+
+    const OUT_IN_CALL: Verdict = Verdict::Exclude(Reason::InCall);
 
     #[test]
     fn test_ordinary_programs_are_captured() {
@@ -431,13 +555,6 @@ mod tests {
     }
 
     #[test]
-    fn test_no_option_lets_a_generic_client_in() {
-        let all = allowed(&["Chromium", "electron"], &["Chromium", "electron"]);
-        let verdict = decide(&playing(program("Chromium", "electron")), &[], &all);
-        assert_eq!(verdict, Verdict::Exclude(Reason::Unknown));
-    }
-
-    #[test]
     fn test_an_incomplete_identity_is_unknown() {
         let mpv = program("mpv", "mpv");
         for identity in [
@@ -471,92 +588,195 @@ mod tests {
     }
 
     #[test]
-    fn test_browsers_are_out_unless_allowed_by_name() {
-        for (name, binary, option) in [
-            ("Firefox", "firefox", "firefox"),
-            ("Firefox", "firefox-bin", "FIREFOX"),
-            ("Google Chrome", "chrome", "google-chrome"),
-            ("Chromium", "chromium", "Chromium"),
-            ("Brave", "brave", "brave"),
+    fn test_browsers_are_in_unless_turned_off() {
+        for (name, binary) in [
+            ("Firefox", "firefox"),
+            ("Google Chrome", "chrome"),
+            ("Brave", "brave"),
         ] {
-            let browser = playing(program(name, binary));
-            let verdict = |allowed: &Allowed| decide(&browser, &[], allowed);
+            let browser = program(name, binary);
+            assert_eq!(alone(browser.clone()), Verdict::Capture, "{name}");
+            let mut choices = Choices::default();
+            choices.set(&browser.key(), Change::Sound(false));
             assert_eq!(
-                verdict(&Allowed::default()),
-                Verdict::Exclude(Reason::Browser),
+                verdict(&browser, &Recording::default(), &choices),
+                Verdict::Exclude(Reason::TurnedOff),
                 "{name}"
             );
-            assert_eq!(
-                verdict(&allowed(&[option], &[])),
-                Verdict::Capture,
-                "{name}"
-            );
-            // Another browser's name, or the option for the microphone, does not
-            for other in [allowed(&["epiphany"], &[]), allowed(&[], &[option])] {
-                assert_eq!(verdict(&other), Verdict::Exclude(Reason::Browser), "{name}");
-            }
         }
-        let flatpak = Identity {
-            portal_app_id: Some("com.brave.Browser".to_owned()),
-            ..program("Player", "player")
-        };
-        assert_eq!(alone(flatpak), Verdict::Exclude(Reason::Browser));
     }
 
     #[test]
-    fn test_an_allowed_browser_that_opens_the_microphone_goes_out_until_it_closes_it() {
-        let browser = playing(program("Firefox", "firefox"));
-        let allow = allowed(&["firefox"], &[]);
-        let verdict = |recording: &[Identity]| decide(&browser, recording, &allow);
-        assert_eq!(verdict(&[]), Verdict::Capture);
-        let on_microphone = Verdict::Exclude(Reason::Microphone);
-        assert_eq!(verdict(&[program("Firefox", "firefox")]), on_microphone);
-        // By the binary alone, or the process: the recording may go by another name
-        assert_eq!(
-            verdict(&[program("AudioCallbackDriver", "FIREFOX")]),
-            on_microphone
-        );
-        // It may even say nothing of whose it is
-        assert_eq!(verdict(&[Identity::default()]), on_microphone);
-        // Another program's recording is not the browser's
-        assert_eq!(verdict(&[program("vesktop", "vesktop")]), Verdict::Capture);
-        assert_eq!(verdict(&[]), Verdict::Capture);
-    }
-
-    #[test]
-    fn test_a_program_on_the_microphone_is_out_unless_allowed_by_name() {
+    fn test_a_program_on_the_microphone_is_in_and_said_to_be_on_it() {
+        // As seen on this PC, 2026-12-28: the game opens it for its voice chat
         let game = Identity {
             pid: Some(77),
-            ..program("Game", "game.x86_64")
+            ..program("deadlock.exe", "wine64-preloader")
         };
-        let playback = playing(game.clone());
         let by_pid = Identity {
-            pid: Some(77),
-            ..Default::default()
+            name: Some("other.exe".to_owned()),
+            ..game.clone()
         };
-        for recording in [game, by_pid] {
-            let verdict =
-                |allowed: &Allowed| decide(&playback, std::slice::from_ref(&recording), allowed);
-            let out = Verdict::Exclude(Reason::Microphone);
-            assert_eq!(verdict(&Allowed::default()), out);
-            assert_eq!(verdict(&allowed(&[], &["other"])), out);
-            assert_eq!(
-                verdict(&allowed(&["game"], &[])),
-                out,
-                "the browsers' option"
+        for recording in [game.clone(), by_pid] {
+            let recording = on_microphone(&[recording]);
+            let decision = decide(
+                &playing(game.clone()),
+                "deadlockexe@wine",
+                &recording,
+                &Choices::default(),
             );
-            assert_eq!(verdict(&allowed(&[], &["GAME"])), Verdict::Capture);
+            assert_eq!(decision.verdict, Verdict::Capture);
+            assert!(decision.microphone);
         }
-        // Someone else's recording, even an anonymous one, does not stop a game
-        let others = [program("obs", "obs"), Identity::default()];
-        assert_eq!(
-            decide(&playback, &others, &Allowed::default()),
-            Verdict::Capture
-        );
+        let others = on_microphone(&[program("obs", "obs"), Identity::default()]);
+        let decision = decide(&playing(game), "x", &others, &Choices::default());
+        assert!(!decision.microphone, "someone else's");
     }
 
     #[test]
-    fn test_a_wine_program_on_the_microphone_does_not_take_another_out() {
+    fn test_a_browser_on_the_microphone_is_out_until_it_closes_it() {
+        let browser = program("Firefox", "firefox");
+        // Neither turning it on nor its option is the choice to keep it in a call
+        let mut turned_on = Choices::default();
+        turned_on.set("firefox", Change::Sound(true));
+        for choices in [
+            Choices::default(),
+            options(&[], &["firefox"], &[]),
+            turned_on,
+        ] {
+            let with = |who: &[Identity]| verdict(&browser, &on_microphone(who), &choices);
+            assert_eq!(with(&[]), Verdict::Capture);
+            assert_eq!(with(std::slice::from_ref(&browser)), OUT_IN_CALL);
+            // By the binary alone: the recording may go by another name
+            assert_eq!(
+                with(&[program("AudioCallbackDriver", "FIREFOX")]),
+                OUT_IN_CALL
+            );
+            // It may even say nothing of whose it is
+            assert_eq!(with(&[Identity::default()]), OUT_IN_CALL);
+            assert_eq!(with(&[program("vesktop", "vesktop")]), Verdict::Capture);
+        }
+    }
+
+    #[test]
+    fn test_a_browser_is_kept_in_a_call_only_by_the_choice_for_that() {
+        let browser = program("Firefox", "firefox");
+        let call = on_microphone(std::slice::from_ref(&browser));
+        let mut chosen = Choices::default();
+        chosen.set("firefox", Change::InCall(true));
+        assert_eq!(verdict(&browser, &call, &chosen), Verdict::Capture);
+        let option = options(&[], &[], &["Firefox"]);
+        assert_eq!(verdict(&browser, &call, &option), Verdict::Capture);
+        // Turned off, it is out in a call too
+        chosen.set("firefox", Change::Sound(false));
+        let off = Verdict::Exclude(Reason::TurnedOff);
+        assert_eq!(verdict(&browser, &call, &chosen), off);
+        // Another browser's choice is not this one's
+        let other = program("Brave", "brave");
+        let call = on_microphone(std::slice::from_ref(&other));
+        assert_eq!(verdict(&other, &call, &option), OUT_IN_CALL);
+    }
+
+    #[test]
+    fn test_apps_for_calls_are_out_until_turned_on() {
+        let portal = |id: &str| Identity {
+            portal_app_id: Some(id.to_owned()),
+            ..program("App", "app")
+        };
+        for app in [
+            program("ZOOM VoiceEngine", "zoom"),
+            program("Chromium", "slack"),
+            program("Chromium", "teams-for-linux"),
+            program("Telegram Desktop", "telegram-desktop"),
+            program("Chromium", "signal-desktop"),
+            program("Mumble", "mumble"),
+            program("TeamSpeak3", "ts3client_linux_amd64"),
+            program("Zoom.exe", "wine64-preloader"),
+            program("Chromium", "ferdium"),
+            portal("org.telegram.desktop"),
+            portal("org.signal.Signal"),
+        ] {
+            let out = Verdict::Exclude(Reason::CallApp);
+            assert_eq!(alone(app.clone()), out, "{app:?}");
+            let mut choices = Choices::default();
+            choices.set(&app.key(), Change::Sound(true));
+            // In a call as well: that is what it is for
+            let call = on_microphone(std::slice::from_ref(&app));
+            assert_eq!(verdict(&app, &call, &choices), Verdict::Capture, "{app:?}");
+        }
+        for game in ["Signal Tower", "Element TD 2", "Wire Works", "Zoombinis"] {
+            assert_eq!(alone(program(game, "game")), Verdict::Capture, "{game}");
+        }
+    }
+
+    #[test]
+    fn test_an_unknown_program_is_turned_on_by_its_id_and_by_no_name() {
+        let app = program("Chromium", "electron37");
+        let named = options(&[], &["Chromium", "electron37"], &["Chromium"]);
+        let out = Verdict::Exclude(Reason::Unknown);
+        assert_eq!(verdict(&app, &Recording::default(), &named), out);
+        let mut choices = Choices::default();
+        choices.set("this:one", Change::Sound(true));
+        let with =
+            |id: &str| decide(&playing(app.clone()), id, &Recording::default(), &choices).verdict;
+        assert_eq!(with("this:one"), Verdict::Capture);
+        assert_eq!(with("this:other"), out);
+    }
+
+    #[test]
+    fn test_nothing_chosen_lets_in_discord_or_other_programs_sound() {
+        let discord = program("Chromium", "Discord");
+        let effects = program("EasyEffects", "easyeffects");
+        let loopback = program("mpv", "mpv");
+        let recorder = program("OBS", "obs");
+        for (identity, in_link_group, reason) in [
+            (discord, false, Reason::Discord),
+            (effects, false, Reason::Mixer),
+            (loopback, true, Reason::Mixer),
+            (recorder.clone(), false, Reason::RecordsSound),
+        ] {
+            // Every way there is to let it in, all at once
+            let name = identity.name.clone().unwrap();
+            let mut choices = options(&[], &[&name], &[&name]);
+            let id = identity.key();
+            choices.set(&id, Change::Sound(true));
+            choices.set(&id, Change::InCall(true));
+            choices.store(choices.saved().clone());
+            let recording = Recording {
+                microphone: vec![identity.clone()],
+                sound: vec![recorder.clone()],
+            };
+            let playback = Playback {
+                identity,
+                in_link_group,
+            };
+            assert_eq!(
+                decide(&playback, &id, &recording, &choices).verdict,
+                Verdict::Exclude(reason)
+            );
+            assert!(reason.is_final());
+        }
+    }
+
+    #[test]
+    fn test_who_records_an_output_is_out_only_while_it_does() {
+        let obs = program("OBS", "obs");
+        let recording = Recording {
+            sound: vec![program("OBS", "obs")],
+            ..Default::default()
+        };
+        let choices = Choices::default();
+        assert_eq!(
+            verdict(&obs, &recording, &choices),
+            Verdict::Exclude(Reason::RecordsSound)
+        );
+        assert_eq!(alone(obs), Verdict::Capture);
+        let other = program("mpv", "mpv");
+        assert_eq!(verdict(&other, &recording, &choices), Verdict::Capture);
+    }
+
+    #[test]
+    fn test_a_wine_program_on_the_microphone_is_not_another() {
         let in_wine = |name: &str, pid: u32| Identity {
             pid: Some(pid),
             // Steam's flatpak gives it to every game
@@ -564,116 +784,32 @@ mod tests {
             ..program(name, "wine64-preloader")
         };
         let game = playing(in_wine("deadlock.exe", 10));
-        let verdict =
-            |recording: &[Identity], names: &[&str]| decide(&game, recording, &allowed(&[], names));
-        let out = Verdict::Exclude(Reason::Microphone);
-        assert_eq!(verdict(&[in_wine("other.exe", 20)], &[]), Verdict::Capture);
-        assert_eq!(
-            verdict(&[in_wine("Discord.exe", 20)], &[]),
-            Verdict::Capture
-        );
-        // Its own, by the name or the process
-        assert_eq!(verdict(&[in_wine("Deadlock.exe", 20)], &[]), out);
-        assert_eq!(verdict(&[in_wine("other.exe", 10)], &[]), out);
-        // One that does not say which program it is may be its own
-        assert_eq!(verdict(&[in_wine("", 20)], &[]), out);
-        assert_eq!(verdict(&[in_wine("wine64-preloader", 20)], &[]), out);
-        // The option takes the game's name, and only the game's
-        let own = [in_wine("deadlock.exe", 10)];
-        assert_eq!(verdict(&own, &["deadlock.exe"]), Verdict::Capture);
-        assert_eq!(verdict(&own, &["other.exe"]), out);
-    }
-
-    #[test]
-    fn test_wines_loader_cannot_be_allowed() {
-        for name in ["wine64-preloader", "Wine-Preloader", "wine", "wine64"] {
-            let names = [name.to_owned()];
-            for result in [Allowed::new(&names, &[]), Allowed::new(&[], &names)] {
-                let e = result.expect_err(name);
-                assert!(e.contains("own name"), "{e}");
-            }
-        }
-    }
-
-    #[test]
-    fn test_no_option_lets_in_a_browser_on_the_microphone() {
-        for (name, binary) in [("Firefox", "firefox"), ("Google Chrome", "chrome")] {
-            let browser = program(name, binary);
-            // In both options, by its name and by its binary
-            let both = allowed(&[name, binary], &[name, binary]);
-            let verdict =
-                |recording: &[Identity]| decide(&playing(browser.clone()), recording, &both);
-            assert_eq!(verdict(&[]), Verdict::Capture, "{name}: not recording");
-            for recording in [
-                browser.clone(),
-                program("Other name", binary),
-                // A recording that says nothing of whose it is
-                Identity::default(),
-            ] {
-                assert_eq!(
-                    verdict(std::slice::from_ref(&recording)),
-                    Verdict::Exclude(Reason::Microphone),
-                    "{name}: {recording:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn test_discord_cannot_be_allowed() {
-        // By its own name: refused, for either option and in any case
-        for name in [
-            "discord",
-            "Discord",
-            "DISCORD-canary",
-            "vesktop",
-            "VeskTop",
-            "com.discordapp.Discord",
-        ] {
-            let names = [name.to_owned()];
-            for result in [Allowed::new(&names, &[]), Allowed::new(&[], &names)] {
-                let e = result.expect_err(name);
-                assert!(e.contains("never captured"), "{e}");
-            }
-        }
-        // By a name it shares: accepted, and Discord stays out
-        let all = allowed(
-            &["Chromium", "WEBRTC VoiceEngine"],
-            &["Chromium", "WEBRTC VoiceEngine"],
-        );
-        for name in ["Chromium", "WEBRTC VoiceEngine"] {
-            let discord = program(name, "Discord");
-            for recording in [vec![], vec![discord.clone()]] {
-                let verdict = decide(&playing(discord.clone()), &recording, &all);
-                assert_eq!(verdict, Verdict::Exclude(Reason::Discord));
-            }
-        }
-    }
-
-    #[test]
-    fn test_an_empty_name_cannot_be_allowed() {
-        assert!(Allowed::new(&["".to_owned()], &[]).is_err());
-        assert!(Allowed::new(&[], &[" - ".to_owned()]).is_err());
-    }
-
-    #[test]
-    fn test_what_plays_other_programs_sound_is_out() {
-        let loopback = Playback {
-            identity: program("mpv", "mpv"),
-            in_link_group: true,
+        let uses = |who: Identity| {
+            let recording = on_microphone(&[who]);
+            decide(&game, "x", &recording, &Choices::default()).microphone
         };
-        let verdict = decide(&loopback, &[], &allowed(&["mpv"], &["mpv"]));
-        assert_eq!(verdict, Verdict::Exclude(Reason::Mixer));
-        for (name, binary) in [
-            ("EasyEffects", "easyeffects"),
-            ("Loopback", "pw-loopback"),
-            ("Loopback", "pipewire"),
+        assert!(!uses(in_wine("other.exe", 20)));
+        assert!(!uses(in_wine("Discord.exe", 20)));
+        assert!(uses(in_wine("Deadlock.exe", 20)));
+        assert!(uses(in_wine("other.exe", 10)));
+        // One that does not say which program it is may be its own
+        assert!(uses(in_wine("", 20)));
+        assert!(uses(in_wine("wine64-preloader", 20)));
+    }
+
+    #[test]
+    fn test_programs_that_share_a_binary_have_their_own_key() {
+        for (name, binary, key) in [
+            ("Firefox", "firefox-bin", "firefoxbin"),
+            ("Deadlock.exe", "wine64-preloader", "deadlockexe@wine"),
+            ("Other.exe", "wine", "otherexe@wine"),
+            ("Minecraft", "java", "minecraft@java"),
+            ("Player", "python3.13", "player@python3"),
         ] {
-            assert_eq!(
-                alone(program(name, binary)),
-                Verdict::Exclude(Reason::Mixer),
-                "{binary}"
-            );
+            let found = program(name, binary).key();
+            // 3.13 folds to 313
+            let key = key.replace("python3", "python");
+            assert_eq!(found, key);
         }
     }
 }

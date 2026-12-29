@@ -9,9 +9,9 @@
 //! PipeWire's own thread by the library.
 
 use crate::{
-    graph::{Direction, Ends, Graph, Id, Port, Program, read_properties},
+    choices::{Choices, Shared},
+    graph::{Direction, Ends, Graph, Id, Plan, Port, Program, read_properties},
     hold::{Block, CHANNELS, Hold, RATE},
-    rules::Allowed,
 };
 use pipewire::{
     self as pw,
@@ -60,7 +60,8 @@ pub enum Event {
 
 #[derive(Debug, Clone, Default)]
 pub struct Options {
-    pub allowed: Allowed,
+    /// Whoever holds it too can switch programs while this runs
+    pub choices: Shared,
     /// Only tell the programs apart: no node, no links, no sound
     pub list_only: bool,
 }
@@ -139,7 +140,10 @@ enum Watched {
 struct State {
     core: CoreRc,
     registry: RegistryRc,
-    options: Options,
+    shared: Shared,
+    /// The shared ones when `choices_version` was read
+    choices: Choices,
+    choices_version: u64,
     graph: Graph,
     hold: Hold,
     links: HashMap<Ends, OwnLink>,
@@ -159,6 +163,25 @@ impl State {
         self.on_event.borrow_mut()(event);
     }
 
+    fn plan(&self) -> Plan {
+        self.graph.plan(&self.choices)
+    }
+
+    /// Takes what was switched since the last time. Before anything is let out, so that a program
+    /// switched off is not in it.
+    fn refresh_choices(&mut self) {
+        let version = self.shared.version();
+        if version == self.choices_version {
+            return;
+        }
+        self.choices_version = version;
+        self.choices = self.shared.get();
+        self.apply();
+        // Whoever switched it waits to see it
+        let (_, since, _) = &mut self.programs;
+        *since = since.saturating_sub(SETTLE);
+    }
+
     fn ask(&mut self, question: Question) {
         // An error here is the connection's: the core's error event ends the session
         if let Ok(seq) = self.core.sync(0) {
@@ -168,6 +191,7 @@ impl State {
 
     /// The answer to the `sync` numbered `seq`: everything PipeWire had to say before it came.
     fn answered(&mut self, seq: i32) {
+        self.refresh_choices();
         let Some(index) = self.questions.iter().position(|(asked, _)| *asked == seq) else {
             return;
         };
@@ -178,7 +202,7 @@ impl State {
                 }
             }
             Some((_, Question::Removal(taint))) => {
-                let plan = self.graph.plan(&self.options.allowed);
+                let plan = self.plan();
                 let gone = self.graph.intruders(&plan).is_empty();
                 self.hold.removal_answered(taint, gone, monotonic_now());
             }
@@ -188,7 +212,7 @@ impl State {
 
     /// Makes the links what the graph now asks for.
     fn apply(&mut self) {
-        let plan = self.graph.plan(&self.options.allowed);
+        let plan = self.plan();
         let mut bad = false;
 
         // First what must go
@@ -255,12 +279,13 @@ impl State {
     }
 
     fn tick(&mut self) {
+        self.refresh_choices();
         let now = monotonic_now();
         if let Some(number) = self.hold.to_ask(now) {
             self.ask(Question::Block(number));
         }
         if let Some(taint) = self.hold.to_remove_again(now) {
-            let plan = self.graph.plan(&self.options.allowed);
+            let plan = self.plan();
             for id in self.graph.intruders(&plan) {
                 self.registry.destroy_global(id);
             }
@@ -316,7 +341,9 @@ fn session(
     let state = Rc::new(RefCell::new(State {
         core: core.clone(),
         registry: registry.clone(),
-        options: options.clone(),
+        shared: options.choices.clone(),
+        choices_version: options.choices.version(),
+        choices: options.choices.get(),
         graph: Graph::default(),
         hold: Hold::default(),
         links: HashMap::new(),

@@ -14,6 +14,8 @@ mod rtp;
 mod screen;
 mod sender_report;
 mod signaling;
+#[cfg(all(feature = "audio", feature = "screen"))]
+mod sound_choices;
 mod tls;
 mod video;
 
@@ -26,7 +28,7 @@ use common::stop::StopSignals;
 use common::{HostToServer, ServerToHost, SignalMessage, ViewerId};
 use futures_util::{SinkExt, StreamExt};
 use mode::Mode;
-use panel::{PANEL_URL, Panel, Phase, SharedPanel, apply_server_message, run_panel};
+use panel::{PANEL_URL, Panel, PanelSound, Phase, SharedPanel, apply_server_message, run_panel};
 use peer::{Session, SessionEvents, make_offer};
 use signaling::{ServerAddr, build_ws_request, connect_host, create_room, http_client};
 use std::{
@@ -51,7 +53,8 @@ const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port
                      [--source file|vaapi-test|screen] [--mode game|watch] \
                      [--gop-seconds N] [--forget-screen] [--rate-control cqp|cbr|vbr] \
                      [--bitrate N[k|M]] [--pacer-factor F] [--allow-unsafe-kernel] \
-                     [--audio [--audio-allow BROWSER]... [--audio-allow-mic PROGRAM]...]";
+                     [--audio [--audio-exclude PROGRAM]... [--audio-allow PROGRAM]... \
+                     [--audio-allow-mic BROWSER]...]";
 
 /// Rate control of the encoding sources, before the encoder crate's type (it only builds with
 /// the `vaapi` feature).
@@ -137,9 +140,12 @@ struct Options {
     /// Send sound too, on a second track: with the file source a test tone, with the screen what
     /// this PC's programs play, less those `audio_capture::rules` keeps out
     audio: bool,
-    /// Browsers to capture, by name (they are out otherwise)
+    /// Programs to leave out, by name. These three win over what is stored from the panel, and a
+    /// switch in the panel over them
+    audio_exclude: Vec<String>,
+    /// Programs to capture, by name: those that are out by default, or were turned off
     audio_allow: Vec<String>,
-    /// Programs to capture even while they use the microphone, by name (never a browser)
+    /// Browsers to capture even while they use the microphone, by name
     audio_allow_mic: Vec<String>,
 }
 
@@ -182,6 +188,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
         pacer_factor: None,
         allow_unsafe_kernel: false,
         audio: false,
+        audio_exclude: Vec::new(),
         audio_allow: Vec::new(),
         audio_allow_mic: Vec::new(),
     };
@@ -210,15 +217,15 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
             "--forget-screen" => options.forget_screen = true,
             "--allow-unsafe-kernel" => options.allow_unsafe_kernel = true,
             "--audio" => options.audio = true,
-            "--audio-allow" | "--audio-allow-mic" => {
+            "--audio-exclude" | "--audio-allow" | "--audio-allow-mic" => {
                 let name = args
                     .next()
                     .filter(|name| !name.starts_with("--"))
                     .ok_or_else(|| format!("{arg} needs a program's name\n{USAGE}"))?;
-                if arg == "--audio-allow" {
-                    options.audio_allow.push(name);
-                } else {
-                    options.audio_allow_mic.push(name);
+                match arg.as_str() {
+                    "--audio-exclude" => options.audio_exclude.push(name),
+                    "--audio-allow" => options.audio_allow.push(name),
+                    _ => options.audio_allow_mic.push(name),
                 }
             }
             "--rate-control" => {
@@ -262,11 +269,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
     if options.audio && options.source == SourceKind::VaapiTest {
         return Err("--audio only applies to --source file (a test tone) and screen".to_owned());
     }
-    if !(options.audio_allow.is_empty() && options.audio_allow_mic.is_empty())
+    let names = [
+        &options.audio_exclude,
+        &options.audio_allow,
+        &options.audio_allow_mic,
+    ];
+    if names.iter().any(|names| !names.is_empty())
         && !(options.audio && options.source == SourceKind::Screen)
     {
         return Err(
-            "--audio-allow and --audio-allow-mic only apply to --source screen --audio".to_owned(),
+            "--audio-exclude, --audio-allow and --audio-allow-mic only apply to --source screen \
+             --audio"
+                .to_owned(),
         );
     }
     if options.source == SourceKind::File {
@@ -390,29 +404,38 @@ async fn start_source(
 type StartAudio = Box<dyn FnOnce(CaptureClock) -> Result<AudioSource, String>>;
 
 /// Checks what `--audio` asks for before anything starts, the portal's dialog above all: an error
-/// here is the command line's, or this build's.
+/// here is the command line's, or this build's. With it, what the panel switches.
 #[cfg(feature = "audio")]
-fn prepare_audio(options: &Options) -> Result<StartAudio, String> {
-    let allowed =
-        audio_capture::rules::Allowed::new(&options.audio_allow, &options.audio_allow_mic)?;
+fn prepare_audio(options: &Options) -> Result<(StartAudio, PanelSound), String> {
+    let choices = audio_capture::choices::Choices::new(
+        &options.audio_exclude,
+        &options.audio_allow,
+        &options.audio_allow_mic,
+    )?;
     if options.source == SourceKind::Screen {
         #[cfg(feature = "screen")]
-        return Ok(Box::new(|clock| {
-            println!("audio: capturing what the programs on this PC play, Discord never");
-            captured_sound::start(allowed, clock)
-        }));
+        {
+            let control = captured_sound::Control::new(choices, sound_choices::Store::from_env());
+            let sound: PanelSound = Some(control.clone());
+            let start = move |clock| {
+                println!("audio: capturing what the programs on this PC play, Discord never");
+                captured_sound::start(&control, clock)
+            };
+            return Ok((Box::new(start), sound));
+        }
         #[cfg(not(feature = "screen"))]
         return Err("this build has no screen capture; rebuild with --features screen".to_owned());
     }
-    drop(allowed);
-    Ok(Box::new(|clock| {
+    drop(choices);
+    let start = |clock| {
         println!("audio: a test tone, 440 Hz on the left and 1000 Hz on the right");
         audio::start_test_tone(clock)
-    }))
+    };
+    Ok((Box::new(start), None))
 }
 
 #[cfg(not(feature = "audio"))]
-fn prepare_audio(_options: &Options) -> Result<StartAudio, String> {
+fn prepare_audio(_options: &Options) -> Result<(StartAudio, PanelSound), String> {
     Err("this build has no audio; rebuild with --features audio".to_owned())
 }
 
@@ -440,8 +463,8 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let start_audio = match options.audio.then(|| prepare_audio(&options)).transpose() {
-        Ok(start) => start,
+    let (start_audio, sound) = match options.audio.then(|| prepare_audio(&options)).transpose() {
+        Ok(prepared) => prepared.unzip(),
         Err(msg) => {
             eprintln!("{msg}");
             return ExitCode::FAILURE;
@@ -488,7 +511,7 @@ async fn main() -> ExitCode {
     });
 
     let code = tokio::select! {
-        code = serve(&server, &room_secret, &source, audio.as_ref(), &mut running) => code,
+        code = serve(&server, &room_secret, &source, audio.as_ref(), sound.flatten(), &mut running) => code,
         name = stop.recv() => {
             println!("stopping ({name})");
             ExitCode::SUCCESS
@@ -510,13 +533,14 @@ async fn serve(
     room_secret: &Secret,
     source: &FrameSource,
     audio: Option<&AudioSource>,
+    sound: PanelSound,
     running: &mut Running,
 ) -> ExitCode {
     let panel: SharedPanel = Arc::new(Mutex::new(Panel {
         phase: Phase::Creating,
         viewers: HashSet::new(),
     }));
-    tokio::spawn(run_panel(Arc::clone(&panel)));
+    tokio::spawn(run_panel(Arc::clone(&panel), sound));
 
     // https and wss share one TLS config (public roots only)
     let tls = if server.tls {
@@ -1151,6 +1175,7 @@ mod tests {
             pacer_factor: None,
             allow_unsafe_kernel: false,
             audio: false,
+            audio_exclude: Vec::new(),
             audio_allow: Vec::new(),
             audio_allow_mic: Vec::new(),
         }
@@ -1229,7 +1254,7 @@ mod tests {
     }
 
     #[test]
-    fn test_programs_are_allowed_by_name_only_for_the_screens_sound() {
+    fn test_programs_are_chosen_by_name_only_for_the_screens_sound() {
         let screen = ["127.0.0.1:3000", "--source", "screen"];
         let with = |more: &[&str]| parse(&[&screen[..], more].concat());
         let options = with(&[
@@ -1240,11 +1265,14 @@ mod tests {
             "obs",
             "--audio-allow",
             "brave",
+            "--audio-exclude",
+            "mpv",
         ])
         .expect("valid");
+        assert_eq!(options.audio_exclude, ["mpv"]);
         assert_eq!(options.audio_allow, ["firefox", "brave"]);
         assert_eq!(options.audio_allow_mic, ["obs"]);
-        for option in ["--audio-allow", "--audio-allow-mic"] {
+        for option in ["--audio-exclude", "--audio-allow", "--audio-allow-mic"] {
             for missing in [&["--audio", option][..], &[option, "--audio"]] {
                 let refused = with(missing).unwrap_err();
                 assert!(refused.contains("needs a program's name"), "{refused}");

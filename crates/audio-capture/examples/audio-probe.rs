@@ -3,16 +3,20 @@
 //!
 //!     audio-probe --list [--seconds N]
 //!     audio-probe --out FILE [--seconds N]
-//!     both: [--audio-allow BROWSER]... [--audio-allow-mic PROGRAM]...
+//!     both: [--audio-exclude PROGRAM]... [--audio-allow PROGRAM]... [--audio-allow-mic PROGRAM]...
+//!           [--switch SECONDS on|off|call-on|call-off NAME]...
+//!
+//! --switch does what the panel does, that long after the start: to every program whose name, as
+//! listed, has NAME in it (`all`: every one there is).
 //!
 //! The file is new, readable by its owner only, outside any git repository, and written at the
 //! end: Ctrl+C leaves nothing behind. Titles of what plays are never read.
 
 use audio_capture::{
     capture::{Event, Options, run},
+    choices::{Change, Choices, Shared},
     graph::Program,
     hold::{Block, CHANNELS, RATE},
-    rules::Allowed,
 };
 use std::{
     collections::BTreeSet,
@@ -36,12 +40,20 @@ static STOP: AtomicBool = AtomicBool::new(false);
 struct Args {
     out: Option<PathBuf>,
     seconds: u64,
-    allowed: Allowed,
+    choices: Choices,
+    switches: Vec<Switch>,
+}
+
+struct Switch {
+    at: Duration,
+    change: Change,
+    name: String,
 }
 
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut out, mut list, mut seconds) = (None, false, DEFAULT_SECONDS);
-    let (mut browsers, mut microphone) = (Vec::new(), Vec::new());
+    let (mut exclude, mut allow, mut in_call) = (Vec::new(), Vec::new(), Vec::new());
+    let mut switches = Vec::new();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -54,8 +66,24 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
                     .filter(|seconds| (1..=MAX_SECONDS).contains(seconds))
                     .ok_or(format!("--seconds goes from 1 to {MAX_SECONDS}"))?;
             }
-            "--audio-allow" => browsers.push(value()?),
-            "--audio-allow-mic" => microphone.push(value()?),
+            "--audio-exclude" => exclude.push(value()?),
+            "--audio-allow" => allow.push(value()?),
+            "--audio-allow-mic" => in_call.push(value()?),
+            "--switch" => switches.push(Switch {
+                at: value()?
+                    .parse()
+                    .ok()
+                    .and_then(|at| Duration::try_from_secs_f64(at).ok())
+                    .ok_or("--switch needs seconds first")?,
+                change: match value()?.as_str() {
+                    "on" => Change::Sound(true),
+                    "off" => Change::Sound(false),
+                    "call-on" => Change::InCall(true),
+                    "call-off" => Change::InCall(false),
+                    other => return Err(format!("--switch cannot {other:?}")),
+                },
+                name: value()?,
+            }),
             _ => return Err(format!("unknown argument {arg:?}")),
         }
     }
@@ -65,7 +93,8 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     Ok(Args {
         out,
         seconds,
-        allowed: Allowed::new(&browsers, &microphone)?,
+        choices: Choices::new(&exclude, &allow, &in_call)?,
+        switches,
     })
 }
 
@@ -147,8 +176,13 @@ fn print_programs(at: Duration, programs: &BTreeSet<Program>) {
         programs.len()
     );
     for program in programs {
+        let microphone = if program.microphone {
+            ", microphone"
+        } else {
+            ""
+        };
         match &program.excluded {
-            None => println!("    captured  {}", program.name),
+            None => println!("    captured  {}{microphone}", program.name),
             Some(reason) => println!("    excluded  {} ({reason})", program.name),
         }
     }
@@ -171,8 +205,13 @@ fn probe() -> Result<(), String> {
         println!("recording for {} s", args.seconds);
     }
     let limit = Duration::from_secs(args.seconds);
+    let choices = Shared::new(args.choices);
+    let mut switches = args.switches;
+    switches.sort_by_key(|switch| switch.at);
+    let mut switches = switches.into_iter().peekable();
+    let mut playing = BTreeSet::new();
     let options = Options {
-        allowed: args.allowed,
+        choices: choices.clone(),
         list_only: args.out.is_none(),
     };
     let (sender, events) = mpsc::channel();
@@ -185,7 +224,27 @@ fn probe() -> Result<(), String> {
     let started = Instant::now();
     let mut recording = Recording::default();
     while let Some(left) = limit.checked_sub(started.elapsed()) {
-        match events.recv_timeout(left) {
+        let next = switches
+            .peek()
+            .map(|switch| switch.at.saturating_sub(started.elapsed()));
+        if next == Some(Duration::ZERO)
+            && let Some(switch) = switches.next()
+        {
+            let programs: &BTreeSet<Program> = &playing;
+            for program in programs {
+                if switch.name == "all" || program.name.contains(&switch.name) {
+                    choices.set(&program.id, switch.change);
+                    println!(
+                        "[{:5.1} s] {:?}: {}",
+                        started.elapsed().as_secs_f64(),
+                        switch.change,
+                        program.name
+                    );
+                }
+            }
+            continue;
+        }
+        match events.recv_timeout(next.map_or(left, |next| left.min(next))) {
             Ok(Event::Connected) => println!(
                 "[{:5.1} s] connected to PipeWire",
                 started.elapsed().as_secs_f64()
@@ -194,9 +253,13 @@ fn probe() -> Result<(), String> {
                 "[{:5.1} s] capture stopped ({reason}): trying again",
                 started.elapsed().as_secs_f64()
             ),
-            Ok(Event::Programs(programs)) => print_programs(started.elapsed(), &programs),
+            Ok(Event::Programs(programs)) => {
+                print_programs(started.elapsed(), &programs);
+                playing = programs;
+            }
             Ok(Event::Block(block)) => recording.add(&block, limit),
-            Err(_) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
     STOP.store(true, Ordering::Relaxed);

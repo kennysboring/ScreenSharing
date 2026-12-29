@@ -3,6 +3,7 @@
 //! moved, and neither the default output nor any volume is touched.
 //!
 //! - [`rules`]: which programs may be captured;
+//! - [`choices`]: what the person streaming chose, which the rules ask;
 //! - [`graph`]: what PipeWire says there is, and the links to make from it;
 //! - [`hold`]: the delay that keeps out the sound of a program found out late;
 //! - `capture` (feature `capture`): the PipeWire client that makes them;
@@ -12,6 +13,7 @@
 
 #[cfg(feature = "capture")]
 pub mod capture;
+pub mod choices;
 #[cfg(feature = "opus")]
 pub mod encoder;
 pub mod frames;

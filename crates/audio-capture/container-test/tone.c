@@ -1,11 +1,12 @@
 /* A program that plays a tone, for the tests: it says it is whoever it is told to.
  *
- *   tone NAME BINARY FREQ [late MS | becomes MS NAME FREQ | mic]
+ *   tone NAME BINARY FREQ [late MS | becomes MS NAME FREQ | mic | records]
  *
  * late:    gives no name and no binary until MS ms have passed, playing all along
  * becomes: after MS ms plays FREQ instead, and only LEAD ms later says it is NAME: the news comes
  *          after the sound (LEAD: from the environment, 0 without it)
  * mic:     records too (whatever the session manager links it to)
+ * records: records what the output plays
  */
 #include <math.h>
 #include <pipewire/pipewire.h>
@@ -78,9 +79,11 @@ int main(int argc, char **argv) {
     pw_stream_add_listener(playing, &hook, &play_events, NULL);
     pw_stream_connect(playing, PW_DIRECTION_OUTPUT, PW_ID_ANY,
         PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS | PW_STREAM_FLAG_RT_PROCESS, params, 1);
-    if (!strcmp(mode, "mic")) {
+    int records = !strcmp(mode, "records");
+    if (records || !strcmp(mode, "mic")) {
         struct pw_stream *mic = pw_stream_new(core, "mic", pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio",
-            PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_NODE_NAME, "mic", NULL));
+            PW_KEY_MEDIA_CATEGORY, "Capture", PW_KEY_NODE_NAME, "mic",
+            PW_KEY_STREAM_CAPTURE_SINK, records ? "true" : "false", NULL));
         pw_stream_connect(mic, PW_DIRECTION_INPUT, PW_ID_ANY,
             PW_STREAM_FLAG_AUTOCONNECT | PW_STREAM_FLAG_MAP_BUFFERS, params, 1);
     }

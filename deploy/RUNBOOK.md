@@ -476,3 +476,29 @@ SCREENSHARING_ROOM_SECRET_FILE=~/.config/screensharing/room-secret-stream \
 ```
 
 It asks for the mode (`--mode game` or `--mode watch` skips the question), then for the screen.
+
+The sound is that of every program playing on this PC, with these exceptions:
+
+- **Never in**, whatever is chosen: Discord and its other clients, programs that play or record
+  other programs' sound (equalizers, loopbacks, recorders), and any that has not said yet who it is.
+- **Out until turned on**: apps for calls (Zoom, Teams, Telegram...), programs that cannot be told
+  from others, and a browser while it uses the microphone.
+
+The panel, http://127.0.0.1:8787 on this PC, lists the programs playing, says why one is out, and
+turns each on or off at once. "Keep in calls" is a browser's own choice: to stay in while it uses
+the microphone. The choices are kept for the next time in
+`~/.config/screensharing/audio-programs.json`, except those of a program that cannot be told from
+others: they last until it closes.
+
+None of these options is needed; each can be repeated, with a program's name or binary:
+
+- `--audio-exclude PROGRAM`: out;
+- `--audio-allow PROGRAM`: in, if it is an app for calls or was turned off before;
+- `--audio-allow-mic BROWSER`: in, even while it uses the microphone.
+
+What counts, first to last: what is never in, a switch in the panel, `--audio-exclude`, the two
+`--audio-allow`, the choices kept, the default.
+
+**Discord open in a browser** is only noticed while the browser uses the microphone. Without it (just
+listening, for one) it is a browser like any other, and the voices of the call go into the stream:
+turn the browser off in the panel.

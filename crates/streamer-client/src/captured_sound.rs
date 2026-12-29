@@ -1,22 +1,26 @@
 //! The sound of `--source screen --audio`: what the programs on this PC play, less those the rules
-//! of `audio_capture::rules` keep out, and the terminal's list of both.
+//! of `audio_capture::rules` keep out and those turned off, and the list of all of them for the
+//! terminal and the panel, where they are switched.
 //!
 //! The video never depends on it: whatever fails here is told, and the sound goes silent.
 
 use crate::{
     audio::{self, AudioSource, CHANNEL_CAPACITY},
+    panel::{PANEL_URL, ProgramView, Sound, SoundView, Switch, SwitchError},
+    sound_choices::Store,
     video::CaptureClock,
 };
 use audio_capture::{
     capture::{self, Event},
+    choices::{Change, Choices, Shared, can_be_saved},
     encoder::Encoder,
     graph::Program,
-    rules::Allowed,
+    rules::Reason,
 };
 use std::{
     collections::BTreeSet,
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::AtomicBool,
         mpsc::{self, RecvTimeoutError},
     },
@@ -30,15 +34,190 @@ const POLL: Duration = Duration::from_millis(10);
 /// with it.
 static STOP: AtomicBool = AtomicBool::new(false);
 
+const ON_MICROPHONE: &str = "it uses the microphone: if it has a voice chat, the voices of the \
+                             others in it go into the stream too";
+const ECHO: &str = "if the stream's page is open in it with the sound on, there will be an echo";
+const THIS_TIME: &str = "it cannot be told from other programs: turned on, it is only until it \
+                         closes";
+
+/// The programs playing and what was chosen of them, between the capture and the panel.
+pub struct Control {
+    choices: Shared,
+    /// Where what is chosen is kept, if there is a place
+    store: Option<Store>,
+    /// Held from a switch until it is stored, so that the last one is what stays
+    switching: Mutex<()>,
+    now: Mutex<Now>,
+}
+
+#[derive(Default)]
+struct Now {
+    programs: BTreeSet<Program>,
+    /// Why there is no sound at all
+    failure: Option<String>,
+    /// What went wrong with the stored choices
+    store_problem: Option<String>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl Control {
+    /// From the options and what is stored. A file that is not valid is told, and left as it is
+    /// until something is switched.
+    pub fn new(mut choices: Choices, store: Result<Store, String>) -> Arc<Self> {
+        let mut now = Now::default();
+        let store = store
+            .inspect_err(|e| {
+                now.store_problem = Some(format!("what you choose is not kept: {e}"));
+            })
+            .ok();
+        if let Some(store) = &store {
+            match store.load() {
+                Ok(saved) => choices.store(saved),
+                Err(e) => {
+                    now.store_problem = Some(format!(
+                        "the choices in {} were not read ({e}): the defaults are used, and the \
+                         next change replaces that file",
+                        store.path().display()
+                    ));
+                }
+            }
+        }
+        if let Some(problem) = &now.store_problem {
+            eprintln!("audio: {problem}");
+        }
+        Arc::new(Self {
+            choices: Shared::new(choices),
+            store,
+            switching: Mutex::default(),
+            now: Mutex::new(now),
+        })
+    }
+
+    fn fail(&self, reason: &str) {
+        lock(&self.now).failure = Some(reason.to_owned());
+    }
+
+    fn see(&self, event: &Event) {
+        let mut now = lock(&self.now);
+        match event {
+            Event::Connected => now.failure = None,
+            Event::Disconnected(reason) => {
+                now.failure = Some(format!("no capture ({reason}): trying again"));
+                now.programs.clear();
+            }
+            Event::Programs(programs) => now.programs.clone_from(programs),
+            Event::Block(_) => {}
+        }
+    }
+}
+
+impl Sound for Control {
+    fn view(&self) -> SoundView {
+        let now = lock(&self.now);
+        SoundView {
+            failure: now.failure.clone(),
+            silent: silent(&now.programs),
+            store_problem: now.store_problem.clone(),
+            programs: now.programs.iter().map(view).collect(),
+        }
+    }
+
+    fn switch(&self, id: &str, switch: Switch) -> Result<(), SwitchError> {
+        let _switching = lock(&self.switching);
+        let programs = lock(&self.now).programs.clone();
+        let mut found = programs
+            .iter()
+            .filter(|program| program.id == id)
+            .peekable();
+        if found.peek().is_none() {
+            return Err(SwitchError::NotPlaying);
+        }
+        let change = match switch {
+            Switch::Sound(on) => Change::Sound(on),
+            Switch::InCall(on) => Change::InCall(on),
+        };
+        let allowed = |program: &Program| {
+            can_switch(program) && (program.browser || matches!(change, Change::Sound(_)))
+        };
+        if !found.any(allowed) {
+            return Err(SwitchError::Never);
+        }
+        if let Some(saved) = self.choices.set(id, change)
+            && let Some(store) = &self.store
+        {
+            let problem = store.save(&saved).err().map(|e| {
+                let problem = format!("the change was not kept for the next time: {e}");
+                eprintln!("audio: {problem}");
+                problem
+            });
+            lock(&self.now).store_problem = problem;
+        }
+        Ok(())
+    }
+}
+
+fn can_switch(program: &Program) -> bool {
+    !program.excluded.is_some_and(Reason::is_final)
+}
+
+fn view(program: &Program) -> ProgramView {
+    ProgramView {
+        id: program.id.clone(),
+        name: program.name.clone(),
+        captured: program.excluded.is_none(),
+        // Out only for as long as the call
+        on: matches!(program.excluded, None | Some(Reason::InCall)),
+        reason: program.excluded.map(|reason| reason.to_string()),
+        can_switch: can_switch(program),
+        in_call: (program.browser && can_switch(program)).then_some(program.in_call),
+        notes: notes(program).into_iter().map(str::to_owned).collect(),
+    }
+}
+
+/// What to know of a program that is in, or that could be.
+fn notes(program: &Program) -> Vec<&'static str> {
+    let captured = program.excluded.is_none();
+    [
+        (captured && program.browser, ECHO),
+        (captured && program.microphone, ON_MICROPHONE),
+        (can_switch(program) && !can_be_saved(&program.id), THIS_TIME),
+    ]
+    .into_iter()
+    .filter_map(|(applies, note)| applies.then_some(note))
+    .collect()
+}
+
+/// Why the stream has no sound though something plays, if that is so.
+fn silent(programs: &BTreeSet<Program>) -> Option<String> {
+    let mut out = Vec::new();
+    for program in programs {
+        out.push(format!("{} ({})", program.name, program.excluded?));
+    }
+    (!out.is_empty()).then(|| {
+        format!(
+            "the stream has no sound: every program playing is left out: {}",
+            out.join("; ")
+        )
+    })
+}
+
 /// Starts capturing, for the life of the process. `clock` must be CLOCK_MONOTONIC, the blocks'.
-pub fn start(allowed: Allowed, clock: CaptureClock) -> Result<AudioSource, String> {
+pub fn start(control: &Arc<Control>, clock: CaptureClock) -> Result<AudioSource, String> {
+    try_start(control, clock).inspect_err(|e| control.fail(e))
+}
+
+fn try_start(control: &Arc<Control>, clock: CaptureClock) -> Result<AudioSource, String> {
     let (packets, _) = broadcast::channel(CHANNEL_CAPACITY);
     let source = AudioSource::new(packets.clone(), Arc::clone(&clock));
     let mut encoder = Encoder::new(clock()).map_err(|e| format!("Opus encoder: {e}"))?;
     let options = capture::Options {
-        allowed,
+        choices: control.choices.clone(),
         list_only: false,
     };
+    let control = Arc::clone(control);
     let (sender, events) = mpsc::channel();
     // Not on PipeWire's thread: the encoding, nor a terminal that takes its time
     let encode = move || {
@@ -47,11 +226,15 @@ pub fn start(allowed: Allowed, clock: CaptureClock) -> Result<AudioSource, Strin
         loop {
             match events.recv_timeout(POLL) {
                 Ok(Event::Block(block)) => encoder.push(&block, clock()),
-                Ok(event) => terminal.tell(&event),
+                Ok(event) => {
+                    control.see(&event);
+                    terminal.tell(&event);
+                }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => {
                     if !gone {
                         eprintln!("audio: the capture broke: the video goes on, without sound");
+                        control.fail("the capture broke");
                         gone = true;
                     }
                     std::thread::sleep(POLL);
@@ -59,6 +242,7 @@ pub fn start(allowed: Allowed, clock: CaptureClock) -> Result<AudioSource, Strin
             }
             if let Err(e) = audio::send_packets(&mut encoder, clock(), &packets) {
                 eprintln!("audio: stopped: {e}: the video goes on, without sound");
+                control.fail(&format!("stopped: {e}"));
                 return;
             }
         }
@@ -110,17 +294,26 @@ impl Terminal {
     }
 }
 
-/// The programs playing, one per line.
+/// The programs playing, one per line, and what to know of them.
 fn list(programs: &BTreeSet<Program>) -> String {
     if programs.is_empty() {
         return "audio: no program is playing".to_owned();
     }
     let mut text = "audio: programs playing now:".to_owned();
     for program in programs {
-        text += &match &program.excluded {
+        text += &match program.excluded {
             None => format!("\n    captured  {}", program.name),
             Some(reason) => format!("\n    excluded  {} ({reason})", program.name),
         };
+        for note in notes(program) {
+            text += &format!("\n              {note}");
+        }
+    }
+    if let Some(silent) = silent(programs) {
+        text += &format!("\naudio: WARNING: {silent}");
+    }
+    if programs.iter().any(can_switch) {
+        text += &format!("\naudio: turn programs on and off at {PANEL_URL}");
     }
     text
 }
@@ -128,28 +321,151 @@ fn list(programs: &BTreeSet<Program>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sound_choices::tests::Folder;
+
+    fn program(name: &str, excluded: Option<Reason>) -> Program {
+        Program {
+            name: name.to_owned(),
+            id: name.to_lowercase(),
+            excluded,
+            browser: name == "Firefox",
+            microphone: false,
+            in_call: false,
+        }
+    }
+
+    fn control(folder: &Folder, programs: &[Program]) -> Arc<Control> {
+        let control = Control::new(Choices::default(), Ok(folder.store()));
+        control.see(&Event::Programs(programs.iter().cloned().collect()));
+        control
+    }
 
     #[test]
     fn test_the_list_says_who_is_captured_and_why_the_others_are_not() {
-        let program = |name: &str, excluded: Option<&str>| Program {
-            name: name.to_owned(),
-            excluded: excluded.map(str::to_owned),
-        };
         let programs = BTreeSet::from([
-            program("vesktop", Some("Discord")),
-            program("mpv", None),
-            program("Firefox", Some("browser, not allowed")),
+            program("vesktop", Some(Reason::Discord)),
+            Program {
+                microphone: true,
+                ..program("game", None)
+            },
+            program("Firefox", None),
+            program("mpv", Some(Reason::TurnedOff)),
         ]);
         let text = Terminal::default().text(&Event::Programs(programs));
         assert_eq!(
-            text.as_deref(),
-            Some(
-                "audio: programs playing now:\n    excluded  Firefox (browser, not allowed)\n    \
-                 captured  mpv\n    excluded  vesktop (Discord)"
-            )
+            text,
+            Some(format!(
+                "audio: programs playing now:\n    captured  Firefox\n              {ECHO}\n    \
+                 captured  game\n              {ON_MICROPHONE}\n    excluded  mpv (turned off)\n    \
+                 excluded  vesktop (Discord, never captured)\n\
+                 audio: turn programs on and off at http://127.0.0.1:8787"
+            ))
         );
         let none = Terminal::default().text(&Event::Programs(BTreeSet::new()));
         assert_eq!(none.as_deref(), Some("audio: no program is playing"));
+    }
+
+    #[test]
+    fn test_a_stream_without_sound_says_why_everywhere() {
+        let folder = Folder::new();
+        let game = program("game", Some(Reason::TurnedOff));
+        let discord = program("vesktop", Some(Reason::Discord));
+        let why = "the stream has no sound: every program playing is left out: game (turned off); \
+                   vesktop (Discord, never captured)";
+        let programs = [game, discord.clone()];
+        assert_eq!(
+            control(&folder, &programs).view().silent.as_deref(),
+            Some(why)
+        );
+        assert!(list(&programs.into()).contains(&format!("WARNING: {why}")));
+        // Nothing playing, or something in: there is nothing to explain
+        for programs in [vec![], vec![discord, program("mpv", None)]] {
+            assert_eq!(control(&folder, &programs).view().silent, None);
+        }
+    }
+
+    #[test]
+    fn test_a_switch_reaches_the_capture_and_the_next_run() {
+        let folder = Folder::new();
+        let firefox = Program {
+            excluded: Some(Reason::InCall),
+            ..program("Firefox", None)
+        };
+        let control = control(&folder, &[firefox, program("mpv", None)]);
+        let before = control.choices.version();
+        assert_eq!(control.switch("mpv", Switch::Sound(false)), Ok(()));
+        assert_eq!(control.switch("firefox", Switch::InCall(true)), Ok(()));
+        assert_ne!(control.choices.version(), before);
+        let saved = folder.store().load().unwrap();
+        assert_eq!(saved["mpv"].sound, Some(false));
+        assert_eq!(saved["firefox"].in_call, Some(true));
+        assert_eq!(&saved, control.choices.get().saved());
+        let next = Control::new(Choices::default(), Ok(folder.store()));
+        assert_eq!(next.choices.get().saved(), &saved);
+    }
+
+    #[test]
+    fn test_what_the_panel_cannot_switch() {
+        let folder = Folder::new();
+        let control = control(
+            &folder,
+            &[
+                program("vesktop", Some(Reason::Discord)),
+                program("effects", Some(Reason::Mixer)),
+                program("obs", Some(Reason::RecordsSound)),
+                program("new", Some(Reason::Pending)),
+                program("mpv", None),
+            ],
+        );
+        for never in ["vesktop", "effects", "obs", "new"] {
+            let refused = control.switch(never, Switch::Sound(true));
+            assert_eq!(refused, Err(SwitchError::Never), "{never}");
+        }
+        let not_a_browser = control.switch("mpv", Switch::InCall(true));
+        assert_eq!(not_a_browser, Err(SwitchError::Never));
+        let gone = control.switch("other", Switch::Sound(true));
+        assert_eq!(gone, Err(SwitchError::NotPlaying));
+        assert_eq!(control.choices.version(), 0);
+        assert!(!folder.store().path().exists());
+    }
+
+    #[test]
+    fn test_a_file_that_is_not_valid_gives_the_defaults_and_is_told() {
+        let folder = Folder::new();
+        folder.store().save(&Default::default()).unwrap();
+        std::fs::write(folder.store().path(), "{").unwrap();
+        let control = control(&folder, &[program("mpv", None)]);
+        assert!(control.choices.get().saved().is_empty());
+        let problem = control.view().store_problem.expect("told");
+        assert!(problem.contains("the defaults are used"), "{problem}");
+        assert_eq!(std::fs::read(folder.store().path()).unwrap(), b"{");
+        control.switch("mpv", Switch::Sound(false)).unwrap();
+        assert_eq!(control.view().store_problem, None);
+        assert_eq!(folder.store().load().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn test_a_choice_that_cannot_be_kept_still_counts_now() {
+        let folder = Folder::new();
+        // A file where the folder should be
+        std::fs::write(folder.0.join("config"), "").unwrap();
+        let control = control(&folder, &[program("mpv", None)]);
+        assert_eq!(control.switch("mpv", Switch::Sound(false)), Ok(()));
+        assert_eq!(control.choices.get().saved()["mpv"].sound, Some(false));
+        let problem = control.view().store_problem.expect("told");
+        assert!(problem.contains("not kept"), "{problem}");
+    }
+
+    #[test]
+    fn test_the_panel_is_told_when_the_capture_fails_and_is_back() {
+        let folder = Folder::new();
+        let control = control(&folder, &[program("mpv", None)]);
+        control.see(&Event::Disconnected("no PipeWire".to_owned()));
+        let view = control.view();
+        assert!(view.failure.unwrap().contains("no PipeWire"));
+        assert!(view.programs.is_empty(), "not known any more");
+        control.see(&Event::Connected);
+        assert_eq!(control.view().failure, None);
     }
 
     #[test]
@@ -167,6 +483,63 @@ mod tests {
         assert!(terminal.text(&gone).is_some());
     }
 
+    /// The panel at its address with made-up programs, for a look at it: the real rules, choices
+    /// and page, no PipeWire. For PANEL_DEMO_SECONDS.
+    #[tokio::test]
+    #[ignore = "serves the panel to look at it"]
+    async fn test_serves_the_panel() {
+        use crate::panel::{Panel, Phase, run_panel};
+        use audio_capture::graph::{Graph, Properties};
+        let seconds = std::env::var("PANEL_DEMO_SECONDS").expect("for how long");
+        let folder = Folder::new();
+        let control = Control::new(Choices::default(), Ok(folder.store()));
+        let mut graph = Graph::default();
+        let recording = "Stream/Input/Audio";
+        let playback = "Stream/Output/Audio";
+        for (id, (name, binary, class)) in [
+            ("deadlock.exe", "wine64-preloader", playback),
+            ("deadlock.exe", "wine64-preloader", recording),
+            ("Firefox", "firefox", playback),
+            ("Brave", "brave", playback),
+            ("Brave", "brave", recording),
+            ("vesktop", "vesktop", playback),
+            ("Telegram Desktop", "telegram-desktop", playback),
+            ("Chromium", "steamwebhelper", playback),
+            ("<img src=x onerror=alert(1)>", "game", playback),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let client = 2 * id as u32;
+            let of = |pairs: &[(&'static str, &str)]| -> Properties {
+                pairs.iter().map(|&(k, v)| (k, v.to_owned())).collect()
+            };
+            graph.add_client(client);
+            let who = [
+                ("application.name", name),
+                ("application.process.binary", binary),
+            ];
+            graph.client_info(client, of(&who));
+            graph.add_node(client + 1);
+            let stream = [("media.class", class), ("client.id", &client.to_string())];
+            graph.node_info(client + 1, of(&stream));
+        }
+        let panel = Panel {
+            phase: Phase::Live {
+                viewer_link: "https://stream.example/room/example".to_owned(),
+            },
+            viewers: Default::default(),
+        };
+        let sound: crate::panel::PanelSound = Some(control.clone());
+        tokio::spawn(run_panel(Arc::new(Mutex::new(panel)), sound));
+        let end = tokio::time::Instant::now() + Duration::from_secs(seconds.parse().unwrap());
+        while tokio::time::Instant::now() < end {
+            let programs = graph.plan(&control.choices.get()).programs;
+            control.see(&Event::Programs(programs));
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     /// Against a PipeWire of a container, never this PC's: only with SOUND_TEST_SECONDS set and
     /// where docker says it is one. Writes the packets, each after its length (2 bytes), capture
     /// time and age (8 bytes each, ns), to SOUND_TEST_OUT.
@@ -179,7 +552,8 @@ mod tests {
             .parse()
             .unwrap();
         let clock: CaptureClock = Arc::new(screen_capture::thread::monotonic_now);
-        let source = start(Allowed::default(), Arc::clone(&clock)).unwrap();
+        let control = Control::new(Choices::default(), Err("a test".to_owned()));
+        let source = start(&control, Arc::clone(&clock)).unwrap();
         let mut packets = source.subscribe();
         let mut out = Vec::new();
         let end = clock() + Duration::from_secs(seconds);

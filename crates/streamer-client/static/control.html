@@ -3,6 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="panel-token" content="{{TOKEN}}">
   <title>Control Panel - Streamer</title>
   <style>
     * {
@@ -152,11 +153,92 @@
       word-break: break-word;
       font-weight: 500;
     }
+    .sound {
+      margin-top: 24px;
+      padding-top: 20px;
+      border-top: 1px solid #2d2d35;
+    }
+    .sound h2 {
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .notice {
+      background-color: rgba(251, 140, 0, 0.12);
+      border: 1px solid #fb8c00;
+      border-radius: 8px;
+      padding: 10px 12px;
+      color: #ffb74d;
+      font-size: 13px;
+      line-height: 1.4;
+      word-break: break-word;
+    }
+    .notice[hidden] {
+      display: none;
+    }
+    .programs {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .program {
+      background-color: #1f1f23;
+      border: 1px solid #2d2d35;
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .program-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .program-name {
+      font-size: 14px;
+      font-weight: 600;
+      overflow-wrap: anywhere;
+    }
+    .program-state {
+      font-size: 13px;
+      color: #adadb8;
+      margin-top: 2px;
+    }
+    .program-state.in {
+      color: #66bb6a;
+    }
+    .program-note {
+      font-size: 12px;
+      line-height: 1.4;
+      color: #ffb74d;
+    }
+    .program button {
+      min-height: 34px;
+      padding: 6px 12px;
+      font-size: 13px;
+      flex-shrink: 0;
+    }
+    .program button[aria-disabled] {
+      opacity: 0.6;
+    }
+    .notice::first-letter {
+      text-transform: uppercase;
+    }
+    .call-text {
+      font-size: 13px;
+      color: #adadb8;
+    }
+    button:focus-visible {
+      outline: 2px solid #a970ff;
+      outline-offset: 2px;
+    }
     @media (max-width: 480px) {
       .input-row {
         flex-direction: column;
       }
-      button {
+      .input-row button {
         width: 100%;
       }
     }
@@ -188,9 +270,20 @@
     <div class="section" id="errorSection">
       <div class="error-box" id="errorMessageText"></div>
     </div>
+
+    <!-- Section: the programs' sound (with audio of the screen) -->
+    <div class="section sound" id="soundSection">
+      <h2>Sound in the stream</h2>
+      <div class="notice" id="soundFailure" role="status" hidden></div>
+      <div class="notice" id="soundSilent" role="status" hidden></div>
+      <div class="notice" id="soundStore" role="status" hidden></div>
+      <div class="notice" id="soundSwitch" role="status" hidden></div>
+      <p class="call-text" id="soundEmpty">No program is playing.</p>
+      <ul class="programs" id="soundPrograms"></ul>
+    </div>
   </main>
 
-  <script>
+  <script nonce="{{NONCE}}">
     const statusDot = document.getElementById('statusDot');
     const statusText = document.getElementById('statusText');
     const liveSection = document.getElementById('liveSection');
@@ -330,8 +423,135 @@
       }
     }
 
-    // Start the polling loop
+    // The programs' sound. Their names are whatever the programs say: only ever set as text
+    const panelToken = document.querySelector('meta[name="panel-token"]').content;
+    const soundSection = document.getElementById('soundSection');
+    const soundFailure = document.getElementById('soundFailure');
+    const soundSilent = document.getElementById('soundSilent');
+    const soundStore = document.getElementById('soundStore');
+    const soundSwitch = document.getElementById('soundSwitch');
+    const soundEmpty = document.getElementById('soundEmpty');
+    const soundPrograms = document.getElementById('soundPrograms');
+    let shownPrograms = '';
+    let soundTimer = null;
+
+    function setNotice(element, text) {
+      element.hidden = !text;
+      if (element.textContent !== (text || '')) {
+        element.textContent = text || '';
+      }
+    }
+
+    function element(tag, className, text) {
+      const made = document.createElement(tag);
+      made.className = className;
+      if (text !== undefined) made.textContent = text;
+      return made;
+    }
+
+    function switchButton(program, what, on, label) {
+      const button = element('button', '', label);
+      button.type = 'button';
+      button.dataset.key = JSON.stringify([program.id, what]);
+      button.setAttribute('aria-label', label + ': ' + program.name);
+      button.addEventListener('click', () => {
+        // Not `disabled`: it would lose the keyboard's focus
+        if (button.getAttribute('aria-disabled')) return;
+        button.setAttribute('aria-disabled', 'true');
+        switchSound(program.id, what, on);
+      });
+      return button;
+    }
+
+    function programItem(program) {
+      const item = element('li', 'program');
+      const row = element('div', 'program-row');
+      const text = element('div', '');
+      text.append(element('div', 'program-name', program.name));
+      text.append(program.captured
+        ? element('div', 'program-state in', 'In the stream')
+        : element('div', 'program-state', 'Left out: ' + program.reason));
+      row.append(text);
+      if (program.canSwitch) {
+        row.append(switchButton(program, 'sound', !program.on, program.on ? 'Turn off' : 'Turn on'));
+      }
+      item.append(row);
+      for (const note of program.notes) {
+        item.append(element('div', 'program-note', 'Note: ' + note));
+      }
+      if (program.on && program.inCall !== null) {
+        const call = element('div', 'program-row');
+        call.append(element('div', 'call-text', program.inCall
+          ? 'Stays in while it uses the microphone (a call)'
+          : 'Is cut while it uses the microphone (a call)'));
+        call.append(switchButton(program, 'inCall', !program.inCall,
+          program.inCall ? 'Cut in calls' : 'Keep in calls'));
+        item.append(call);
+      }
+      return item;
+    }
+
+    function showSound(sound) {
+      soundSection.classList.toggle('visible', sound !== null);
+      if (sound === null) return;
+      setNotice(soundFailure, sound.failure && 'No sound: ' + sound.failure);
+      setNotice(soundSilent, sound.silent);
+      setNotice(soundStore, sound.storeProblem);
+      soundEmpty.hidden = sound.programs.length > 0;
+      // Built again only when something changed, with the focus where it was
+      const programs = JSON.stringify(sound.programs);
+      if (programs === shownPrograms) return;
+      shownPrograms = programs;
+      const focused = document.activeElement && document.activeElement.dataset.key;
+      soundPrograms.replaceChildren(...sound.programs.map(programItem));
+      if (focused) {
+        const again = [...soundPrograms.querySelectorAll('button')]
+          .find((button) => button.dataset.key === focused);
+        if (again) again.focus();
+      }
+    }
+
+    async function pollSound() {
+      clearTimeout(soundTimer);
+      try {
+        const response = await fetch('/api/sound');
+        if (response.ok) showSound(await response.json());
+      } catch (err) {
+        // The status above says that the program is gone
+        soundSection.classList.remove('visible');
+      } finally {
+        clearTimeout(soundTimer);
+        soundTimer = setTimeout(pollSound, 1000);
+      }
+    }
+
+    async function switchSound(id, what, on) {
+      let problem = null;
+      try {
+        const response = await fetch('/api/sound', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Panel-Token': panelToken },
+          body: JSON.stringify({ id, what, on }),
+        });
+        if (response.status === 403) {
+          problem = 'This page is from before the program was opened again: reload it.';
+        } else if (response.status === 404) {
+          problem = 'That program is not playing any more.';
+        } else if (!response.ok) {
+          problem = 'The change was refused.';
+        }
+      } catch (err) {
+        problem = 'The program did not answer: nothing was changed.';
+      }
+      setNotice(soundSwitch, problem);
+      // The capture tells its new list a moment later; the buttons come back with it, or here
+      shownPrograms = '';
+      soundTimer = setTimeout(pollSound, 100);
+    }
+
+    // Start the polling loops
     pollStatus();
+    pollSound();
   </script>
 </body>
 </html>

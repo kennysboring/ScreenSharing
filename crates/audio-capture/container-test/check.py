@@ -106,12 +106,13 @@ def graph(name):
 
 
 def mix():
-    for freq, who in ((440, "mpv"), (700, "Music"), (1100, "a PulseAudio player")):
+    for freq, who in ((440, "mpv"), (700, "Music"), (1100, "a PulseAudio player"),
+                      (1900, "Firefox")):
         present("mix.wav", freq, 4.5, 5.0, who)
-    for freq, who in ((3000, "Discord"), (3400, "vesktop"), (2300, "electron"), (1900, "Firefox")):
+    for freq, who in ((3000, "Discord"), (3400, "vesktop"), (2300, "electron")):
         absent("mix.wav", freq, who)
     before, during, after = (graph(f"mix-{when}.json") for when in ("before", "during", "after"))
-    check("the capture was linked", len(during[3]) == 3, f"{len(during[3])} programs")
+    check("the capture was linked", len(during[3]) == 4, f"{len(during[3])} programs")
     for index, what in enumerate(("links", "volumes", "metadata")):
         check(f"others' {what} unchanged", before[index] == during[index] == after[index]
               and len(before[index]) > 0, f"{len(before[index])}")
@@ -153,6 +154,86 @@ def mic():
     absent("mic.wav", 3000, "Firefox in a call")
     present("mic.wav", 440, 5, 6.7, "Firefox outside the call")
     check("Firefox out while it records", max(gaps("mic.wav", 440), default=0) > 2, str(gaps("mic.wav", 440)))
+    check("told why", "excluded  Firefox (browser using the microphone)" in text("mic.txt"))
+
+
+def printed_at(name, what):
+    """When the probe said `what`, from its start: up to 0.05 s off."""
+    line = next(line for line in text(name).splitlines() if what in line)
+    return float(line[1:].split()[0])
+
+
+def heard(name, freq):
+    """When `freq` is there, in s from the recording's start (just after the probe's). Of a tone of
+    0.2: the click of another's start reaches 0.02 or so."""
+    return np.flatnonzero(level(load(name), freq) > 0.05) * 0.0025
+
+
+def everything():
+    for freq, who in ((3000, "Discord, and in Wine, and through the loopback"), (3400, "vesktop"),
+                      (4200, "easyeffects"), (1500, "the recorder of the output")):
+        absent("everything.wav", freq, who)
+    present("everything.wav", 440, 7, 8, "mpv")
+    for freq, who in ((1900, "Zoom, turned on"), (2300, "electron, turned on"),
+                      (700, "Firefox, kept in the call")):
+        present("everything.wav", freq, 5.5, 6.7, who)
+    last = text("everything.txt").split("programs playing")[-1]
+    for line in ("captured  Zoom", "captured  Chromium [electron37]",
+                 "captured  Firefox, microphone",
+                 "excluded  Discord (Discord, never captured)",
+                 "excluded  vesktop (Discord, never captured)",
+                 "excluded  Discord.exe [wine64-preloader] (Discord, never captured)",
+                 "excluded  Effects [easyeffects] (plays other programs' sound, never captured)",
+                 "excluded  Recorder (records other programs' sound, never captured)",
+                 "excluded  pw-loopback (plays other programs' sound, never captured)"):
+        check(f"told: {line}", line in last)
+    captured = graph("everything.json")[3]
+    check("four programs linked", len(captured) == 4, f"{len(captured)}")
+    # The loopback did carry Discord, or its absence would say nothing
+    with open(path("everything.json")) as f:
+        objects = json.load(f)
+    names = {o["id"]: o["info"]["props"].get("application.name", o["info"]["props"].get("node.name"))
+             for o in objects if o["type"].endswith(":Node")}
+    links = {(names.get(o["info"]["output-node-id"]), names.get(o["info"]["input-node-id"]))
+             for o in objects if o["type"].endswith(":Link")}
+    check("the loopback was recording the speakers",
+          any(a == "speakers" and "loopback" in str(b) for a, b in links), str(sorted(map(str, links))))
+
+
+def switch():
+    absent("switch.wav", 3000, "Discord, asked for")
+    check("Discord was asked for", "Sound(true): Discord" in text("switch.txt"))
+    off, on = printed_at("switch.txt", "Sound(false): mpv"), printed_at("switch.txt", "Sound(true): mpv")
+    there = heard("switch.wav", 440)
+    before, after = there[there < (off + on) / 2], there[there > (off + on) / 2]
+    # What was already waiting to go out does not either
+    check("cut at once", off - 0.3 < before[-1] < off + 0.05, f"{before[-1]:.3f} s, off at {off}")
+    check("back at once", on - 0.05 < after[0] < on + 0.3, f"{after[0]:.3f} s, on at {on}")
+    lost = gaps("switch.wav", 700)
+    check("Music lost less than 0.25 s", len(lost) <= 1 and max(lost, default=0) < 0.25, str(lost))
+
+
+def exclude():
+    on, first = printed_at("exclude.txt", "Sound(true): mpv"), heard("exclude.wav", 440)[0]
+    check("--audio-exclude until the switch", on - 0.05 < first < on + 0.3, f"{first:.3f} s, on at {on}")
+
+
+def incall():
+    on, off = (printed_at("incall.txt", f"InCall({v}): Firefox") for v in ("true", "false"))
+    call, music = heard("incall.wav", 1900), heard("incall.wav", 440)
+    check("the call never there before it was allowed", call[0] > on - 0.05, f"{call[0]:.3f} s, on at {on}")
+    check("nor after", max(call[-1], music[-1]) < off + 0.05, f"{call[-1]:.3f} s, off at {off}")
+    check("Firefox there before the call", 1.5 < (music < on - 0.05).sum() * 0.0025 < 2.6)
+    check("and in it once allowed", 1.5 < (music > on - 0.05).sum() * 0.0025 < 2.2)
+    check("Music lost less than 0.25 s each time", max(gaps("incall.wav", 700), default=0) < 0.25)
+    check("told why", "excluded  Firefox (browser using the microphone)" in text("incall.txt"))
+
+
+def gamemic():
+    check("the game has no gap", gaps("gamemic.wav", 440) == [], str(gaps("gamemic.wav", 440)))
+    present("gamemic.wav", 440, 5.5, 6, "the game")
+    present("gamemic.wav", 1900, 3, 4.1, "its other stream")
+    check("told", "captured  Game, microphone" in text("gamemic.txt"))
 
 
 def churn():
@@ -183,11 +264,11 @@ def wine():
     check("deadlock.exe has no gap", gaps("wine.wav", 440) == [], str(gaps("wine.wav", 440)))
     absent("wine.wav", 3000, "Discord.exe")
     absent("wine.wav", 2300, "steamwebhelper")
-    absent("wine.wav", 1900, "other.exe, on the microphone")
+    present("wine.wav", 1900, 5, 6.1, "other.exe, on the microphone")
     printed = text("wine.txt")
     for line in ("captured  deadlock.exe [wine64-preloader]\n",
-                 "excluded  Discord.exe [wine64-preloader] (Discord)\n",
-                 "excluded  other.exe [wine64-preloader] (using the microphone)\n",
+                 "excluded  Discord.exe [wine64-preloader] (Discord, never captured)\n",
+                 "captured  other.exe [wine64-preloader], microphone\n",
                  "excluded  Chromium [steamwebhelper] (unknown program)\n"):
         check(f"told: {line.strip()}", line in printed)
 
@@ -208,7 +289,8 @@ def crash():
     check("reconnected", text("crash.txt").count("connected to PipeWire") == 2)
 
 
-scenarios = only or ["mix", "control", "reopen", "late", "becomes", "mic", "wine", "churn",
+scenarios = only or ["mix", "control", "reopen", "late", "becomes", "mic", "everything",
+                     "switch", "exclude", "incall", "gamemic", "wine", "churn",
                      "intruder", "stuck", "manager", "crash"]
 for scenario in scenarios:
     print(scenario)
