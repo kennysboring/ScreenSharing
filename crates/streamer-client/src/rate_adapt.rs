@@ -411,6 +411,8 @@ pub struct Tuning {
     /// Nothing is recorded with the peak sent (without keyframes) under `app_limited_share` of the
     /// target: what got through is what the content needed, not what the link carries
     pub capacity_needs_filling: bool,
+    /// The RTT baseline takes the lowest RTT of a tick's reports (false: the newest, as at f566206)
+    pub baseline_takes_lowest: bool,
 }
 
 impl Default for Tuning {
@@ -479,6 +481,7 @@ impl Default for Tuning {
             capacity_provisional: true,
             discard_apart: Duration::from_secs(30),
             capacity_needs_filling: true,
+            baseline_takes_lowest: true,
         }
     }
 }
@@ -502,6 +505,15 @@ impl Tuning {
             capacity_provisional: false,
             capacity_needs_filling: false,
             ..Self::before_fast_start()
+        }
+    }
+
+    /// As at f566206: of the RTTs a tick's reports brought, the baseline takes the newest. For the
+    /// rate simulator's comparisons.
+    pub fn before_lowest_rtt() -> Self {
+        Self {
+            baseline_takes_lowest: false,
+            ..Self::default()
         }
     }
 
@@ -582,6 +594,8 @@ pub struct Sample {
     /// The newest RTT the interval's reports brought (one that echoes the same sender report as
     /// the one before brings none)
     pub rtt: Option<Duration>,
+    /// The lowest of the RTTs they brought, for the baseline (None: `rtt` was the only one known)
+    pub rtt_lowest: Option<Duration>,
     /// How long before `at` its report came, and whether that was not the last one
     pub rtt_age: Duration,
     pub rtt_from_earlier: bool,
@@ -658,6 +672,7 @@ impl Sample {
             new_report: true,
             reports: count,
             rtt: newest_rtt.and_then(|i| reports[i].rtt),
+            rtt_lowest: reports.iter().filter_map(|r| r.rtt).min(),
             rtt_age: newest_rtt.map_or(Duration::ZERO, |i| self.at.saturating_sub(reports[i].at)),
             rtt_from_earlier: newest_rtt.is_some_and(|i| i + 1 < reports.len()),
             jitter: Some(last.jitter),
@@ -903,8 +918,10 @@ impl Viewer {
             // The RTT baseline is the lowest of every report's RTT over its window: a report
             // without an RTT says nothing
             if let Some(rtt) = sample.rtt {
+                let lowest = sample.rtt_lowest.filter(|_| tuning.baseline_takes_lowest);
+                let lowest = lowest.map_or(rtt, |lowest| lowest.min(rtt));
                 self.rtt_base
-                    .push(sample.at, rtt, tuning.rtt_baseline_window);
+                    .push(sample.at, lowest, tuning.rtt_baseline_window);
                 let base = self.rtt_base.min().unwrap_or(rtt);
                 if self.rises.len() == 2 {
                     self.rises.pop_front();
@@ -2583,7 +2600,7 @@ impl RateController {
             line += &format!(
                 " | v={id} sent={} bytes={} kf={} kf_bytes={} asked={} nack_pct={} report={} \
                  rtt_ms={} rtt_base_ms={} jitter_ms={} jitter_base_ms={} loss_pct={} rcv={} \
-                 rcv_ms={} exp={} rrs={} rtt_earlier_rr={} rtt_age_ms={} own_loss_pct={} {marks}",
+                 rcv_ms={} exp={} rrs={} rtt_earlier_rr={} rtt_age_ms={} rtt_low_ms={} own_loss_pct={} {marks}",
                 s.packets_sent,
                 s.bytes_sent,
                 u8::from(s.keyframe),
@@ -2606,6 +2623,7 @@ impl RateController {
                     .filter(|_| s.new_report)
                     .map_or("-".to_owned(), |_| u8::from(s.rtt_from_earlier).to_string()),
                 report(s.rtt.map(|_| s.rtt_age)),
+                report(s.rtt_lowest),
                 own_losses(s),
             );
         }
@@ -3294,6 +3312,48 @@ mod tests {
         assert_eq!(base(&c), Some(100 * MS));
         run(&mut c, 33, [high]);
         assert_eq!(base(&c), Some(180 * MS));
+    }
+
+    /// Two reports in one tick, the first at 100 ms and the second through a queue at 210: the
+    /// baseline takes the first and the second is the RTT now, so the target falls instead of
+    /// climbing on 210 ms as the baseline. The same with the reports the other way round leaves the
+    /// newest, 100 ms, clean.
+    #[test]
+    fn test_the_baseline_takes_the_lowest_rtt_of_a_tick_and_the_newest_is_the_rtt_now() {
+        let report = |ms: u32, rtt: u32| ReportPoint {
+            at: ms * MS,
+            rtt: Some(rtt * MS),
+            jitter: 5 * MS,
+            fraction_lost: 0.0,
+            highest: ms,
+            total_lost: 0,
+        };
+        let tick = |tuning: Tuning, rtts: [u32; 2]| {
+            let mut c = RateController::new(FLOOR_1080P30_BPS, 4_000_000, tuning);
+            c.target_bps = 3_000_000.0;
+            // Sending at the target, no RTT yet
+            let blind = Sample {
+                rtt: None,
+                ..at_rate(3_000_000)
+            };
+            run(&mut c, 0, [blind; 5]);
+            let sample = Sample {
+                at: 5 * S,
+                ..at_rate(3_000_000)
+            }
+            .with_reports(None, &[report(4_300, rtts[0]), report(4_900, rtts[1])], 2);
+            assert_eq!(sample.rtt, Some(rtts[1] * MS), "the newest");
+            c.observe(1, sample);
+            let action = c.tick(5 * S).action;
+            let falls = matches!(action, Action::Decrease { .. });
+            assert!(falls || action == Action::Increase, "{rtts:?}: {action:?}");
+            (c.viewers[&1].rtt_base.min().unwrap(), falls)
+        };
+        let as_before = Tuning::before_lowest_rtt();
+        assert_eq!(tick(as_before, [100, 210]), (210 * MS, false));
+        let now = Tuning::default();
+        assert_eq!(tick(now, [100, 210]), (100 * MS, true));
+        assert_eq!(tick(now, [210, 100]), (100 * MS, false));
     }
 
     /// The next RTT still showed the queue behind the last decrease: its capacity stays.
@@ -5516,6 +5576,8 @@ mod tests {
                     .get("rtt_age_ms")
                     .and_then(|v| ms(v))
                     .unwrap_or_default(),
+                // Absent before 2026-12-29
+                rtt_lowest: fields.get("rtt_low_ms").and_then(|v| ms(v)),
                 interval_losses: {
                     let each = fields
                         .get("own_loss_pct")
@@ -5540,6 +5602,7 @@ mod tests {
         let first = Sample {
             at: S,
             rtt: Some(Duration::from_micros(100_400)),
+            rtt_lowest: Some(Duration::from_micros(98_200)),
             jitter: Some(Duration::from_micros(5_300)),
             report_loss: Some(0.0125),
             keyframe: true,
@@ -5571,14 +5634,14 @@ mod tests {
         assert_eq!(
             line,
             "rate: signals: wait_ms=382.0 | v=1 sent=250 bytes=300000 kf=1 kf_bytes=87000 \
-             asked=7 nack_pct=2.80 report=1 rtt_ms=100.4 rtt_base_ms=100.4 jitter_ms=5.3 \
+             asked=7 nack_pct=2.80 report=1 rtt_ms=100.4 rtt_base_ms=98.2 jitter_ms=5.3 \
              jitter_base_ms=- loss_pct=1.25 rcv=240 rcv_ms=1000.0 exp=243 rrs=2 \
-             rtt_earlier_rr=1 rtt_age_ms=640.0 own_loss_pct=2.00/0.00 too_old=12 \
+             rtt_earlier_rr=1 rtt_age_ms=640.0 rtt_low_ms=98.2 own_loss_pct=2.00/0.00 too_old=12 \
              too_old_s=7.42-7.93 lossy_rr_s=7.61:20.9% | v=2 sent=156 \
              bytes=187500 kf=0 kf_bytes=0 \
              asked=0 nack_pct=0.00 report=0 rtt_ms=- rtt_base_ms=- jitter_ms=- \
              jitter_base_ms=- loss_pct=- rcv=- rcv_ms=- exp=- rrs=0 rtt_earlier_rr=- \
-             rtt_age_ms=- own_loss_pct=- too_old=0 too_old_s=- lossy_rr_s=-"
+             rtt_age_ms=- rtt_low_ms=- own_loss_pct=- too_old=0 too_old_s=- lossy_rr_s=-"
         );
         let (wait, viewers) = parse_signals_line(&line).expect("reads");
         assert_eq!(wait, 382 * MS);
