@@ -3984,6 +3984,79 @@ mod tests {
         assert!(dropped <= 0.3 && stalled <= 0.3, "{dropped} {stalled}");
     }
 
+    /// A control that ran before: its clock is `by` ahead of the run's.
+    struct Later {
+        control: Current,
+        by: Duration,
+    }
+
+    impl Control for Later {
+        fn start_bps(&self) -> u32 {
+            self.control.start_bps()
+        }
+        fn observe(&mut self, viewer: u32, sample: Sample) {
+            let at = sample.at + self.by;
+            self.control.observe(viewer, Sample { at, ..sample });
+        }
+        fn encoder_skipped(&mut self) {
+            self.control.encoder_skipped();
+        }
+        fn tick(&mut self, now: Duration) -> TickOutcome {
+            self.control.tick(now + self.by)
+        }
+        fn due_at(&self) -> Option<Duration> {
+            let due = self.control.due_at();
+            due.map(|at| at.saturating_sub(self.by))
+        }
+        fn retry(&mut self, now: Duration) -> Option<u32> {
+            self.control.retry(now + self.by)
+        }
+        fn keyframe_boost(&self) -> bool {
+            self.control.keyframe_boost()
+        }
+        fn proactive_idr(&self) -> Option<proactive_idr::Rule> {
+            self.control.proactive_idr()
+        }
+    }
+
+    /// Everyone leaves a stream at 6 Mbit/s and someone comes back 31 s later on a link of 2.5
+    /// Mbit/s: the drop and the stalls of their first 20 s with the rate kept and with it starting
+    /// over (`EmptyRoom`).
+    #[test]
+    fn test_coming_back_on_a_weak_link_after_the_rate_started_over() {
+        let model = Model {
+            ceiling_bps: 6_000_000,
+            qp_ceiling_bps: 0.0,
+            ..Model::default()
+        };
+        let weak = Scenario {
+            link: vec![(Duration::ZERO, 2_500_000)],
+            ..scenario("C", 20)
+        };
+        let back = |starts_over: bool| {
+            let runs = over_seeds(40, |seed| {
+                let mut control = Current::new(model.ceiling_bps, Tuning::default());
+                let first = scenario("C", 20);
+                run(&first, &mut control, &model, DEFAULT_PACER_FACTOR, seed);
+                assert_eq!(control.start_bps(), 6_000_000);
+                control.controller.forget(0);
+                if starts_over {
+                    control = Current::new(model.ceiling_bps, Tuning::default());
+                }
+                let by = 51 * S;
+                let mut later = Later { control, by };
+                let o = run(&weak, &mut later, &model, DEFAULT_PACER_FACTOR, seed + 1000);
+                let s = o.summary(model.ceiling_bps, None);
+                [0.0, s.dropped_share * 100.0, s.stall_time.as_secs_f64()]
+            });
+            [mean_of(&runs, 1), mean_of(&runs, 2)]
+        };
+        let (kept, over) = (back(false), back(true));
+        println!("rate kept {kept:.1?}, started over {over:.1?} (% dropped, s stalled)");
+        assert!(kept[0] >= 30.0, "{kept:?}");
+        assert!(over[0] <= 6.0 && over[1] <= 5.0, "{over:?}");
+    }
+
     /// Seeds 1-20 of a scenario with `rule` for the IDR before the PLI, a thread per seed.
     fn with_rule(sc: &Scenario, rule: Option<proactive_idr::Rule>) -> Vec<Outcome> {
         std::thread::scope(|scope| {

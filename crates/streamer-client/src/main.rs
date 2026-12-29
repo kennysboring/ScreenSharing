@@ -624,6 +624,9 @@ async fn serve(
     let mut proactive_ticks = tokio::time::interval(proactive_idr::POLL_INTERVAL);
     proactive_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
+        if let Some(adaptation) = &mut adaptation {
+            adaptation.room(!sessions.is_empty(), source);
+        }
         // A rate change the applier's 1 s interval holds back goes out when it ends, not at the
         // next tick (see `RateApplier`)
         let rate_due = adaptation.as_ref().and_then(Adaptation::due);
@@ -720,6 +723,9 @@ async fn serve(
         } //.lock out
 
         if let Some(viewer_id) = joined {
+            if let Some(adaptation) = &mut adaptation {
+                adaptation.viewer_joining(source);
+            }
             // Before the session subscribes, while the encoder may still be idle
             source.viewer_joining();
             let Some(offer_json) = start_session(
@@ -759,6 +765,9 @@ const ADAPTATION_STATS_TICKS: u64 = 10;
 /// applier that limits the changes, and each connected session's counters at the last tick.
 struct Adaptation {
     setter: RateSetter,
+    tuning: rate_adapt::Tuning,
+    /// Nobody watching for long enough: everything here starts over
+    empty: rate_adapt::EmptyRoom,
     controller: rate_adapt::RateController,
     applier: rate_adapt::RateApplier,
     previous: HashMap<ViewerId, feedback::LinkCounters>,
@@ -786,13 +795,11 @@ impl Adaptation {
             ..default
         };
         Self {
-            controller: rate_adapt::RateController::new(
-                rate_adapt::FLOOR_1080P30_BPS,
-                setter.ceiling_bps,
-                tuning,
-            ),
+            controller: Self::controller(&setter, tuning),
             applier: rate_adapt::RateApplier::new(setter.ceiling_bps),
             setter,
+            tuning,
+            empty: rate_adapt::EmptyRoom::default(),
             previous: HashMap::new(),
             started: tokio::time::Instant::now(),
             ticks: 0,
@@ -801,6 +808,46 @@ impl Adaptation {
             keyframe_boost: true,
             proactive: proactive_idr::ProactiveIdr::new(tuning.proactive_idr),
         }
+    }
+
+    fn controller(setter: &RateSetter, tuning: rate_adapt::Tuning) -> rate_adapt::RateController {
+        rate_adapt::RateController::new(rate_adapt::FLOOR_1080P30_BPS, setter.ceiling_bps, tuning)
+    }
+
+    /// Whether anyone is here now: every pass of the serve loop, so at least once a second.
+    fn room(&mut self, occupied: bool, source: &FrameSource) {
+        if self.empty.update(occupied, self.started.elapsed()) {
+            self.start_over(source);
+        }
+    }
+
+    /// A viewer is joining, before anything is done for it: if the room was empty for long enough,
+    /// the lower rate goes to the encoder ahead of its warm-up, and the new session finds it in the
+    /// pacer. The count of the empty time starts again either way.
+    fn viewer_joining(&mut self, source: &FrameSource) {
+        self.room(false, source);
+        self.room(true, source);
+    }
+
+    /// As in a new stream: the start's rate at once in the encoder and the pacers, a new controller
+    /// (its fast start available, nothing remembered) and nothing left of the old sessions.
+    fn start_over(&mut self, source: &FrameSource) {
+        self.controller = Self::controller(&self.setter, self.tuning);
+        let (from, to) = (self.applier.applied_bps(), self.controller.target_bps());
+        println!(
+            "rate: nobody watching for {} s: starting over, {} → {} kbit/s",
+            rate_adapt::EmptyRoom::STARTS_OVER.as_secs(),
+            from / 1000,
+            to / 1000
+        );
+        (self.setter.set)(to);
+        self.keyframe_boost = true;
+        source.rate_changed(to, true);
+        self.applier = rate_adapt::RateApplier::new(to);
+        self.previous.clear();
+        self.proactive = proactive_idr::ProactiveIdr::new(self.tuning.proactive_idr);
+        self.last_hold = None;
+        self.last_skipped = source.frames_skipped();
     }
 
     /// Every [`proactive_idr::POLL_INTERVAL`]: each session's counters, then the proactive IDR
@@ -1187,6 +1234,173 @@ mod tests {
             audio_allow: Vec::new(),
             audio_allow_mic: Vec::new(),
         }
+    }
+
+    /// An adaptation at 6 Mbit/s, its source, and what reached the encoder, in order.
+    struct Stream {
+        adaptation: Adaptation,
+        source: FrameSource,
+        encoder: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl Stream {
+        fn new() -> Self {
+            let encoder = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (rates, warm) = (encoder.clone(), encoder.clone());
+            let setter = RateSetter {
+                ceiling_bps: 6_000_000,
+                set: std::sync::Arc::new(move |bps| {
+                    rates.lock().unwrap().push(format!("rate {bps}"));
+                }),
+            };
+            let (frames, _) = tokio::sync::broadcast::channel(1);
+            let source = FrameSource::new(frames, None, 40)
+                .with_pacing(Some(6_000_000), 30, 1.3)
+                .with_warm_up(std::sync::Arc::new(move || {
+                    warm.lock().unwrap().push("warm-up".to_owned());
+                }));
+            Self {
+                adaptation: Adaptation::new(setter, None),
+                source,
+                encoder,
+            }
+        }
+
+        /// A viewer watches for `seconds`, its picture filling 0.9 of the target; `rtt_ms` each
+        /// second.
+        async fn watched(&mut self, seconds: u32, rtt_ms: impl Fn(u32) -> u64) {
+            for t in 0..seconds {
+                tokio::time::advance(std::time::Duration::from_secs(1)).await;
+                self.adaptation.room(true, &self.source);
+                let a = &mut self.adaptation;
+                let now = a.started.elapsed();
+                let bytes = u64::from(a.controller.target_bps()) * 9 / 80;
+                let sample = rate_adapt::Sample {
+                    at: now,
+                    packets_sent: bytes / 1_200,
+                    bytes_sent: bytes,
+                    new_report: true,
+                    rtt: Some(std::time::Duration::from_millis(rtt_ms(t))),
+                    report_loss: Some(0.0),
+                    ..rate_adapt::Sample::default()
+                };
+                a.controller.observe(7, sample);
+                let decision = a.controller.tick(now);
+                if let Some(change) = a.applier.update(now, &decision) {
+                    a.apply(&change, &self.source);
+                }
+            }
+            self.adaptation.controller.forget(7);
+            self.adaptation.room(false, &self.source);
+            self.encoder.lock().unwrap().clear();
+        }
+
+        /// Nobody for `seconds`, the serve loop's ticks going on.
+        async fn empty(&mut self, seconds: u32) {
+            let nobody = HashMap::new();
+            for _ in 0..seconds {
+                tokio::time::advance(std::time::Duration::from_secs(1)).await;
+                self.adaptation.room(false, &self.source);
+                self.adaptation.tick(&nobody, &self.source);
+            }
+        }
+
+        /// As the serve loop does when a viewer joins.
+        fn joins(&mut self) {
+            self.adaptation.viewer_joining(&self.source);
+            self.source.viewer_joining();
+        }
+
+        fn encoder(&self) -> Vec<String> {
+            self.encoder.lock().unwrap().clone()
+        }
+
+        /// The rate a session that starts now paces for, bit/s.
+        fn pacer_bps(&self) -> f64 {
+            let pacing = self.source.pacing().expect("paced");
+            let now = *pacing.borrow();
+            now.bytes_per_second * 8.0 / 1.3
+        }
+    }
+
+    const RTT: fn(u32) -> u64 = |_| 20;
+
+    #[tokio::test(start_paused = true)]
+    async fn test_who_comes_back_at_29_s_finds_the_rate_where_it_was() {
+        let mut s = Stream::new();
+        s.watched(14, RTT).await;
+        s.empty(29).await;
+        s.joins();
+        assert_eq!(s.adaptation.applier.applied_bps(), 6_000_000);
+        assert_eq!(s.encoder(), ["warm-up"]);
+        assert!((s.pacer_bps() - 6e6).abs() < 1.0);
+        assert_eq!(s.source.target_rate().get(), Some(6_000_000));
+    }
+
+    /// At 31 s everything is at the start before the encoder's warm-up, so before any frame of the
+    /// new viewer; also with no tick of the serve loop since the viewer left.
+    #[tokio::test(start_paused = true)]
+    async fn test_who_comes_back_at_31_s_starts_over() {
+        for ticks in [true, false] {
+            let mut s = Stream::new();
+            s.watched(14, RTT).await;
+            assert_eq!(s.adaptation.applier.applied_bps(), 6_000_000);
+            if ticks {
+                s.empty(31).await;
+                assert_eq!(s.encoder(), ["rate 1500000"], "while still empty");
+            } else {
+                tokio::time::advance(std::time::Duration::from_secs(31)).await;
+            }
+            s.joins();
+            assert_eq!(s.encoder(), ["rate 1500000", "warm-up"]);
+            assert!((s.pacer_bps() - 1.5e6).abs() < 1.0);
+            assert_eq!(s.source.target_rate().get(), Some(1_500_000));
+            // The fast start again: 4.5 Mbit/s in 6 s
+            s.watched(7, RTT).await;
+            assert!(s.adaptation.applier.applied_bps() >= 4_500_000);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_coming_and_going_counts_the_empty_time_from_zero() {
+        let mut s = Stream::new();
+        s.watched(14, RTT).await;
+        for _ in 0..5 {
+            s.empty(20).await;
+            // In and out between two ticks: a session that never sent anything
+            s.joins();
+            s.adaptation.room(false, &s.source);
+        }
+        assert!(s.encoder().iter().all(|e| e == "warm-up"));
+        assert_eq!(s.adaptation.applier.applied_bps(), 6_000_000);
+        s.empty(29).await;
+        assert_eq!(s.adaptation.applier.applied_bps(), 6_000_000);
+        // Once, however long it stays empty after that
+        s.encoder.lock().unwrap().clear();
+        s.empty(120).await;
+        assert_eq!(s.encoder(), ["rate 1500000"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_starting_over_remembers_nothing() {
+        let mut s = Stream::new();
+        // A queue: a decrease, a capacity, no fast start left
+        s.watched(12, |t| if t < 8 { 20 } else { 300 }).await;
+        let fresh = Stream::new().adaptation;
+        let state = |a: &Adaptation| format!("{:?}", a.controller);
+        assert!(state(&s.adaptation).contains("capacity: Some"));
+        s.adaptation.keyframe_boost = false;
+        tokio::time::advance(std::time::Duration::from_secs(31)).await;
+        s.joins();
+        assert_eq!(state(&s.adaptation), state(&fresh));
+        assert!(s.adaptation.previous.is_empty());
+        assert!(s.adaptation.keyframe_boost && s.adaptation.due().is_none());
+        // Nobody ever came: nothing to start over, and nothing said
+        let mut s = Stream::new();
+        s.adaptation.room(false, &s.source);
+        tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        s.adaptation.room(false, &s.source);
+        assert!(s.encoder().is_empty());
     }
 
     #[test]

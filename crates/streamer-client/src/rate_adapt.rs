@@ -116,7 +116,10 @@
 //! simulator's moving page) 0.30% dropped at a 4 Mbit/s ceiling with the 6%, 0.71 at 6 Mbit/s with
 //! it (6% of more), 0.94 with the fast start.
 //!
-//! It belongs to the stream, not to each viewer: one who joins later finds the rate where it is.
+//! It belongs to the stream, not to each viewer: one who joins later finds the rate where it is, and
+//! so does one who comes back to an empty room within 30 s. After 30 s in a row with nobody the
+//! caller starts over with a new controller ([`EmptyRoom`]): on a link of 2.5 Mbit/s, coming back
+//! at 6 Mbit/s dropped 38% of the first 20 s in the rate simulator, starting over 5%.
 //!
 //! Capacity memory (the netem runs of 2026-12-15 sawed between ~1.6 and ~2.7 Mbit/s, a
 //! decrease every ~10-15 s): a decrease for congestion with a queue behind it (the RTT over
@@ -215,6 +218,39 @@ pub const MIN_INCREASE_CAP_BPS: u32 = 1_000_000;
 /// comes: for the controller ([`Tuning::rtt_unclean_for`]) and for the NACK responder
 /// ([`resend_interval`](crate::resend_rules::resend_interval)).
 pub const RTT_VALID_FOR: Duration = Duration::from_secs(3);
+
+/// How long the room has been empty: after [`Self::STARTS_OVER`] in a row with no viewer the rate
+/// starts over, with a new controller. What it knew was about links that are gone.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EmptyRoom {
+    /// Someone was here since the last start
+    used: bool,
+    since: Option<Duration>,
+}
+
+impl EmptyRoom {
+    pub const STARTS_OVER: Duration = Duration::from_secs(30);
+
+    /// Whether anyone is here at `now`; true if it is time to start over (once).
+    pub fn update(&mut self, occupied: bool, now: Duration) -> bool {
+        if occupied {
+            *self = Self {
+                used: true,
+                since: None,
+            };
+            return false;
+        }
+        if !self.used {
+            return false;
+        }
+        let since = *self.since.get_or_insert(now);
+        let over = now.saturating_sub(since) >= Self::STARTS_OVER;
+        if over {
+            *self = Self::default();
+        }
+        over
+    }
+}
 
 /// The first climb, faster than the ones after it ([`Tuning::fast_start`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
