@@ -163,7 +163,7 @@ test('without #stats the page never calls getStats nor creates the overlay', asy
   assert.equal(b.seen.getStats, 0);
   assert.equal(b.seen.created.length, 0, 'no overlay, no button');
   assert.equal(b.elements.videoContainer.children.length, 0);
-  assert.equal(b.controls.children.length, 0);
+  assert.equal(b.statsRow, undefined, 'no row under the picture');
   // Other fragments do not turn it on either
   assert.equal(fakeBrowser('#stats=1').seen.intervals.length, 0);
   assert.equal(fakeBrowser('#other').seen.created.length, 0);
@@ -193,7 +193,7 @@ test('with #stats it samples every 500 ms, shows the overlay and saves a CSV, se
   assert.equal(b.peers.length, 2);
   assert.match(overlay.textContent, /connection 2, 3\/14400 samples/);
 
-  const save = b.controls.children[0];
+  const save = b.statsRow.children[0];
   assert.equal(save.id, 'saveStatsBtn');
   save.listeners.click();
   assert.equal(b.seen.blobs.length, 1);
@@ -243,7 +243,7 @@ test('#stats,relay forces the relay and samples; #relay-tls uses only turns:', a
   assert.deepEqual(JSON.parse(JSON.stringify(b.peers[0].config)),
     { iceServers: [TURN], iceTransportPolicy: 'relay' });
   await b.seen.intervals[0].f();
-  b.controls.children[0].listeners.click();
+  b.statsRow.children[0].listeners.click();
   for (const secret of ['fake-user', 'fake-password', 'turn.example']) {
     assert.ok(!b.seen.blobs[0].parts[0].includes(secret));
     assert.ok(!b.elements.videoContainer.children[0].textContent.includes(secret));

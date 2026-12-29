@@ -82,59 +82,29 @@
     .status-dot.error {
       background-color: #d32f2f;
     }
-    .controls {
-      display: flex;
-      gap: 12px;
-      margin-top: 16px;
-      padding: 0 16px;
-      width: 100%;
-      max-width: 1280px;
-      justify-content: center;
-      flex-wrap: wrap;
-    }
+    /* A button is the 48 px a finger needs; what shows is the smaller pill in it, dark enough for a
+       white picture behind */
     button {
-      background-color: #26262c;
-      color: #efeff1;
-      border: 1px solid #3a3a44;
-      padding: 10px 18px;
-      border-radius: 8px;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      gap: 8px;
-      min-height: 44px; /* Sized for touch on phones */
+      min-width: 48px;
+      min-height: 48px;
+      padding: 0 8px;
+      border: none;
+      outline: none; /* the pill has it */
+      background: none;
+      cursor: pointer;
       touch-action: manipulation;
-      transition: background-color 0.15s ease, border-color 0.15s ease;
+      user-select: none;
+      -webkit-user-select: none;
       -webkit-tap-highlight-color: transparent;
-    }
-    button:hover {
-      background-color: #32323a;
-      border-color: #4e4e5b;
-    }
-    button:active {
-      background-color: #1f1f23;
     }
     /* Over the display above, which would win over the attribute */
     button[hidden] {
       display: none;
     }
-    /* Over the picture, so it is there in fullscreen too. The button is the 48 px a finger needs;
-       what shows is the smaller label in it, dark enough for a white picture behind */
-    .sound-btn, .sound-btn:hover, .sound-btn:active {
-      position: absolute;
-      bottom: 4px;
-      left: 4px;
-      z-index: 11;
-      min-height: 48px;
-      min-width: 48px;
-      padding: 0 8px;
-      border: none;
-      background: none;
-    }
-    .sound-label {
+    .pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
@@ -148,8 +118,46 @@
       line-height: 16px;
       white-space: nowrap;
     }
-    .sound-btn:active .sound-label {
+    /* A finger leaves :hover behind after the tap */
+    @media (hover: hover) {
+      button:hover .pill {
+        border-color: rgba(255, 255, 255, 0.5);
+      }
+    }
+    button:active .pill {
       background: rgba(0, 0, 0, 0.85);
+    }
+    /* White inside black: one of the two shows on any picture */
+    button:focus-visible .pill {
+      outline: 2px solid #fff;
+      box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.65);
+    }
+    /* Over the picture, so they are there in fullscreen too */
+    #soundBtn, #fullscreenBtn {
+      position: absolute;
+      bottom: 4px;
+      z-index: 11;
+    }
+    #soundBtn {
+      left: 4px;
+    }
+    #fullscreenBtn {
+      right: 4px;
+    }
+    /* Each has two faces, and is named by the one showing */
+    #soundBtn.sound-off .when-on, #soundBtn:not(.sound-off) .when-off,
+    #fullscreenBtn.full .when-out, #fullscreenBtn:not(.full) .when-full {
+      display: none;
+    }
+    /* #stats only: under the picture */
+    .stats-row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: center;
+      gap: 4px 12px;
+      margin-top: 8px;
+      padding: 0 12px;
     }
     /* #stats only: the receiver's numbers over the picture */
     .stats-overlay {
@@ -166,18 +174,14 @@
       -webkit-user-select: none;
       z-index: 10;
     }
+    /* Upright on a phone there is no room for it over the picture and the buttons */
+    .stats-row .stats-overlay {
+      position: static;
+    }
     @media (max-width: 600px) {
       .video-container {
         width: 100vw;
         border-radius: 0;
-      }
-      .controls {
-        padding: 0 12px;
-      }
-      .controls button {
-        flex: 1;
-        font-size: 13px;
-        padding: 10px 12px;
       }
     }
   </style>
@@ -190,20 +194,33 @@
       <span class="status-dot" id="statusDot"></span>
       <span id="statusText">connecting...</span>
     </div>
-    <button id="soundBtn" class="sound-btn" type="button" hidden>
-      <span class="sound-label">
+    <button id="soundBtn" class="sound-off" type="button" lang="pt-BR" hidden>
+      <span class="pill when-off">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"/>
           <path d="m16 9 6 6M22 9l-6 6"/>
         </svg>
         Ativar som
       </span>
+      <span class="pill when-on">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Silenciar">
+          <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"/>
+          <path d="M15.5 8.5a5 5 0 0 1 0 7M18.5 5.5a9 9 0 0 1 0 13"/>
+        </svg>
+      </span>
     </button>
-  </div>
-
-  <div class="controls">
-    <button id="muteBtn" type="button" hidden>Silenciar</button>
-    <button id="fullscreenBtn" type="button">Fullscreen</button>
+    <button id="fullscreenBtn" type="button" lang="pt-BR">
+      <span class="pill when-out">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Tela cheia">
+          <path d="M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5"/>
+        </svg>
+      </span>
+      <span class="pill when-full">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Sair da tela cheia">
+          <path d="M8 3v5H3M16 3v5h5M21 16h-5v5M3 16h5v5"/>
+        </svg>
+      </span>
+    </button>
   </div>
 
   <script>
@@ -726,7 +743,6 @@
     const statusText = document.getElementById('statusText');
     const statusDot = document.getElementById('statusDot');
     const soundBtn = document.getElementById('soundBtn');
-    const muteBtn = document.getElementById('muteBtn');
     const fullscreenBtn = document.getElementById('fullscreenBtn');
 
     // Connection state
@@ -836,7 +852,7 @@
       }
       remoteStream = null;
       call = null;
-      updateSoundButtons();
+      updateSoundButton();
       if (keepCandidates) {
         iceBuffer.newConnection();
       } else {
@@ -894,7 +910,7 @@
         }
         // The sound was on before a reconnection: on again, if the browser lets it
         if (!video.muted) playWithSound();
-        updateSoundButtons();
+        updateSoundButton();
         updateStatus('live', 'live');
 
         // Try to minimize latency by setting the receiver's jitterBufferTarget, if supported
@@ -1142,13 +1158,13 @@
       reconnectDelay = Math.min(reconnectDelay * 2, 15000);
     }
 
-    // The sound. The page starts muted (browsers only play by themselves without sound), and the
-    // button over the picture is there while there is sound to turn on; once on, a small one mutes it again.
-    // Without an audio track, neither. video.muted is the only state.
-    function updateSoundButtons() {
+    // The sound. The page starts muted (browsers only play by themselves without sound). One button
+    // over the picture, there while there is an audio track, turns it on and off.
+    // video.muted is the only state.
+    function updateSoundButton() {
       const audio = remoteStream !== null && remoteStream.getAudioTracks().length > 0;
-      soundBtn.hidden = !audio || !video.muted;
-      muteBtn.hidden = !audio || video.muted;
+      soundBtn.hidden = !audio;
+      soundBtn.classList.toggle('sound-off', video.muted);
     }
 
     // Turns the sound on. If the browser blocks it, back to muted, with the button: the picture
@@ -1157,24 +1173,33 @@
       video.muted = false;
       // Before anything that waits: play() has to be within the tap
       const playing = video.play();
-      updateSoundButtons();
+      updateSoundButton();
       updateSync();
       if (!playing) return;
       playing.catch((e) => {
         // Any other error is a play() cut short by a new connection, which plays by itself
         if (!e || e.name !== 'NotAllowedError') return;
         video.muted = true;
-        updateSoundButtons();
+        updateSoundButton();
         updateSync();
         video.play().catch(() => {});
       });
     }
 
-    // Within the tap itself: browsers only allow sound from one
-    soundBtn.addEventListener('click', playWithSound);
-    muteBtn.addEventListener('click', () => {
+    soundBtn.addEventListener('click', () => {
+      if (video.muted) {
+        // Within the tap itself: browsers only allow sound from one
+        playWithSound();
+        return;
+      }
       video.muted = true;
-      updateSoundButtons();
+      updateSoundButton();
+      updateSync();
+    });
+    // The iPhone's own player has a sound button too. Also after every change made here, and of the
+    // volume alone: updateSync does nothing if the connection is as it should be, or being changed.
+    video.addEventListener('volumechange', () => {
+      updateSoundButton();
       updateSync();
     });
 
@@ -1198,6 +1223,54 @@
         }
       }
     });
+
+    // In fullscreen, a phone turns to the side of a picture wider than tall. Only the page's own
+    // fullscreen: the iPhone's player (webkitEnterFullscreen) tells the document nothing, and turns
+    // as it always did. A browser without the lock, or that refuses it (a computer), goes on as it
+    // was.
+    let sideways = false; // asked for, granted or not, and not let go
+    function letTurn() {
+      try {
+        window.screen.orientation.unlock();
+      } catch (e) {
+        // Nothing was held
+      }
+    }
+    function followShape() {
+      const orientation = window.screen && window.screen.orientation;
+      if (!orientation || typeof orientation.lock !== 'function') return;
+      const full = document.fullscreenElement || document.webkitFullscreenElement;
+      let wide = sideways;
+      if (!full) {
+        wide = false;
+      } else if (video.videoWidth > 0 && video.videoHeight > 0) {
+        // Without a picture (not yet, or between two connections) it stays as it is
+        wide = video.videoWidth > video.videoHeight;
+      }
+      if (wide === sideways) return;
+      sideways = wide;
+      if (!wide) {
+        letTurn();
+        return;
+      }
+      try {
+        // Granted after fullscreen ended: let go at once
+        Promise.resolve(orientation.lock('landscape')).then(() => {
+          if (!sideways) letTurn();
+        }, () => {});
+      } catch (e) {
+        // Refused
+      }
+    }
+    function fullscreenChanged() {
+      const full = document.fullscreenElement || document.webkitFullscreenElement;
+      fullscreenBtn.classList.toggle('full', Boolean(full));
+      followShape();
+    }
+    // However it ends: the button, Esc or the phone's back button
+    document.addEventListener('fullscreenchange', fullscreenChanged);
+    document.addEventListener('webkitfullscreenchange', fullscreenChanged);
+    video.addEventListener('resize', followShape); // the first picture, or one of another shape
 
     // Two fingers on the picture zoom it, one moves it while zoomed, and a double tap goes to 2x
     // there or back to 1x. Only a transform on the video element, which stays the same one through
@@ -1323,11 +1396,24 @@
       overlay.className = 'stats-overlay';
       overlay.textContent = statsText(recorder);
       videoContainer.appendChild(overlay);
+      const row = document.createElement('div');
+      row.className = 'stats-row';
+      videoContainer.after(row);
+      // Over the picture while it leaves the buttons free (56 px), else under it
+      function placeOverlay() {
+        const tooTall = 12 + overlay.offsetHeight + 56 > videoContainer.clientHeight;
+        const place = tooTall ? row : videoContainer;
+        if (overlay.parentNode !== place) place.appendChild(overlay);
+      }
+      if (window.ResizeObserver) new ResizeObserver(placeOverlay).observe(videoContainer);
 
       const saveBtn = document.createElement('button');
       saveBtn.id = 'saveStatsBtn';
       saveBtn.type = 'button';
-      saveBtn.textContent = 'Save CSV';
+      const label = document.createElement('span');
+      label.className = 'pill';
+      label.textContent = 'Save CSV';
+      saveBtn.appendChild(label);
       saveBtn.addEventListener('click', () => {
         const url = URL.createObjectURL(new Blob([recorder.csv()], { type: 'text/csv' }));
         const link = document.createElement('a');
@@ -1338,7 +1424,7 @@
         link.remove();
         setTimeout(() => URL.revokeObjectURL(url), 10000);
       });
-      document.querySelector('.controls').appendChild(saveBtn);
+      row.appendChild(saveBtn);
 
       // The peer connection the current generation's counters come from
       let sampled = null;
@@ -1365,6 +1451,7 @@
           }
           recorder.add(Date.now() / 1000, fields, path, audio);
           overlay.textContent = statsText(recorder);
+          placeOverlay();
         } finally {
           busy = false;
         }

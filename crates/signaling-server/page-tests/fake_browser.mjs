@@ -28,7 +28,8 @@ const page = readFileSync(new URL('../static/index.html', import.meta.url), 'utf
 const SCRIPT = page.match(/<script>([\s\S]*?)<\/script>/)[1];
 
 // `allowSound`: whether play() with the sound on is allowed now, as the browser's policy says.
-export function fakeBrowser(hash, { allowSound = () => true } = {}) {
+// `orientation`: the page's screen.orientation, none unless given.
+export function fakeBrowser(hash, { allowSound = () => true, orientation } = {}) {
   const seen = { getStats: 0, created: [], intervals: [], sent: [], fetch: 0, blobs: [], clicked: [],
     plays: [] };
   class Element {
@@ -37,7 +38,12 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
       this.children = [];
       this.listeners = {};
       this.text = '';
-      this.classList = { add() {} };
+      const classes = new Set();
+      this.classList = {
+        add: (name) => classes.add(name),
+        toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+        contains: (name) => classes.has(name),
+      };
     }
     set innerHTML(_) {
       throw new Error('innerHTML used');
@@ -50,10 +56,16 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
     }
     appendChild(child) {
       this.children.push(child);
+      child.parentNode = this;
       return child;
     }
+    after(element) {
+      this.next = element;
+    }
+    // Every listener of a type runs, in order
     addEventListener(type, f) {
-      this.listeners[type] = f;
+      const before = this.listeners[type];
+      this.listeners[type] = before ? (event) => { before(event); f(event); } : f;
     }
     click() {
       seen.clicked.push(this);
@@ -74,14 +86,13 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
     }
   }
   const elements = Object.fromEntries(
-    ['videoContainer', 'statusText', 'statusDot', 'soundBtn', 'muteBtn', 'fullscreenBtn'].map(
+    ['videoContainer', 'statusText', 'statusDot', 'soundBtn', 'fullscreenBtn'].map(
       (id) => [id, new Element('x')],
     ),
   );
   elements.remoteVideo = new Video();
   // As the page's HTML has them
   elements.soundBtn.hidden = true;
-  elements.muteBtn.hidden = true;
   // The container's place in the window; `resize` changes its size, `picture` the picture's
   const box = { left: 0, top: 0, width: 400, height: 225 };
   elements.videoContainer.getBoundingClientRect = () => ({ ...box });
@@ -102,7 +113,6 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
     Object.assign(elements.remoteVideo, { videoWidth: width, videoHeight: height });
     elements.remoteVideo.listeners.resize();
   };
-  const controls = new Element('div');
   const sockets = [];
   const peers = [];
   class FakeWebSocket {
@@ -182,6 +192,12 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
     time = end;
   };
   const events = { document: {}, window: {} };
+  let fakeDocument;
+  // Fullscreen begins (`element`) or ends (null), however it came about
+  const fullscreen = (element) => {
+    fakeDocument.fullscreenElement = element;
+    events.document.fullscreenchange();
+  };
   const context = vm.createContext({
     Date: class extends Date {
       static now() {
@@ -192,10 +208,12 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
       location: { hash, pathname: '/room/room-abc-123', protocol: 'https:', host: 'pc.example.ts.net:8443' },
       addEventListener: (type, f) => { events.window[type] = f; },
       ResizeObserver: FakeResizeObserver,
+      screen: { orientation },
     },
     ResizeObserver: FakeResizeObserver,
-    document: {
+    document: fakeDocument = {
       visibilityState: 'visible',
+      fullscreenElement: null,
       addEventListener: (type, f) => { events.document[type] = f; },
       getElementById: (id) => elements[id] ?? null,
       createElement: (tag) => {
@@ -203,7 +221,6 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
         seen.created.push(e);
         return e;
       },
-      querySelector: (selector) => (selector === '.controls' ? controls : null),
       body: new Element('body'),
     },
     WebSocket: FakeWebSocket,
@@ -271,7 +288,11 @@ export function fakeBrowser(hash, { allowSound = () => true } = {}) {
   };
   const turn = (servers) =>
     sockets[0].onmessage({ data: JSON.stringify({ type: 'iceServers', servers }) });
-  return { seen, elements, controls, sockets, peers, offer, turn, flush, pass, events,
-    box, resize, picture,
+  return { seen, elements, sockets, peers, offer, turn, flush, pass, events,
+    box, resize, picture, fullscreen, document: fakeDocument,
+    // What #stats puts under the picture
+    get statsRow() {
+      return elements.videoContainer.next;
+    },
     pending: () => timers.length };
 }

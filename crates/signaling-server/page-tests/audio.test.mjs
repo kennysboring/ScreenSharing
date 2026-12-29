@@ -89,12 +89,12 @@ async function called(hash = '', options = {}) {
 }
 
 const shown = ({ elements }) => ({
-  sound: !elements.soundBtn.hidden,
-  mute: !elements.muteBtn.hidden,
+  button: !elements.soundBtn.hidden,
+  off: elements.soundBtn.classList.contains('sound-off'),
   muted: elements.remoteVideo.muted,
 });
-const OFF = { sound: true, mute: false, muted: true };
-const ON = { sound: false, mute: true, muted: false };
+const OFF = { button: true, off: true, muted: true };
+const ON = { button: true, off: false, muted: false };
 
 async function connected(kinds, options, hash = '') {
   const b = fakeBrowser(hash, options);
@@ -104,18 +104,19 @@ async function connected(kinds, options, hash = '') {
   return b;
 }
 
-test('the buttons are there only with an audio track', async () => {
-  assert.match(page, /<button id="soundBtn"[^>]* hidden>[\s\S]*?<svg[\s\S]*?<\/svg>\s*Ativar som\s*<\/span>\s*<\/button>/);
-  assert.match(page, /<button id="muteBtn"[^>]* hidden>/);
+test('one button for the sound, there only with an audio track', async () => {
+  assert.match(page, /<button id="soundBtn" class="sound-off"[^>]* hidden>/);
+  assert.match(page, /when-off">[\s\S]*?<\/svg>\s*Ativar som\s*<\/span>/);
+  assert.match(page, /when-on">\s*<svg[^>]*role="img" aria-label="Silenciar">/);
   assert.match(page, /button\[hidden\] \{\s*display: none;/);
   const b = await connected(['video']);
-  assert.deepEqual(shown(b), { sound: false, mute: false, muted: true });
+  assert.deepEqual(shown(b), { button: false, off: true, muted: true });
   assert.deepEqual(b.seen.plays, [], 'the video plays by itself, as before');
   b.peers[0].track('audio');
   assert.deepEqual(shown(b), OFF);
   // The host left: nothing to turn on
   b.sockets[0].onmessage({ data: JSON.stringify({ type: 'hostUnavailable' }) });
-  assert.deepEqual(shown(b), { sound: false, mute: false, muted: true });
+  assert.deepEqual(shown(b), { button: false, off: true, muted: true });
 });
 
 test('the sound goes on within the tap, and off again', async () => {
@@ -126,7 +127,17 @@ test('the sound goes on within the tap, and off again', async () => {
   assert.deepEqual(shown(b), ON);
   await b.flush();
   assert.deepEqual(shown(b), ON);
-  b.elements.muteBtn.listeners.click();
+  b.elements.soundBtn.listeners.click();
+  assert.deepEqual(shown(b), OFF);
+  assert.deepEqual(b.seen.plays, ['sound'], 'muting plays nothing again');
+});
+
+test('sound turned on elsewhere (the iPhone\'s player): the button says so, and turns it off', async () => {
+  const b = await connected(['video', 'audio']);
+  b.elements.remoteVideo.muted = false;
+  b.elements.remoteVideo.listeners.volumechange();
+  assert.deepEqual(shown(b), ON);
+  b.elements.soundBtn.listeners.click();
   assert.deepEqual(shown(b), OFF);
 });
 
@@ -161,7 +172,7 @@ test('after a reconnection the sound is on again, or the button is back if it is
     await b.flush();
     allowed = again;
     await b.offer();
-    assert.deepEqual(shown(b), { sound: false, mute: false, muted: false }, 'no track yet');
+    assert.deepEqual(shown(b), { button: false, off: false, muted: false }, 'no track yet');
     for (const kind of ['video', 'audio']) b.peers[1].track(kind);
     await b.flush();
     assert.deepEqual(shown(b), again ? ON : OFF);
@@ -204,7 +215,7 @@ function table(csv) {
 }
 
 function csvOf(b) {
-  b.controls.children[0].listeners.click();
+  b.statsRow.children[0].listeners.click();
   return b.seen.blobs.at(-1).parts[0];
 }
 
@@ -329,7 +340,7 @@ test('muted, the picture does not wait for the sound; with the sound on, it does
   assert.deepEqual(b.seen.plays, ['sound'], 'within the tap, before anything else');
   await settle(b);
   assert.deepEqual(peer.offers, [APART, ...TO_SYNC]);
-  b.elements.muteBtn.listeners.click();
+  b.elements.soundBtn.listeners.click();
   await settle(b);
   assert.deepEqual(peer.offers, [APART, ...TO_SYNC, ...TO_APART]);
   b.elements.soundBtn.listeners.click();
@@ -339,13 +350,48 @@ test('muted, the picture does not wait for the sound; with the sound on, it does
   assert.equal(b.peers.length, 1, 'the same connection');
 });
 
+test("the sound changed in the iPhone's player: sound and picture follow, asked once", async () => {
+  const b = await called();
+  const [peer] = b.peers;
+  const video = b.elements.remoteVideo;
+  // As a browser does: an event after each change, and for the volume alone
+  const changed = (muted, times = 1) => {
+    video.muted = muted;
+    for (let i = 0; i < times; i++) video.listeners.volumechange();
+  };
+  changed(false, 5);
+  await settle(b);
+  changed(false, 5);
+  await settle(b);
+  assert.deepEqual(peer.offers, [APART, ...TO_SYNC]);
+  changed(true, 5);
+  await settle(b);
+  assert.deepEqual(peer.offers, [APART, ...TO_SYNC, ...TO_APART]);
+  // The page's own button, with the event that follows it: once too
+  for (const want of [TO_SYNC, TO_APART]) {
+    const before = peer.offers.length;
+    b.elements.soundBtn.listeners.click();
+    video.listeners.volumechange();
+    await settle(b);
+    video.listeners.volumechange();
+    await settle(b);
+    assert.deepEqual(peer.offers.slice(before), want);
+  }
+  assert.equal(b.peers.length, 1, 'the same connection');
+  // Without one there is nothing to change
+  b.sockets.at(-1).onclose({ code: 1006 });
+  changed(false);
+  await settle(b);
+  assert.equal(b.peers.length, 1);
+});
+
 test('quick taps end in what the last one asked for', async () => {
   const b = await called();
   b.elements.soundBtn.listeners.click();
-  b.elements.muteBtn.listeners.click();
+  b.elements.soundBtn.listeners.click();
   b.elements.soundBtn.listeners.click();
   await b.flush();
-  b.elements.muteBtn.listeners.click();
+  b.elements.soundBtn.listeners.click();
   await settle(b);
   assert.equal(b.peers[0].offers.at(-1), APART);
   // Each change whole: never one's first offer without its second

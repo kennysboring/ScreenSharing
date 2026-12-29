@@ -269,7 +269,7 @@ test('the zoom outlives the sound turned on and off, and a reconnection', async 
   browser.elements.soundBtn.listeners.click();
   await browser.flush();
   nearZoom(shown(), zoom);
-  browser.elements.muteBtn.listeners.click();
+  browser.elements.soundBtn.listeners.click();
   await browser.flush();
   nearZoom(shown(), zoom);
   browser.sockets.at(-1).onclose({ code: 1006 });
