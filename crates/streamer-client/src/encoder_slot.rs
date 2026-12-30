@@ -37,7 +37,6 @@ impl EncoderSlot {
         }
     }
 
-    #[cfg(test)]
     pub fn is_free(&self) -> bool {
         self.0.available_permits() > 0
     }

@@ -34,7 +34,7 @@ use panel::{PanelSound, run_panel};
 use peer::Session;
 use signaling::ServerAddr;
 use std::{collections::HashMap, env::args, process::ExitCode, sync::Arc};
-use transmission::Transmission;
+use transmission::{Transmission, stop_before_exit};
 use video::{CaptureClock, FrameSource, RateSetter};
 
 /// Frames the source can be ahead of the slowest session before that session lags
@@ -378,8 +378,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let encoder = EncoderSlot::new();
-    let mut transmission = Transmission::new(encoder.clone());
+    let mut transmission = Transmission::new(EncoderSlot::new());
     let code = tokio::select! {
         code = transmit(&mut transmission, &options, start_audio, sound.flatten(), &server, &room_secret) => code,
         name = stop.recv() => {
@@ -394,16 +393,9 @@ async fn main() -> ExitCode {
         }
     };
     // Every way out (a signal, the server closing, an error) stops the capture and closes the
-    // portal session, so the compositor stops sharing. A second signal does not wait for it.
-    let stopped = async {
-        for problem in transmission.stop().await {
-            eprintln!("{problem}");
-        }
-        encoder.free().await;
-    };
-    tokio::select! {
-        () = stopped => {}
-        name = stop.recv() => eprintln!("{name} again: exiting without waiting for the capture"),
+    // portal session, so the compositor stops sharing
+    if let Err(problem) = stop_before_exit(transmission, stop.recv()).await {
+        eprintln!("{problem}");
     }
     code
 }

@@ -8,7 +8,7 @@
 use crate::{
     ADAPTATION_INTERVAL, Adaptation, FRAME_CHANNEL_CAPACITY, Options, SourceKind, StartAudio,
     audio::{AudioSource, SoundThreads},
-    encoder_slot::{EncoderSlot, EncoderThread},
+    encoder_slot::{EncoderSlot, EncoderThread, STOP_LIMIT},
     handshake,
     panel::{PANEL_URL, Phase, SharedPanel, apply_server_message},
     peer::{STUN_URL, Session, SessionEvents, make_offer},
@@ -353,6 +353,44 @@ impl Transmission {
         }
         Ok(())
     }
+}
+
+/// The program's end: stops everything, and waits for the encoder however long it takes. From
+/// `again` on (another signal) nothing else is waited for, and the encoder has what is left of
+/// [`STOP_LIMIT`] since this began: a healthy one ends its frame, and only one that hangs is left
+/// running. The error says that it was.
+pub async fn stop_before_exit(
+    mut transmission: Transmission,
+    again: impl Future<Output = &'static str>,
+) -> Result<(), String> {
+    let deadline = tokio::time::Instant::now() + STOP_LIMIT;
+    let encoder = transmission.slot.clone();
+    let stopped = async {
+        for problem in transmission.stop().await {
+            eprintln!("{problem}");
+        }
+        encoder.free().await;
+    };
+    let name = tokio::select! {
+        () = stopped => return Ok(()),
+        name = again => name,
+    };
+    // Whatever was not told to stop yet is, here
+    drop(transmission);
+    if encoder.is_free() {
+        eprintln!("{name} again: exiting without waiting for the rest");
+        return Ok(());
+    }
+    eprintln!("{name} again: waiting only for the encoder");
+    tokio::time::timeout_at(deadline, encoder.free())
+        .await
+        .map_err(|_| {
+            format!(
+                "the encoder did not stop within {} s: exiting with it stuck. If the next \
+                 transmission does not start, restart the PC",
+                STOP_LIMIT.as_secs()
+            )
+        })
 }
 
 /// Runs the end of one part of the transmission, for [`PART_LIMIT`] at most.

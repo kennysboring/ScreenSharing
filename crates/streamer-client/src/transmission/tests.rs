@@ -380,6 +380,82 @@ async fn test_a_part_that_hangs_or_breaks_does_not_keep_the_others() {
         .expect("free once it ends");
 }
 
+/// How the program's end goes, and after how long, with an encoder that ends `encoder` after it is
+/// told to (never: `None`), a part that takes its whole limit, and a second signal at `again`.
+async fn end_of_program(encoder: Option<u64>, again: Option<u64>) -> (Result<(), String>, f64) {
+    let slot = EncoderSlot::new();
+    let mut transmission = with_frames(&slot);
+    let (running, release) = fake_encoder(&slot, true).await.unwrap();
+    transmission.held.encoder = Some(running);
+    let hangs = std::future::pending::<Option<Offered>>();
+    transmission.held.changing.spawn(hangs);
+    let start = Instant::now();
+    let _never = match encoder {
+        Some(ms) => {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(ms));
+                drop(release);
+            });
+            None
+        }
+        None => Some(release),
+    };
+    let again = async {
+        match again {
+            Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+            None => std::future::pending().await,
+        }
+        "SIGINT"
+    };
+    let ended = stop_before_exit(transmission, again).await;
+    let took = start.elapsed().as_secs_f64();
+    assert_eq!(slot.is_free(), ended.is_ok(), "told if it still runs");
+    (ended, took)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_second_signal_waits_for_the_encoder_alone_and_not_for_ever() {
+    let (once, soon, at_once, never, late) = tokio::join!(
+        end_of_program(Some(1000), None),
+        end_of_program(Some(1000), Some(200)),
+        // Before anything was even told to stop
+        end_of_program(Some(1000), Some(0)),
+        end_of_program(None, Some(200)),
+        // The 5 s are over by then
+        end_of_program(None, Some(5500)),
+    );
+    // Everything is waited for, the part that takes 3 s too
+    assert_eq!(once.0, Ok(()));
+    assert!((2.9..3.6).contains(&once.1), "{once:?}");
+    for ended in [soon, at_once] {
+        assert_eq!(ended.0, Ok(()));
+        assert!((0.9..1.6).contains(&ended.1), "{ended:?}");
+    }
+    // From the first signal, not from the second
+    assert!((4.9..5.15).contains(&never.1), "{never:?}");
+    assert!((5.4..5.9).contains(&late.1), "{late:?}");
+    for ended in [never, late] {
+        let problem = ended.0.unwrap_err();
+        assert!(problem.contains("exiting with it stuck"), "{problem}");
+    }
+}
+
+/// With nothing left but what is not the encoder, the second signal ends it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_second_signal_without_an_encoder_exits_at_once() {
+    let slot = EncoderSlot::new();
+    let mut transmission = with_frames(&slot);
+    let hangs = std::future::pending::<Option<Offered>>();
+    transmission.held.changing.spawn(hangs);
+    let start = Instant::now();
+    let again = async {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        "SIGINT"
+    };
+    assert_eq!(stop_before_exit(transmission, again).await, Ok(()));
+    assert!(start.elapsed() < Duration::from_millis(600));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_an_end_that_panics_is_told_and_the_rest_ends() {
     let mut parts = JoinSet::new();
