@@ -69,6 +69,13 @@ impl Handshake {
     }
 }
 
+/// Whether `phase` happened.
+pub fn reached(handshake: &SharedHandshake, phase: Phase) -> bool {
+    handshake
+        .lock()
+        .is_ok_and(|h| h.phases[phase as usize].is_some())
+}
+
 /// Records `phase` now in `handshake`. A poisoned lock only loses a log value.
 pub fn mark(handshake: &SharedHandshake, phase: Phase) {
     if let Ok(mut h) = handshake.lock() {

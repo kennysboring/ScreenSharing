@@ -33,6 +33,16 @@ pub enum SignalMessage {
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone, Copy, Hash)]
 pub struct ViewerId(pub u32);
 
+/// The call a viewer's page had when its WebSocket was lost, as it tells it when it comes back: the
+/// host then knows who it is, whatever its new [`ViewerId`].
+#[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
+pub struct Call {
+    /// The ICE username fragment of the host's offer: random, and known to both sides
+    pub id: String,
+    /// Its video still comes: no new offer is needed
+    pub live: bool,
+}
+
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
 #[serde(
     tag = "type",
@@ -42,25 +52,33 @@ pub struct ViewerId(pub u32);
 pub enum ServerToHost {
     ViewerJoined {
         viewer_id: ViewerId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call: Option<Call>,
     },
     ViewerLeft {
         viewer_id: ViewerId,
+        /// Its WebSocket ended without the page closing it: the video may still get there
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lost: bool,
     },
     SignalFromViewer {
         from: ViewerId,
         message: SignalMessage,
     },
+    /// Who is in the room when the host connects
     ViewerList {
         viewers: Vec<ViewerId>,
+        /// The calls that those of them who came back said they had. `None`: a server from before
+        /// this, whose pages drop the video as soon as the host is away
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        calls: Option<Vec<(ViewerId, Call)>>,
     },
     /// The room reached its maximum lifetime. Never sent as JSON: the server closes the
     /// WebSocket with code [`CLOSE_ROOM_EXPIRED`] instead.
     RoomExpired,
     /// TURN servers with fresh temporary credentials, for the next peer connections (sent
     /// when the host connects and before each ViewerJoined)
-    IceServers {
-        servers: Vec<IceServer>,
-    },
+    IceServers { servers: Vec<IceServer> },
 }
 
 #[derive(Serialize, Deserialize, Debug, PartialEq, Eq, Clone)]
@@ -138,11 +156,14 @@ impl std::fmt::Debug for IceServer {
 pub const CLOSE_ROOM_EXPIRED: (u16, &str) = (4000, "room expired");
 /// WebSocket close code and reason for a viewer refused because the room has no host.
 pub const CLOSE_HOST_UNAVAILABLE: (u16, &str) = (4001, "host unavailable");
-/// WebSocket close code and reason for a viewer whose room the host closed, and for one that comes
-/// to a room that does not exist, or no longer does: there is nothing to try again.
+/// WebSocket close code and reason for a viewer whose room the host closed: the transmission ended.
 pub const CLOSE_ROOM_CLOSED: (u16, &str) = (4002, "room closed");
+/// The same code, with another reason, for a viewer that comes to a room that does not exist, or no
+/// longer does. There is nothing to try again, but a video it still gets may go on: a server that
+/// started again knows none of its rooms.
+pub const CLOSE_NO_ROOM: (u16, &str) = (4002, "no such room");
 /// WebSocket close code and reason when the signaling server stops (1001 "going away"): the
-/// viewer page reconnects with its backoff, the streamer ends.
+/// viewer page and the streamer reconnect with their backoff.
 pub const CLOSE_SERVER_SHUTTING_DOWN: (u16, &str) = (1001, "server shutting down");
 
 /// `host_token` is a secret: Debug shows it as `<redacted>`.
@@ -330,6 +351,7 @@ mod tests {
     fn test_server_to_host_viewer_joined_serialization_and_deserialization() {
         let msg = ServerToHost::ViewerJoined {
             viewer_id: ViewerId(7),
+            call: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(json, r#"{"type":"viewerJoined","viewerId":7}"#);
@@ -342,6 +364,7 @@ mod tests {
     fn test_server_to_host_viewer_left_serialization_and_deserialization() {
         let msg = ServerToHost::ViewerLeft {
             viewer_id: ViewerId(7),
+            lost: false,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(json, r#"{"type":"viewerLeft","viewerId":7}"#);
@@ -373,6 +396,7 @@ mod tests {
         // List with elements
         let msg = ServerToHost::ViewerList {
             viewers: vec![ViewerId(1), ViewerId(2), ViewerId(3)],
+            calls: None,
         };
         let json = serde_json::to_string(&msg).unwrap();
         assert_eq!(json, r#"{"type":"viewerList","viewers":[1,2,3]}"#);
@@ -381,7 +405,10 @@ mod tests {
         assert_eq!(deserialized, msg);
 
         // Empty list
-        let empty_msg = ServerToHost::ViewerList { viewers: vec![] };
+        let empty_msg = ServerToHost::ViewerList {
+            viewers: vec![],
+            calls: None,
+        };
         let empty_json = serde_json::to_string(&empty_msg).unwrap();
         assert_eq!(empty_json, r#"{"type":"viewerList","viewers":[]}"#);
 
@@ -421,7 +448,8 @@ mod tests {
         assert_eq!(
             deserialized,
             ServerToHost::ViewerJoined {
-                viewer_id: ViewerId(10)
+                viewer_id: ViewerId(10),
+                call: None
             }
         );
     }
@@ -689,5 +717,44 @@ mod tests {
         let result = serde_json::from_str::<CreateRoomResponse>(json_without_host_token);
 
         assert!(result.is_err());
+    }
+
+    /// Each side may be older than the other: what is new is left out when there is nothing to say,
+    /// and missed by nobody.
+    #[test]
+    fn test_what_a_returning_viewer_adds_is_optional_both_ways() {
+        let id = ViewerId(7);
+        let call = Call {
+            id: "AbCd".to_owned(),
+            live: true,
+        };
+        let joined = ServerToHost::ViewerJoined {
+            viewer_id: id,
+            call: Some(call.clone()),
+        };
+        let list = ServerToHost::ViewerList {
+            viewers: vec![id],
+            calls: Some(vec![(id, call)]),
+        };
+        let left = ServerToHost::ViewerLeft {
+            viewer_id: id,
+            lost: true,
+        };
+        for (message, json) in [
+            (
+                joined,
+                r#"{"type":"viewerJoined","viewerId":7,"call":{"id":"AbCd","live":true}}"#,
+            ),
+            (
+                list,
+                r#"{"type":"viewerList","viewers":[7],"calls":[[7,{"id":"AbCd","live":true}]]}"#,
+            ),
+            (left, r#"{"type":"viewerLeft","viewerId":7,"lost":true}"#),
+        ] {
+            assert_eq!(serde_json::to_string(&message).unwrap(), json);
+            assert_eq!(serde_json::from_str::<ServerToHost>(json).unwrap(), message);
+        }
+        let old = serde_json::from_str(r#"{"type":"viewerList","viewers":[]}"#).unwrap();
+        assert!(matches!(old, ServerToHost::ViewerList { calls: None, .. }));
     }
 }

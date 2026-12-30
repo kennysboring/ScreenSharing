@@ -9,7 +9,7 @@ use crate::turn::{self, SharedTurn};
 use axum::Extension;
 use axum::{
     extract::{
-        Path, State, WebSocketUpgrade,
+        Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{
@@ -19,10 +19,12 @@ use axum::{
     response::Response,
 };
 use common::{
-    CLOSE_HOST_UNAVAILABLE, CLOSE_ROOM_CLOSED, CLOSE_ROOM_EXPIRED, CLOSE_SERVER_SHUTTING_DOWN,
-    IceServer, ServerToHost, ServerToViewer, SignalMessage, ViewerId, ViewerToServer,
+    CLOSE_HOST_UNAVAILABLE, CLOSE_NO_ROOM, CLOSE_ROOM_CLOSED, CLOSE_ROOM_EXPIRED,
+    CLOSE_SERVER_SHUTTING_DOWN, Call, IceServer, ServerToHost, ServerToViewer, SignalMessage,
+    ViewerId, ViewerToServer,
 };
 use futures_util::{SinkExt, StreamExt};
+use std::collections::HashMap;
 use tokio::sync::mpsc::{Receiver, channel, error::TrySendError};
 
 const MAX_VIEWERS_PER_ROOM: usize = 5;
@@ -37,9 +39,25 @@ enum Admission {
     Unavailable,
 }
 
-/// Admits a viewer into `room`. With TURN, both sides first get the fresh `ice_servers` for
+/// The call that a page which lost its WebSocket says it had, in the URL of the next one:
+/// `?call=ID&live=1`. None if the ID is not written as an ICE username fragment is (RFC 8839: 4 to
+/// 256 characters of these; no host uses more than 64).
+fn returning(query: &HashMap<String, String>) -> Option<Call> {
+    let id = query.get("call")?;
+    let written = |c: u8| c.is_ascii_alphanumeric() || c == b'+' || c == b'/';
+    ((4..=64).contains(&id.len()) && id.bytes().all(written)).then(|| Call {
+        id: id.clone(),
+        live: query.get("live").is_some_and(|live| live == "1"),
+    })
+}
+
+/// Admits a viewer into `room`, with the `call` it says it had. With TURN, both sides first get the fresh `ice_servers` for
 /// this connection: the host right before ViewerJoined, the viewer as its first message.
-fn admit_viewer(room: &mut Room, ice_servers: Option<Vec<IceServer>>) -> Admission {
+fn admit_viewer(
+    room: &mut Room,
+    ice_servers: Option<Vec<IceServer>>,
+    call: Option<Call>,
+) -> Admission {
     let Some(host) = &room.host else {
         return Admission::NoHost;
     };
@@ -58,7 +76,10 @@ fn admit_viewer(room: &mut Room, ice_servers: Option<Vec<IceServer>>) -> Admissi
     }
     if host
         .sender
-        .try_send(ServerToHost::ViewerJoined { viewer_id: id })
+        .try_send(ServerToHost::ViewerJoined {
+            viewer_id: id,
+            call: call.clone(),
+        })
         .is_err()
     {
         return Admission::Unavailable;
@@ -68,6 +89,9 @@ fn admit_viewer(room: &mut Room, ice_servers: Option<Vec<IceServer>>) -> Admissi
         let _ = sender.try_send(ServerToViewer::IceServers { servers });
     }
     room.viewers.insert(id, sender);
+    if let Some(call) = call {
+        room.calls.insert(id, call);
+    }
     room.next_viewer_id += 1;
     Admission::Admitted(receiver, id)
 }
@@ -89,8 +113,10 @@ fn same_origin(headers: &HeaderMap) -> bool {
     !authority.is_empty() && authority.eq_ignore_ascii_case(host)
 }
 
+#[allow(clippy::too_many_arguments)] // one per extractor
 pub async fn ws_viewer(
     Path(room_id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
     State(state): State<SharedState>,
     Extension(turn): Extension<SharedTurn>,
     Extension(shutdown): Extension<Shutdown>,
@@ -108,14 +134,14 @@ pub async fn ws_viewer(
         guard
             .0
             .get_mut(&room_id)
-            .map(|room| admit_viewer(room, ice_servers))
+            .map(|room| admit_viewer(room, ice_servers, returning(&query)))
     }; // .lock out
 
     let Some(admission) = admission else {
         // Upgraded only to say so: a page is not told the status of a refused WebSocket, and could
         // not tell this from a server that does not answer
         return Ok(ws.on_upgrade(|mut socket| async move {
-            let _ = socket.send(close_message(CLOSE_ROOM_CLOSED)).await;
+            let _ = socket.send(close_message(CLOSE_NO_ROOM)).await;
         }));
     };
     match admission {
@@ -153,6 +179,8 @@ async fn web_socket_upgrade_viewer(
 
     let (mut sink, mut stream) = socket.split();
     let mut keepalive = Keepalive::new(keepalive);
+    // Whether the page closed it: it was closed itself, or it is starting again
+    let mut left = false;
 
     loop {
         tokio::select! {
@@ -181,7 +209,7 @@ async fn web_socket_upgrade_viewer(
                 match ws_stream {
                     Some(Ok(Message::Text(msg))) => if !handle_viewer_message(&msg, &state, &room_id, id) {break;},
                     Some(Ok(Message::Pong(_))) => keepalive.pong(),
-                    Some(Ok(Message::Close(_))) => break,
+                    Some(Ok(Message::Close(_))) => { left = true; break; }
                     Some(Err(_)) => break,
                     None => break,
                     _ => continue,
@@ -199,7 +227,7 @@ async fn web_socket_upgrade_viewer(
         }
     }
 
-    remove_viewer(&state, &room_id, id);
+    remove_viewer(&state, &room_id, id, !left);
 }
 
 fn handle_viewer_message(msg: &str, state: &SharedState, room_id: &str, id: ViewerId) -> bool {
@@ -238,12 +266,13 @@ fn handle_viewer_message(msg: &str, state: &SharedState, room_id: &str, id: View
 mod tests {
     use super::*;
     use crate::rooms::Host;
-    use std::{collections::HashMap, time::Instant};
+    use std::time::Instant;
     use uuid::Uuid;
 
     fn room(host: Option<Host>) -> Room {
         Room {
             viewers: HashMap::new(),
+            calls: HashMap::new(),
             next_viewer_id: 0,
             host,
             host_token: Uuid::new_v4(),
@@ -300,7 +329,10 @@ mod tests {
     #[test]
     fn test_a_room_without_host_refuses_the_viewer_without_taking_a_place() {
         let mut r = room(None);
-        assert!(matches!(admit_viewer(&mut r, None), Admission::NoHost));
+        assert!(matches!(
+            admit_viewer(&mut r, None, None),
+            Admission::NoHost
+        ));
         assert!(r.viewers.is_empty());
         assert_eq!(r.next_viewer_id, 0);
     }
@@ -312,7 +344,7 @@ mod tests {
             id: Uuid::new_v4(),
             sender: host_tx,
         }));
-        let Admission::Admitted(_receiver, id) = admit_viewer(&mut r, None) else {
+        let Admission::Admitted(_receiver, id) = admit_viewer(&mut r, None, None) else {
             panic!("should be admitted");
         };
         assert_eq!(id, ViewerId(0));
@@ -320,7 +352,8 @@ mod tests {
         assert_eq!(
             host_rx.try_recv(),
             Ok(ServerToHost::ViewerJoined {
-                viewer_id: ViewerId(0)
+                viewer_id: ViewerId(0),
+                call: None,
             })
         );
     }
@@ -337,7 +370,8 @@ mod tests {
             username: Some("1700021600:abc".to_string()),
             credential: Some("cred".to_string()),
         }];
-        let Admission::Admitted(mut viewer_rx, id) = admit_viewer(&mut r, Some(servers.clone()))
+        let Admission::Admitted(mut viewer_rx, id) =
+            admit_viewer(&mut r, Some(servers.clone()), None)
         else {
             panic!("should be admitted");
         };
@@ -349,7 +383,10 @@ mod tests {
         );
         assert_eq!(
             host_rx.try_recv(),
-            Ok(ServerToHost::ViewerJoined { viewer_id: id })
+            Ok(ServerToHost::ViewerJoined {
+                viewer_id: id,
+                call: None
+            })
         );
         assert_eq!(
             viewer_rx.try_recv(),
@@ -366,11 +403,14 @@ mod tests {
         }));
         for _ in 0..MAX_VIEWERS_PER_ROOM {
             assert!(matches!(
-                admit_viewer(&mut r, None),
+                admit_viewer(&mut r, None, None),
                 Admission::Admitted(..)
             ));
         }
-        assert!(matches!(admit_viewer(&mut r, None), Admission::Unavailable));
+        assert!(matches!(
+            admit_viewer(&mut r, None, None),
+            Admission::Unavailable
+        ));
         assert_eq!(r.viewers.len(), MAX_VIEWERS_PER_ROOM);
     }
     // ---- Keepalive over a real server and WebSocket clients ----
@@ -436,8 +476,17 @@ mod tests {
         addr: std::net::SocketAddr,
     ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
     {
+        returning_socket(addr, "").await
+    }
+
+    /// The same, with this `query`.
+    async fn returning_socket(
+        addr: std::net::SocketAddr,
+        query: &str,
+    ) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>
+    {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let mut request = format!("ws://{addr}/ws/viewer/r")
+        let mut request = format!("ws://{addr}/ws/viewer/r{query}")
             .into_client_request()
             .expect("request");
         request
@@ -467,17 +516,19 @@ mod tests {
         .flatten()
     }
 
-    /// How the server closes a viewer's WebSocket.
+    /// How the server closes a viewer's WebSocket: the code, and the reason.
     async fn closed_with(
         socket: &mut tokio_tungstenite::WebSocketStream<
             tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
         >,
-    ) -> u16 {
+    ) -> (u16, String) {
         use tokio_tungstenite::tungstenite::Message;
         let end = async {
             loop {
                 match socket.next().await {
-                    Some(Ok(Message::Close(Some(frame)))) => return u16::from(frame.code),
+                    Some(Ok(Message::Close(Some(frame)))) => {
+                        return (u16::from(frame.code), frame.reason.to_string());
+                    }
                     Some(Ok(_)) => {}
                     other => panic!("no close frame: {other:?}"),
                 }
@@ -493,10 +544,12 @@ mod tests {
         let (mut one, mut two) = (viewer_socket(addr).await, viewer_socket(addr).await);
         crate::rooms::close_room(&mut state.lock().unwrap().0, "r");
         for socket in [&mut one, &mut two] {
-            assert_eq!(closed_with(socket).await, CLOSE_ROOM_CLOSED.0);
+            let (code, reason) = closed_with(socket).await;
+            assert_eq!((code, reason.as_str()), CLOSE_ROOM_CLOSED);
         }
         let mut late = viewer_socket(addr).await;
-        assert_eq!(closed_with(&mut late).await, CLOSE_ROOM_CLOSED.0);
+        let (code, reason) = closed_with(&mut late).await;
+        assert_eq!((code, reason.as_str()), CLOSE_NO_ROOM);
         // Nobody's place on the server is held
         let until = Instant::now() + std::time::Duration::from_secs(2);
         while limit.open(addr.ip()) != 0 {
@@ -521,7 +574,8 @@ mod tests {
         assert_eq!(
             heard,
             Some(ServerToHost::ViewerLeft {
-                viewer_id: ViewerId(0)
+                viewer_id: ViewerId(0),
+                lost: true,
             })
         );
         // At the first tick with 300 ms or more without a pong, the third (and some slack); that
@@ -571,9 +625,71 @@ mod tests {
         assert_eq!(
             host_hears(&mut host_rx, std::time::Duration::from_secs(2)).await,
             Some(ServerToHost::ViewerLeft {
-                viewer_id: ViewerId(0)
+                viewer_id: ViewerId(0),
+                lost: false,
             })
         );
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_only_a_call_written_as_one_is_told() {
+        let said = |pairs: &[(&str, &str)]| {
+            let pairs = pairs.iter().map(|&(k, v)| (k.to_owned(), v.to_owned()));
+            returning(&pairs.collect()).map(|call| (call.id, call.live))
+        };
+        let id = "AbCd+/12".to_owned();
+        assert_eq!(
+            said(&[("call", &id), ("live", "1")]),
+            Some((id.clone(), true))
+        );
+        assert_eq!(
+            said(&[("call", &id), ("live", "0")]),
+            Some((id.clone(), false))
+        );
+        assert_eq!(said(&[("call", &id)]), Some((id, false)));
+        assert_eq!(said(&[("live", "1")]), None);
+        for bad in ["", "abc", "<script>", "a b c d", &"a".repeat(65)] {
+            assert_eq!(said(&[("call", bad), ("live", "1")]), None, "{bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_who_comes_back_says_what_call_it_had_to_this_host_and_to_the_next() {
+        let (addr, _limit, mut host_rx, handle, state) = served_room().await;
+        let first = viewer_socket(addr).await;
+        let back = returning_socket(addr, "?call=AbCd%2B&live=1").await;
+        let call = Call {
+            id: "AbCd+".to_owned(),
+            live: true,
+        };
+        for (id, call) in [(0, None), (1, Some(call.clone()))] {
+            let viewer_id = ViewerId(id);
+            let joined = ServerToHost::ViewerJoined { viewer_id, call };
+            assert_eq!(host_rx.recv().await, Some(joined));
+        }
+        let mut next = {
+            let mut guard = state.lock().unwrap();
+            crate::rooms::register_host(guard.0.get_mut("r").unwrap(), None).0
+        };
+        assert_eq!(
+            next.recv().await,
+            Some(ServerToHost::ViewerList {
+                viewers: vec![ViewerId(0), ViewerId(1)],
+                calls: Some(vec![(ViewerId(1), call)]),
+            })
+        );
+        // One whose connection breaks may still be watching
+        drop(back);
+        assert_eq!(
+            next.recv().await,
+            Some(ServerToHost::ViewerLeft {
+                viewer_id: ViewerId(1),
+                lost: true
+            })
+        );
+        assert!(state.lock().unwrap().0["r"].calls.is_empty());
+        drop(first);
         handle.shutdown();
     }
 }

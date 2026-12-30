@@ -61,6 +61,7 @@ pub async fn create_room(
             room_id,
             Room {
                 viewers: HashMap::new(),
+                calls: HashMap::new(),
                 next_viewer_id: 0,
                 host: None,
                 host_token,

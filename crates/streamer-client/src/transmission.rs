@@ -10,30 +10,63 @@ use crate::{
     audio::{AudioSource, SoundThreads},
     encoder_slot::{EncoderSlot, EncoderThread, STOP_LIMIT},
     handshake,
-    panel::{Phase, SharedPanel, apply_server_message},
+    panel::{Phase, SharedPanel},
     peer::{STUN_URL, Session, SessionEvents, make_offer},
-    signaling::{
-        self, OpenRoom, ServerAddr, build_ws_request, connect_host, create_room, http_client,
-    },
-    tls,
+    signaling::{Access, Line, NoLine, OpenRoom, ServerAddr},
     video::{EncodedFrame, FrameSource, TEST_VIDEO_H264_LEVEL, TEST_VIDEO_PATH, start_test_source},
 };
-use common::{HostToServer, ServerToHost, SignalMessage, ViewerId, secret::Secret};
-use futures_util::{SinkExt, StreamExt, stream::SplitSink};
-use std::{collections::HashMap, future::Future, time::Duration};
+use common::{Call, HostToServer, ServerToHost, SignalMessage, ViewerId, secret::Secret};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    convert::Infallible,
+    future::Future,
+    time::Duration,
+};
 use streamer_client::proactive_idr;
 use tokio::{
-    net::TcpStream,
     sync::broadcast,
     task::{JoinHandle, JoinSet},
+    time::Instant,
 };
-use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
+use tokio_tungstenite::tungstenite::Message;
 use webrtc::peer_connection::RTCIceCandidateInit;
 
 /// How long each part but the encoder may take to end (see `encoder_slot::STOP_LIMIT`).
 pub const PART_LIMIT: Duration = Duration::from_secs(3);
 /// How long the server may take to close the room, within that.
 const ROOM_LIMIT: Duration = Duration::from_secs(2);
+/// The same with the server away: it may have come back this moment.
+const ROOM_LIMIT_AWAY: Duration = Duration::from_secs(1);
+
+/// How long each step of getting back to the server may take.
+const STEP_LIMIT: Duration = Duration::from_secs(10);
+/// The waits between two attempts: 1, 2, 4 and 8 s, and then this.
+const LONGEST_WAIT: Duration = Duration::from_secs(10);
+/// How often the server is asked if it is there. Its own pings are 20 s apart.
+const PING_EVERY: Duration = Duration::from_secs(5);
+
+/// What a transmission waits for before giving up (shortened by tests).
+#[derive(Debug, Clone, Copy)]
+struct Patience {
+    /// Without a word from the server, the connection to it is lost: a network that vanished says
+    /// nothing
+    silence: Duration,
+    /// Without a server, and nobody watching: there is no reason to go on capturing
+    useless: Duration,
+}
+
+impl Default for Patience {
+    fn default() -> Self {
+        Self {
+            silence: Duration::from_secs(15),
+            useless: Duration::from_secs(600),
+        }
+    }
+}
 
 /// A session with its offer.
 type Offered = (String, Session);
@@ -55,7 +88,7 @@ pub struct Held {
     /// The room being asked for: a task of its own, so that one the server made is not lost
     asking: JoinSet<Result<OpenRoom, String>>,
     room: Option<OpenRoom>,
-    server: Option<SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>>,
+    server: Option<SplitSink<Line, Message>>,
 }
 
 pub struct Transmission {
@@ -63,6 +96,7 @@ pub struct Transmission {
     source: Option<FrameSource>,
     audio: Option<AudioSource>,
     stun: Option<&'static str>,
+    patience: Patience,
     held: Held,
 }
 
@@ -73,6 +107,7 @@ impl Transmission {
             source: None,
             audio: None,
             stun: Some(STUN_URL),
+            patience: Patience::default(),
             held: Held::default(),
         }
     }
@@ -147,9 +182,13 @@ impl Transmission {
             part(&mut parts, "a viewer's connection", session.close());
         }
         part(&mut parts, "a viewer's connection", close_all(changing));
+        let room_limit = match (&room, &server) {
+            (Some(_), None) => ROOM_LIMIT_AWAY,
+            _ => ROOM_LIMIT,
+        };
         parts.spawn(async move {
             // The room first: its viewers hear that it is over, not that the host is away
-            let closed = tokio::time::timeout(ROOM_LIMIT, close_room(asking, room))
+            let closed = tokio::time::timeout(room_limit, close_room(asking, room))
                 .await
                 .unwrap_or(false);
             if let Some(mut server) = server {
@@ -172,15 +211,16 @@ impl Transmission {
         problems
     }
 
-    /// Creates the room and serves viewers until the server closes (`Ok`), or until something
-    /// fails or the screen capture ends on its own (why).
+    /// Creates the room and serves viewers until the capture ends, or there is no reason to go on:
+    /// the error says why. A server that goes away later is not one: who watches goes on watching,
+    /// and this goes back to it, to the same room if it is still there and to a new one if not.
     pub async fn serve(
         &mut self,
         server: &ServerAddr,
         room_secret: &Secret,
         panel: &SharedPanel,
         panel_url: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Infallible, String> {
         let source = self.source.as_ref().ok_or("there is nothing to send")?;
         let audio = self.audio.as_ref();
         let Held {
@@ -189,49 +229,30 @@ impl Transmission {
             changing,
             asking,
             room: held_room,
-            server: held_server,
+            server: to_server,
             ..
         } = &mut self.held;
 
-        // https and wss share one TLS config (public roots only)
-        let tls = if server.tls {
-            Some(tls::client_config(&[])?)
-        } else {
-            None
-        };
-        let client = http_client(tls.as_ref())?;
-
-        let creating = create_room(&client, &server.rooms_url(), room_secret);
-        let server = server.clone();
-        asking.spawn(async move {
-            Ok(OpenRoom {
-                room: creating.await?,
-                client,
-                server,
-            })
-        });
+        let access = Access::new(server)?;
+        asking.spawn(access.new_room(room_secret));
         let asked = asking.join_next().await;
-        let OpenRoom { room, server, .. } =
-            held_room.insert(asked.ok_or("no room")?.map_err(|e| e.to_string())??);
+        let room = held_room.insert(asked.ok_or("no room")?.map_err(|e| e.to_string())??);
         // The link holds the room id, the only key to the room: shown on the local panel, never
         // written to the terminal or a log
         println!("room created; the viewer link is on the local panel: {panel_url}");
-
-        let request = build_ws_request(server, room)?;
-        let ws_stream = connect_host(request, tls.as_ref())
-            .await
-            .map_err(|e| signaling::connect_error(&e))?;
-
-        let viewer_link = server.room_link(&room.room_id);
-        {
-            // .lock in
-            let mut guard = panel.lock().unwrap();
-
-            guard.phase = Phase::Live { viewer_link };
-        } // .lock out
-
-        let (to_server, mut split_stream) = ws_stream.split();
-        let split_sink = held_server.insert(to_server);
+        let line = room.connect().await.map_err(|e| match e {
+            NoLine::Failed(why) => why,
+            NoLine::Gone => "the server does not know the room it just made".to_owned(),
+        })?;
+        panel.lock().unwrap().phase = Phase::Live {
+            viewer_link: room.link(),
+        };
+        let (sink, stream) = line.split();
+        *to_server = Some(sink);
+        let mut link = Link::Up(Up::new(stream));
+        // Opening the WebSocket again. Dropped with this: only a room has to be given back
+        let mut joining: JoinSet<Result<Line, NoLine>> = JoinSet::new();
+        let mut names = Names::default();
 
         // TURN servers from the latest iceServers message, for the next offer (empty: STUN only)
         let mut turn_servers: Vec<common::IceServer> = Vec::new();
@@ -252,15 +273,99 @@ impl Transmission {
         rate_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut proactive_ticks = tokio::time::interval(proactive_idr::POLL_INTERVAL);
         proactive_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // So that what only time changes is seen: the panel's count, a silent server
+        let mut pulse = tokio::time::interval(Duration::from_secs(1));
+        pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Since when there is neither a server nor anybody watching
+        let mut useless_since = None;
         loop {
+            // The sessions do not depend on the server, and neither does what follows from them
             if let Some(adaptation) = &mut adaptation {
                 adaptation.room(!sessions.is_empty(), source);
+            }
+            let watching = sessions.values().filter(|s| s.is_open()).count();
+            {
+                let mut panel = panel.lock().unwrap();
+                panel.viewers = watching;
+                panel.server_away = matches!(link, Link::Down(_));
+            }
+            if watching > 0 || matches!(link, Link::Up(_)) {
+                useless_since = None;
+            } else if useless_since.get_or_insert_with(Instant::now).elapsed()
+                >= self.patience.useless
+            {
+                return Err(format!(
+                    "no connection to the server for {}, and nobody watching: the capture \
+                     stopped. Start again when the server is back",
+                    in_words(self.patience.useless)
+                ));
             }
             // A rate change the applier's 1 s interval holds back goes out when it ends, not at the
             // next tick (see `RateApplier`)
             let rate_due = adaptation.as_ref().and_then(Adaptation::due);
+            let retry_at = link.retry_at();
             let message = tokio::select! {
-                message = split_stream.next() => message,
+                message = link.next() => message,
+                _ = pulse.tick() => {
+                    if let Link::Up(up) = &mut link {
+                        if up.heard.elapsed() >= self.patience.silence {
+                            lost("it stopped answering", &mut link, to_server, sessions, changing).await;
+                        } else if up.pinged.elapsed() >= PING_EVERY {
+                            up.pinged = Instant::now();
+                            // One that fails is seen by next(), above
+                            if let Some(sink) = to_server {
+                                let _ = sink.send(Message::Ping(Default::default())).await;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                _ = tokio::time::sleep_until(retry_at.unwrap_or_else(Instant::now)),
+                    if retry_at.is_some() => {
+                    if let (Link::Down(down), Some(room)) = (&mut link, &*held_room) {
+                        down.trying = true;
+                        joining.spawn(connect_in_time(room.clone()));
+                    }
+                    continue;
+                }
+                Some(joined) = joining.join_next(), if !joining.is_empty() => {
+                    match joined.unwrap_or_else(|e| Err(NoLine::Failed(e.to_string()))) {
+                        Ok(line) => {
+                            let (sink, stream) = line.split();
+                            *to_server = Some(sink);
+                            link = Link::Up(Up::back(stream, &link));
+                            println!("connected to the server again");
+                        }
+                        Err(NoLine::Gone) => {
+                            let creating = access.new_room(room_secret);
+                            asking.spawn(async {
+                                in_time(creating).await.unwrap_or_else(Err)
+                            });
+                        }
+                        Err(NoLine::Failed(why)) => link.failed(why),
+                    }
+                    continue;
+                }
+                Some(asked) = asking.join_next(), if !asking.is_empty() => {
+                    match asked.unwrap_or_else(|e| Err(e.to_string())) {
+                        Ok(new) => {
+                            {
+                                let mut panel = panel.lock().unwrap();
+                                panel.phase = Phase::Live { viewer_link: new.link() };
+                                panel.link_changes += 1;
+                            }
+                            println!(
+                                "THE LINK CHANGED: the server does not have the room any more, and \
+                                 made another. Send the new link, on the local panel: {panel_url}"
+                            );
+                            // The new room numbers its viewers from 0 again
+                            names.forget_all();
+                            joining.spawn(connect_in_time(held_room.insert(new).clone()));
+                        }
+                        Err(why) => link.failed(why),
+                    }
+                    continue;
+                }
                 _ = rate_ticks.tick(), if adaptation.is_some() => {
                     if let Some(adaptation) = &mut adaptation {
                         adaptation.tick(sessions, source);
@@ -273,15 +378,15 @@ impl Transmission {
                     }
                     continue;
                 }
-                _ = tokio::time::sleep_until(rate_due.unwrap_or_else(tokio::time::Instant::now)),
+                _ = tokio::time::sleep_until(rate_due.unwrap_or_else(Instant::now)),
                     if rate_due.is_some() => {
                     if let Some(adaptation) = &mut adaptation {
                         adaptation.retry(source);
                     }
                     continue;
                 }
-                Some(viewer_id) = failed_inbox.recv() => {
-                    if let Some(session) = sessions.remove(&viewer_id) {
+                Some(own) = failed_inbox.recv() => {
+                    if let Some(session) = sessions.remove(&own) {
                         close_session(session, changing).await;
                         println!(
                             "a viewer's connection failed: session closed; active sessions: {}",
@@ -290,15 +395,14 @@ impl Transmission {
                     }
                     continue;
                 }
-                Some((viewer_id, signal)) = ice_inbox.recv() => {
+                Some((own, signal)) = ice_inbox.recv() => {
                     // A viewer that left gets nothing more. Never printed: candidates carry IPs
-                    if !sessions.contains_key(&viewer_id) {
+                    if !sessions.contains_key(&own) {
                         continue;
                     }
-                    let reply = HostToServer::SignalToViewer { to: viewer_id, message: signal };
-                    let Ok(json) = serde_json::to_string(&reply) else { continue };
-                    if split_sink.send(Message::Text(json.into())).await.is_err() {
-                        break;
+                    let Some(to) = names.on_server(own) else { continue };
+                    if !tell(to_server, to, signal).await {
+                        lost("it closed", &mut link, to_server, sessions, changing).await;
                     }
                     continue;
                 }
@@ -306,60 +410,65 @@ impl Transmission {
                     return Err(format!("screen capture ended: {why}"));
                 }
             };
-            let Some(message) = message else { break };
             let text = match message {
                 Ok(Message::Text(text)) => text,
-                Ok(Message::Close(frame)) => {
-                    // It is going away, or the room is
-                    *held_room = None;
-                    if let Some(frame) = frame {
-                        println!("the server closed the connection: {}", frame.reason);
-                    }
-                    break;
-                }
                 Ok(_) => continue,
-                Err(e) => {
-                    eprintln!("WebSocket message error: {e}");
-                    break;
+                Err(why) => {
+                    lost(&why, &mut link, to_server, sessions, changing).await;
+                    continue;
                 }
             };
 
             let Ok(msg) = serde_json::from_str::<ServerToHost>(&text) else {
                 continue;
             };
-
-            handle_viewer_signal(&msg, sessions).await;
-            // Credentials for the next viewer's peer connection; never printed
-            if let ServerToHost::IceServers { servers } = &msg {
-                turn_servers = servers.clone();
-            }
-
-            let joined = match &msg {
-                ServerToHost::ViewerJoined { viewer_id } => Some(*viewer_id),
-                _ => None,
-            };
-
-            if let ServerToHost::ViewerLeft { viewer_id } = &msg {
-                if let Some(session) = sessions.remove(viewer_id) {
-                    close_session(session, changing).await;
+            // Who to call, now that the message is dealt with
+            let mut arrivals = Vec::new();
+            match msg {
+                // Credentials for the next viewer's peer connection; never printed
+                ServerToHost::IceServers { servers } => turn_servers = servers,
+                ServerToHost::SignalFromViewer { from, message } => {
+                    if let Some(session) = names.own(from).and_then(|own| sessions.get_mut(&own)) {
+                        handle_viewer_signal(message, session).await;
+                    }
                 }
-                println!("active sessions: {}", sessions.len());
+                ServerToHost::ViewerJoined { viewer_id, call } => arrivals.push((viewer_id, call)),
+                ServerToHost::ViewerLeft { viewer_id, lost } => {
+                    if let Some(own) = names.remove(viewer_id) {
+                        viewer_left(own, lost, sessions, changing).await;
+                    }
+                    println!("active sessions: {}", sessions.len());
+                }
+                ServerToHost::ViewerList { viewers, calls } => {
+                    arrivals = names.sort_out(viewers, calls, sessions);
+                }
+                // Arrives as a WebSocket close frame, not as this message
+                ServerToHost::RoomExpired => {}
             }
 
-            {
-                //.lock in
-                let mut guard = panel.lock().unwrap();
-                apply_server_message(&mut guard, msg);
-            } //.lock out
-
-            if let Some(viewer_id) = joined {
+            for (viewer_id, call) in arrivals {
+                // Whoever comes back has one session: the one it had, or else a new one
+                if let Some(call) = call
+                    && let Some(own) = of_call(sessions, &call)
+                {
+                    let session = &sessions[&own];
+                    if call.live && session.is_connected() {
+                        session.set_alone(false);
+                        names.insert(viewer_id, own);
+                        println!("a viewer is back, with the video it had");
+                        continue;
+                    }
+                    names.forget(own);
+                    viewer_left(own, false, sessions, changing).await;
+                }
                 if let Some(adaptation) = &mut adaptation {
                     adaptation.viewer_joining(source);
                 }
                 // Before the session subscribes, while the encoder may still be idle
                 source.viewer_joining();
-                let Some(offer_json) = start_session(
-                    viewer_id,
+                let own = names.number(viewer_id);
+                let Some(offer) = start_session(
+                    own,
                     sessions,
                     changing,
                     source,
@@ -372,20 +481,288 @@ impl Transmission {
                 else {
                     continue;
                 };
-                if split_sink
-                    .send(Message::Text(offer_json.into()))
-                    .await
-                    .is_err()
-                {
+                if !tell(to_server, viewer_id, offer).await {
+                    lost("it closed", &mut link, to_server, sessions, changing).await;
                     break;
                 }
-                if let Some(session) = sessions.get(&viewer_id) {
+                if let Some(session) = sessions.get(&own) {
                     handshake::mark(&session.handshake, handshake::Phase::OfferSent);
                 }
             }
         }
-        Ok(())
     }
+}
+
+/// The host's connection to the server.
+enum Link {
+    Up(Up),
+    Down(Down),
+}
+
+struct Up {
+    stream: SplitStream<Line>,
+    /// When it last said anything
+    heard: Instant,
+    pinged: Instant,
+    since: Instant,
+    /// Before the first attempt, if it is lost too soon (see [`Link::down`])
+    wait: Duration,
+}
+
+impl Up {
+    fn new(stream: SplitStream<Line>) -> Self {
+        let now = Instant::now();
+        Self {
+            stream,
+            heard: now,
+            pinged: now,
+            since: now,
+            wait: Duration::ZERO,
+        }
+    }
+
+    /// After `link` was down.
+    fn back(stream: SplitStream<Line>, link: &Link) -> Self {
+        let wait = match link {
+            Link::Up(up) => up.wait,
+            Link::Down(down) => down.wait,
+        };
+        Self {
+            wait,
+            ..Self::new(stream)
+        }
+    }
+}
+
+struct Down {
+    /// When to try, unless an attempt is being made
+    at: Instant,
+    trying: bool,
+    /// What the last wait was
+    wait: Duration,
+    /// Why the last attempt failed, as told in the terminal
+    told: Option<String>,
+}
+
+impl Link {
+    /// The server's next message, or why there will be none. Never while it is down.
+    async fn next(&mut self) -> Result<Message, String> {
+        let Self::Up(up) = self else {
+            return std::future::pending().await;
+        };
+        let message = match up.stream.next().await {
+            Some(Ok(Message::Close(Some(frame)))) if !frame.reason.is_empty() => {
+                Err(frame.reason.to_string())
+            }
+            Some(Ok(Message::Close(_))) | None => Err("it closed".to_owned()),
+            Some(Ok(message)) => Ok(message),
+            Some(Err(e)) => Err(e.to_string()),
+        };
+        up.heard = Instant::now();
+        message
+    }
+
+    /// When to try to get back; `None` while there is nothing to wait for.
+    fn retry_at(&self) -> Option<Instant> {
+        match self {
+            Self::Down(down) if !down.trying => Some(down.at),
+            _ => None,
+        }
+    }
+
+    /// The connection was lost. At once to the first attempt, unless this one did not last: then as
+    /// if the attempt that made it had failed.
+    fn down(&mut self) {
+        let Self::Up(up) = self else { return };
+        let wait = if up.since.elapsed() >= LONGEST_WAIT {
+            Duration::ZERO
+        } else {
+            next_wait(up.wait)
+        };
+        *self = Self::Down(Down {
+            at: Instant::now() + wait,
+            trying: false,
+            wait,
+            told: None,
+        });
+    }
+
+    /// An attempt failed: another after a longer wait.
+    fn failed(&mut self, why: String) {
+        let Self::Down(down) = self else { return };
+        down.wait = next_wait(down.wait);
+        down.at = Instant::now() + down.wait;
+        down.trying = false;
+        if down.told.as_ref() != Some(&why) {
+            println!("still no server ({why}): trying again");
+            down.told = Some(why);
+        }
+    }
+}
+
+fn next_wait(wait: Duration) -> Duration {
+    (wait * 2).clamp(Duration::from_secs(1), LONGEST_WAIT)
+}
+
+/// The step's result, or that it took too long.
+async fn in_time<T>(step: impl Future<Output = T>) -> Result<T, String> {
+    tokio::time::timeout(STEP_LIMIT, step)
+        .await
+        .map_err(|_| "it does not answer".to_owned())
+}
+
+async fn connect_in_time(room: OpenRoom) -> Result<Line, NoLine> {
+    in_time(room.connect())
+        .await
+        .unwrap_or_else(|late| Err(NoLine::Failed(late)))
+}
+
+/// The server is away. Who watches goes on watching: that does not go through it. Who had not
+/// answered the offer cannot any more.
+async fn lost(
+    why: &str,
+    link: &mut Link,
+    to_server: &mut Option<SplitSink<Line, Message>>,
+    sessions: &mut HashMap<ViewerId, Session>,
+    changing: &mut JoinSet<Option<Offered>>,
+) {
+    *to_server = None;
+    link.down();
+    let all: Vec<ViewerId> = sessions.keys().copied().collect();
+    for own in all {
+        viewer_left(own, true, sessions, changing).await;
+    }
+    println!(
+        "the connection to the server was lost ({why}): {} watching, and nothing changes for them; \
+         trying to get back",
+        sessions.len()
+    );
+}
+
+/// The viewer's WebSocket ended. If it was only `lost`, a session that has its answer goes on for
+/// as long as its connection does.
+async fn viewer_left(
+    own: ViewerId,
+    lost: bool,
+    sessions: &mut HashMap<ViewerId, Session>,
+    changing: &mut JoinSet<Option<Offered>>,
+) {
+    match sessions.get(&own) {
+        Some(session) if lost && session.answered => session.set_alone(true),
+        Some(_) => {
+            if let Some(session) = sessions.remove(&own) {
+                close_session(session, changing).await;
+            }
+        }
+        None => {}
+    }
+}
+
+/// The session that a viewer had by its `call`.
+fn of_call(sessions: &HashMap<ViewerId, Session>, call: &Call) -> Option<ViewerId> {
+    let mut all = sessions.iter();
+    all.find(|(_, session)| session.call == call.id)
+        .map(|(own, _)| *own)
+}
+
+/// The sessions' own numbers, by the numbers the server gives their viewers. The server's change
+/// when a viewer comes back, and start again with a new room; ours are never used twice, so the
+/// rate controller sees the same viewer all along.
+#[derive(Default)]
+struct Names {
+    own: HashMap<ViewerId, ViewerId>,
+    next: u32,
+}
+
+impl Names {
+    fn own(&self, on_server: ViewerId) -> Option<ViewerId> {
+        self.own.get(&on_server).copied()
+    }
+
+    fn on_server(&self, own: ViewerId) -> Option<ViewerId> {
+        let mut all = self.own.iter();
+        all.find(|(_, o)| **o == own)
+            .map(|(on_server, _)| *on_server)
+    }
+
+    /// A number for a new session.
+    fn number(&mut self, on_server: ViewerId) -> ViewerId {
+        let own = ViewerId(self.next);
+        self.next += 1;
+        self.own.insert(on_server, own);
+        own
+    }
+
+    /// The session goes by this name now, and no other.
+    fn insert(&mut self, on_server: ViewerId, own: ViewerId) {
+        self.forget(own);
+        self.own.insert(on_server, own);
+    }
+
+    fn remove(&mut self, on_server: ViewerId) -> Option<ViewerId> {
+        self.own.remove(&on_server)
+    }
+
+    fn forget(&mut self, own: ViewerId) {
+        self.own.retain(|_, o| *o != own);
+    }
+
+    fn forget_all(&mut self) {
+        self.own.clear();
+    }
+
+    /// Who is in the room as the host comes back to it. Gives the ones to call: the new ones, and
+    /// the ones whose connection is not up. The others have what they need.
+    fn sort_out(
+        &mut self,
+        viewers: Vec<ViewerId>,
+        calls: Option<Vec<(ViewerId, Call)>>,
+        sessions: &HashMap<ViewerId, Session>,
+    ) -> Vec<(ViewerId, Option<Call>)> {
+        let here: HashSet<ViewerId> = viewers.iter().copied().collect();
+        self.own.retain(|on_server, _| here.contains(on_server));
+        // Without calls the server is an old one, and its pages dropped the video
+        let keep = calls.is_some();
+        let mut calls: HashMap<ViewerId, Call> = calls.unwrap_or_default().into_iter().collect();
+        let mut arrivals = Vec::new();
+        for viewer in viewers {
+            let call = match self.own(viewer).and_then(|own| sessions.get(&own)) {
+                Some(session) if keep && session.is_connected() => {
+                    session.set_alone(false);
+                    continue;
+                }
+                // What it had is closed first, as for one who comes back without it
+                Some(session) => Some(Call {
+                    id: session.call.clone(),
+                    live: false,
+                }),
+                None => calls.remove(&viewer),
+            };
+            arrivals.push((viewer, call));
+        }
+        arrivals
+    }
+}
+
+/// A length of time for the terminal.
+fn in_words(time: Duration) -> String {
+    match time.as_secs() {
+        secs if secs >= 60 => format!("{} minutes", secs / 60),
+        secs => format!("{secs} s"),
+    }
+}
+
+/// Sends a message to a viewer, by its number on the server. False if there is no way to.
+async fn tell(
+    to_server: &mut Option<SplitSink<Line, Message>>,
+    to: ViewerId,
+    message: SignalMessage,
+) -> bool {
+    let message = HostToServer::SignalToViewer { to, message };
+    let (Some(sink), Ok(json)) = (to_server, serde_json::to_string(&message)) else {
+        return false;
+    };
+    sink.send(Message::Text(json.into())).await.is_ok()
 }
 
 /// The program's end: stops everything, and waits for the encoder however long it takes. From
@@ -545,17 +922,10 @@ async fn start_source(
     }
 }
 
-/// Passes a viewer's answer or ICE candidate to that viewer's session.
-async fn handle_viewer_signal(msg: &ServerToHost, sessions: &mut HashMap<ViewerId, Session>) {
-    let ServerToHost::SignalFromViewer { from, message } = msg else {
-        return;
-    };
-    let Some(session) = sessions.get_mut(from) else {
-        return;
-    };
-
+/// Passes a viewer's answer or ICE candidate to its session.
+async fn handle_viewer_signal(message: SignalMessage, session: &mut Session) {
     match message {
-        SignalMessage::Answer { sdp } => session.apply_answer(sdp).await,
+        SignalMessage::Answer { sdp } => session.apply_answer(&sdp).await,
         SignalMessage::Ice {
             candidate,
             sdp_mid,
@@ -563,10 +933,10 @@ async fn handle_viewer_signal(msg: &ServerToHost, sessions: &mut HashMap<ViewerI
             username_fragment,
         } => {
             let init = RTCIceCandidateInit {
-                candidate: candidate.clone(),
-                sdp_mid: sdp_mid.clone(),
-                sdp_mline_index: *sdp_mline_index,
-                username_fragment: username_fragment.clone(),
+                candidate,
+                sdp_mid,
+                sdp_mline_index,
+                username_fragment,
                 ..Default::default()
             };
             session.add_remote_candidate(init).await;
@@ -584,10 +954,10 @@ async fn close_session(session: Session, changing: &mut JoinSet<Option<Offered>>
     changing.join_next().await;
 }
 
-/// Creates a session for a new viewer and returns the offer message to send to it.
+/// Creates session `own` for a new viewer and returns the offer to send to it.
 #[allow(clippy::too_many_arguments)]
 async fn start_session(
-    viewer_id: ViewerId,
+    own: ViewerId,
     sessions: &mut HashMap<ViewerId, Session>,
     changing: &mut JoinSet<Option<Offered>>,
     source: &FrameSource,
@@ -595,11 +965,11 @@ async fn start_session(
     stun: Option<&'static str>,
     turn_servers: &[common::IceServer],
     events: &SessionEvents,
-) -> Option<String> {
+) -> Option<SignalMessage> {
     let (source, audio, events) = (source.clone(), audio.cloned(), events.clone());
     let turn_servers = turn_servers.to_vec();
     changing.spawn(async move {
-        make_offer(source, audio, stun, &turn_servers, viewer_id, events)
+        make_offer(source, audio, stun, &turn_servers, own, events)
             .await
             .ok()
     });
@@ -609,14 +979,9 @@ async fn start_session(
         return None;
     };
 
-    sessions.insert(viewer_id, session);
+    sessions.insert(own, session);
     println!("active sessions: {}", sessions.len());
-
-    let reply = HostToServer::SignalToViewer {
-        to: viewer_id,
-        message: SignalMessage::Offer { sdp },
-    };
-    serde_json::to_string(&reply).ok()
+    Some(SignalMessage::Offer { sdp })
 }
 
 #[cfg(test)]

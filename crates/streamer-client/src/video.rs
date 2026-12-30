@@ -352,8 +352,15 @@ impl FrameSource {
     /// A frame of one NAL that starts with `nal`, to whoever is subscribed.
     #[cfg(test)]
     pub fn send_for_test(&self, nal: u8, pts: Duration) {
+        self.send_sized_for_test(nal, 3, pts);
+    }
+
+    #[cfg(test)]
+    pub fn send_sized_for_test(&self, nal: u8, size: usize, pts: Duration) {
+        let mut data = vec![0x88; size];
+        data[0] = nal;
         let _ = self.frames.send(EncodedFrame {
-            data: Bytes::from(vec![nal, 0x88, 0x84]),
+            data: Bytes::from(data),
             pts,
             last_in_frame: nal == 0x65,
             published: std::time::Instant::now(),
@@ -524,10 +531,11 @@ pub fn start_session_video(
     mut connected_rx: Receiver<()>,
     source: FrameSource,
     handshake: crate::handshake::SharedHandshake,
-    closing: Closing,
+    presence: Presence,
     link: crate::feedback::SharedLink,
 ) {
     let ending = source.ending();
+    let closing = Arc::clone(&presence.closing);
     tokio::spawn(async move {
         match connected_rx.recv().await {
             Some(()) => {
@@ -633,6 +641,7 @@ pub fn start_session_video(
                     frames_rx,
                     || on_lag.request(KeyframeReason::Lag),
                     current_pacing,
+                    || presence.is_away(),
                     slot.as_deref(),
                     write,
                 )
@@ -679,6 +688,25 @@ fn spawn_pressure_health(
 /// Set when a session is going away: the viewer left (set before the peer connection is
 /// closed) or the connection dropped. A failed write is then the expected end, not an error.
 pub type Closing = Arc<std::sync::atomic::AtomicBool>;
+
+/// Whether anyone is at the other end of a session.
+#[derive(Clone, Default)]
+pub struct Presence {
+    pub closing: Closing,
+    /// The viewer has no WebSocket that we know of: the server is down, or it lost its own. If its
+    /// page is closed now nobody says so
+    pub alone: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Presence {
+    /// Nobody answers there (ICE's Disconnected, after 5 s) and nobody could tell that the page was
+    /// closed: nothing is sent until the connection is back. With the viewer's WebSocket there, the
+    /// server tells, and the sending goes on as if nothing had happened.
+    pub fn is_away(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.alone.load(Relaxed) && self.closing.load(Relaxed)
+    }
+}
 
 /// Why a session's sink stopped.
 #[derive(Debug, PartialEq, Eq)]
@@ -802,7 +830,7 @@ where
     F: FnMut(EncodedFrame) -> Fut,
     Fut: Future<Output = Result<(), E>>,
 {
-    forward_frames_paced(frames_rx, request_keyframe, || None, None, sink).await
+    forward_frames_paced(frames_rx, request_keyframe, || None, || false, None, sink).await
 }
 
 /// Passes each frame from the source to `sink`, holding them back until an SPS. If the session
@@ -811,13 +839,15 @@ where
 /// next SPS again and asks for one with `request_keyframe` (see [`LagRequests`]). A keyframe's
 /// own NALs are never dropped for waiting. Ends when the source closes, or with the sink's
 /// error (in production, a failed write: the viewer left). `slot` follows how long the oldest
-/// frame not yet sent has waited (the encoder's backpressure, see `pressure`).
+/// frame not yet sent has waited (the encoder's backpressure, see `pressure`). While `away` (see
+/// [`Presence::is_away`]) the frames are thrown away; then it goes on from a new keyframe.
 ///
 /// The decisions live here and the I/O in `sink`, so they can be tested without WebRTC.
 async fn forward_frames_paced<E, F, Fut>(
     mut frames_rx: broadcast::Receiver<EncodedFrame>,
     mut request_keyframe: impl FnMut(),
     current_pacing: impl Fn() -> Option<Pacing>,
+    away: impl Fn() -> bool,
     slot: Option<&PressureSlot>,
     mut sink: F,
 ) -> Result<(), E>
@@ -829,6 +859,7 @@ where
     let mut lag = LagRequests::default();
     // The keyframe being received (from its SPS to its last NAL), and the last one's size
     let (mut keyframe_bytes, mut last_keyframe_bytes) = (None::<usize>, 0);
+    let mut was_away = false;
 
     loop {
         // About to wait for a frame with none left behind: nothing waits
@@ -839,6 +870,17 @@ where
         }
         match frames_rx.recv().await {
             Ok(frame) => {
+                if away() {
+                    if !was_away {
+                        println!("video: nobody answers there: not sending until it is back");
+                    }
+                    was_away = true;
+                    gate.wait_for_keyframe();
+                    continue;
+                }
+                if std::mem::take(&mut was_away) {
+                    fell_behind(&mut lag, &mut request_keyframe, "it was away");
+                }
                 if let Some(slot) = slot {
                     slot.waiting_since(frame.published);
                 }
@@ -981,6 +1023,65 @@ mod tests {
         nals.iter()
             .map(|&nal| gate.should_send(Some(nal)))
             .collect()
+    }
+
+    /// Nothing for a viewer that is not there, and then a whole picture, asked for at once.
+    #[tokio::test]
+    async fn test_while_away_nothing_is_sent_and_then_from_a_keyframe() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+        let (tx, rx) = broadcast::channel(32);
+        let source = FrameSource::new(tx, None, TEST_VIDEO_H264_LEVEL);
+        let (away, asked) = (AtomicBool::new(false), AtomicUsize::new(0));
+        let sent = std::sync::Mutex::new(Vec::new());
+        let session = forward_frames_paced(
+            rx,
+            || {
+                asked.fetch_add(1, Relaxed);
+            },
+            || None,
+            || away.load(Relaxed),
+            None,
+            |frame: EncodedFrame| {
+                sent.lock().unwrap().push(nal_type(&frame.data).unwrap());
+                std::future::ready(Ok::<(), ()>(()))
+            },
+        );
+        let test = async {
+            for (gone, nals) in [
+                (false, vec![7, 8, 5, 1]),
+                (true, vec![1, 7, 8, 5, 1]),
+                (false, vec![1, 1, 7, 8, 5, 1]),
+            ] {
+                away.store(gone, Relaxed);
+                for nal in nals {
+                    source.send_for_test(nal, Duration::ZERO);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
+        tokio::select! {
+            _ = session => panic!("ended"),
+            () = test => {}
+        }
+        assert_eq!(*sent.lock().unwrap(), [7, 8, 5, 1, 7, 8, 5, 1]);
+        assert_eq!(asked.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn test_only_who_has_neither_a_socket_nor_a_connection_is_away() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let presence = Presence::default();
+        for (alone, closing, away) in [
+            (false, false, false),
+            // A Wi-Fi that blinks, with the server there: as before
+            (false, true, false),
+            (true, false, false),
+            (true, true, true),
+        ] {
+            presence.alone.store(alone, Relaxed);
+            presence.closing.store(closing, Relaxed);
+            assert_eq!(presence.is_away(), away, "{alone} {closing}");
+        }
     }
 
     #[test]
@@ -1221,6 +1322,7 @@ mod tests {
             rx,
             || {},
             || None,
+            || false,
             Some(&slot),
             |_frame| async {
                 tokio::time::sleep(Duration::from_millis(40)).await;
@@ -1414,6 +1516,7 @@ mod tests {
             rx,
             || requests += 1,
             move || pacing,
+            || false,
             None,
             |f: EncodedFrame| {
                 written.push(nal_type(&f.data));

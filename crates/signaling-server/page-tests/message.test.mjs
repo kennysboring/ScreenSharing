@@ -17,6 +17,12 @@ async function connected(kinds = ['video']) {
   return b;
 }
 
+// The room is gone, and the video after it
+function end(b) {
+  b.sockets[0].onclose({ code: 4000 });
+  b.peers[0].become('failed');
+}
+
 test('it is live when the picture comes, not when the connection does', async () => {
   const b = await connected(['video', 'audio']);
   assert.equal(status(b), 'conectando...');
@@ -58,7 +64,7 @@ test('nothing to press once it is over', async () => {
   b.picture(1920, 1080);
   const { soundBtn, fullscreenBtn } = b.elements;
   assert.deepEqual([soundBtn.hidden, Boolean(fullscreenBtn.hidden)], [false, false]);
-  b.sockets[0].onclose({ code: 4000 });
+  end(b);
   assert.equal(status(b), 'A transmissão terminou');
   assert.equal(small(b), false);
   assert.deepEqual([soundBtn.hidden, fullscreenBtn.hidden], [true, true]);
@@ -68,7 +74,7 @@ test('over in fullscreen: the way out stays until it is used', async () => {
   const b = await connected();
   b.picture(1920, 1080);
   b.fullscreen(b.elements.videoContainer);
-  b.sockets[0].onclose({ code: 4000 });
+  end(b);
   assert.equal(b.elements.fullscreenBtn.hidden, false);
   let left = 0;
   b.document.exitFullscreen = async () => { left += 1; };
@@ -86,6 +92,6 @@ test('over in the player of the iPhone, which hides the message: out of it', asy
     webkitDisplayingFullscreen: true,
     webkitExitFullscreen: () => { left += 1; },
   });
-  b.sockets[0].onclose({ code: 4000 });
+  end(b);
   assert.equal(left, 1);
 });

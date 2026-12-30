@@ -6,7 +6,7 @@
 //! follows, which is the video alone (see `feedback`).
 
 use crate::transmission::PART_LIMIT;
-use crate::video::{CaptureClock, Closing, Ending, SinkError, end_message, write_error};
+use crate::video::{CaptureClock, Ending, Presence, SinkError, end_message, write_error};
 use bytes::Bytes;
 use rtc::rtp::{Header, Packet};
 use std::{
@@ -201,7 +201,7 @@ pub fn start_session_audio(
     mut stamper: AudioStamper,
     mut connected_rx: Receiver<()>,
     source: AudioSource,
-    closing: Closing,
+    presence: Presence,
     ending: Ending,
 ) {
     tokio::spawn(async move {
@@ -215,9 +215,10 @@ pub fn start_session_audio(
         println!("audio: sending");
         let result: Result<(), SinkError> = loop {
             match packets.recv().await {
+                Ok(_) if presence.is_away() => {}
                 Ok(packet) => {
                     if let Err(e) = track.write_rtp(stamper.packetize(packet)).await {
-                        break Err(write_error(&closing, &e));
+                        break Err(write_error(&presence.closing, &e));
                     }
                 }
                 // What was thrown away shows as a jump in the timestamps

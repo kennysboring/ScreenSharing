@@ -48,11 +48,7 @@ pub async fn ws_host(
             return Err(StatusCode::UNAUTHORIZED);
         }
 
-        let registered = register_host(room);
-        if let (Some(servers), Some(host)) = (ice_servers, &room.host) {
-            let _ = host.sender.try_send(ServerToHost::IceServers { servers });
-        }
-        registered
+        register_host(room, ice_servers)
     }; // .lock out
 
     let stopping = shutdown.listener();
@@ -174,7 +170,8 @@ fn handle_host_message(msg: &str, state: &SharedState, room_id: &str, id_host: U
         }
     } // .lock out
 
-    remove_viewer(state, room_id, to);
+    // Its page is there, and has what it had
+    remove_viewer(state, room_id, to, true);
     true
 }
 
@@ -297,6 +294,7 @@ mod tests {
 
         let room = Room {
             viewers,
+            calls: HashMap::new(),
             next_viewer_id: 1,
             host: Some(Host {
                 id: host_id,
@@ -483,7 +481,8 @@ mod tests {
         assert_eq!(
             host_msg,
             ServerToHost::ViewerLeft {
-                viewer_id: ViewerId(0)
+                viewer_id: ViewerId(0),
+                lost: true,
             }
         );
 

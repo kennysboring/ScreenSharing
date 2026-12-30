@@ -470,7 +470,6 @@ async fn transmit(
     }
     let served = transmission.serve(server, room_secret, panel, panel_url);
     match served.await {
-        Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("{msg}");
             ExitCode::FAILURE

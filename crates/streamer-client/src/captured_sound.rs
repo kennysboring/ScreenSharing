@@ -555,12 +555,9 @@ mod tests {
             let stream = [("media.class", class), ("client.id", &client.to_string())];
             graph.node_info(client + 1, of(&stream));
         }
-        let panel = Panel {
-            phase: Phase::Live {
-                viewer_link: "https://stream.example/room/example".to_owned(),
-            },
-            viewers: Default::default(),
-        };
+        let panel = Panel::new(Phase::Live {
+            viewer_link: "https://stream.example/room/example".to_owned(),
+        });
         let sound: crate::panel::PanelSound = Some(control.clone());
         let (listener, port) = listen().await.unwrap();
         tokio::spawn(run_panel(

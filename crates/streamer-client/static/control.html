@@ -257,6 +257,7 @@
     <!-- Section: live -->
     <div class="section" id="liveSection">
       <div class="viewers-badge" id="viewersText">0 viewers connected</div>
+      <div class="notice" id="linkNotice" role="status" hidden></div>
       <div class="link-group">
         <label for="viewerLinkInput">Viewer link</label>
         <div class="input-row">
@@ -293,7 +294,11 @@
     const errorSection = document.getElementById('errorSection');
     const errorMessageText = document.getElementById('errorMessageText');
 
+    const linkNotice = document.getElementById('linkNotice');
+
     let copyResetTimer = null;
+    let linkChanges = 0; // of the link that shows
+    let copiedChanges = 0; // and of the last one copied here
 
     // A tap on the field selects all the text
     viewerLinkInput.addEventListener('click', () => {
@@ -309,6 +314,7 @@
       if (!text) return;
 
       const setCopiedLabel = () => {
+        copiedChanges = linkChanges;
         copyBtn.textContent = 'Copied!';
         if (copyResetTimer) clearTimeout(copyResetTimer);
         copyResetTimer = setTimeout(() => {
@@ -392,7 +398,12 @@
           break;
 
         case 'live':
-          setStatus('live', 'live');
+          if (data.serverAway) {
+            setStatus('no connection to the server, trying to get back: who is watching goes on, ' +
+              'nobody new can come in', 'creating');
+          } else {
+            setStatus('live', 'live');
+          }
           errorSection.classList.remove('visible');
           liveSection.classList.add('visible');
 
@@ -406,6 +417,9 @@
           if (typeof data.viewerLink === 'string') {
             viewerLinkInput.value = data.viewerLink;
           }
+          linkChanges = data.linkChanges || 0;
+          setNotice(linkNotice, linkChanges > copiedChanges
+            ? 'The link changed: the one you sent no longer works. Copy and send this one.' : '');
           break;
 
         case 'error':

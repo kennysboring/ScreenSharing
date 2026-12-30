@@ -26,7 +26,10 @@ use rtc::{
         },
     },
 };
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::mpsc::{Receiver, Sender, UnboundedSender, channel};
 use webrtc::{
     media_stream::track_local::{TrackLocal, static_rtp::TrackLocalStaticRTP},
@@ -208,6 +211,11 @@ pub struct Session {
     pub handshake: SharedHandshake,
     /// Set when the session is going away (see video::Closing)
     pub closing: video::Closing,
+    /// Set while the viewer has no WebSocket that we know of (see video::Presence)
+    pub alone: Arc<AtomicBool>,
+    /// What the viewer calls this session by if it comes back (see common::Call): the offer's ICE
+    /// username fragment
+    pub call: String,
     /// What the browser's RTCP and the departing packets say about this viewer's link
     pub link: SharedLink,
     ssrc: u32,
@@ -248,7 +256,7 @@ impl Session {
                             rx,
                             self.source.clone(),
                             Arc::clone(&self.handshake),
-                            Arc::clone(&self.closing),
+                            self.presence(),
                             Arc::clone(&self.link),
                         );
                     }
@@ -270,7 +278,7 @@ impl Session {
                             ),
                             audio.connected_rx,
                             audio.source,
-                            Arc::clone(&self.closing),
+                            self.presence(),
                             self.source.ending(),
                         ),
                         Err(_) => println!("no audio codec negotiated"),
@@ -289,6 +297,28 @@ impl Session {
             // Not printed: parse errors can quote the answer's SDP (the viewer's candidates)
             Err(_) => println!("failed to apply the viewer's answer"),
         }
+    }
+
+    fn presence(&self) -> video::Presence {
+        video::Presence {
+            closing: Arc::clone(&self.closing),
+            alone: Arc::clone(&self.alone),
+        }
+    }
+
+    /// Whether it may be sending: not the ones that lost their viewer.
+    pub fn is_open(&self) -> bool {
+        !self.closing.load(Ordering::Relaxed)
+    }
+
+    /// Whether its connection is up, so that the viewer needs no other.
+    pub fn is_connected(&self) -> bool {
+        self.is_open() && handshake::reached(&self.handshake, Phase::Connected)
+    }
+
+    /// The viewer's WebSocket is gone, or is back.
+    pub fn set_alone(&self, alone: bool) {
+        self.alone.store(alone, Ordering::Relaxed);
     }
 
     /// Ends it: the viewer left, its connection failed, or the transmission is stopping.
@@ -561,7 +591,9 @@ async fn make_offer_with(
     let offer = pc.create_offer(None).await?;
     let offer_sdp = offer.sdp.clone();
     // Before set_local_description: that starts gathering, and each candidate needs the target
-    let _ = ice_target.set(IceTarget::from_sdp(&offer_sdp));
+    let target = IceTarget::from_sdp(&offer_sdp);
+    let call = target.ufrag.clone().unwrap_or_default();
+    let _ = ice_target.set(target);
     pc.set_local_description(offer).await?;
 
     let session: Session = Session {
@@ -574,6 +606,8 @@ async fn make_offer_with(
         source,
         handshake,
         closing,
+        alone: Arc::default(),
+        call,
         link,
         ssrc,
         rtp_clock,
@@ -1890,7 +1924,7 @@ a=sendrecv
             video_rx,
             source,
             Arc::clone(&session.handshake),
-            Arc::clone(&session.closing),
+            session.presence(),
             Arc::clone(&session.link),
         );
         let audio = session.audio.take().expect("audio");
@@ -1899,7 +1933,7 @@ a=sendrecv
             AudioStamper::new(2, 111, 0, 0, audio.clock),
             audio_rx,
             sound,
-            Arc::clone(&session.closing),
+            session.presence(),
             session.source.ending(),
         );
         session

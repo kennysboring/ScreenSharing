@@ -18,6 +18,13 @@ function watch(b) {
   b.peers.at(-1).track('video');
   b.picture(1920, 1080);
 }
+// The same, and then the network goes, and the video with it: the page tries again 1 s later
+async function lost() {
+  const b = await live();
+  b.sockets[0].onclose({ code: 1006 });
+  b.peers[0].become('failed');
+  return b;
+}
 const status = (b) => b.elements.statusText.textContent;
 const look = (b) => b.events.document.visibilitychange();
 
@@ -32,9 +39,8 @@ test('a connection that works is left alone, however long and however often it i
 });
 
 test('a WebSocket that never opens is given up for another', async () => {
-  const b = await live();
+  const b = await lost();
   // The phone locks: the socket drops, and the next one goes nowhere
-  b.sockets[0].onclose({ code: 1006 });
   b.pass(1000);
   assert.equal(b.sockets.length, 2);
   b.pass(8000);
@@ -51,8 +57,7 @@ test('a WebSocket that never opens is given up for another', async () => {
 });
 
 test('unlocked with a socket still opening: another at once', async () => {
-  const b = await live();
-  b.sockets[0].onclose({ code: 1006 });
+  const b = await lost();
   b.pass(1000);
   b.pass(1000);
   look(b);
@@ -64,8 +69,7 @@ test('unlocked with a socket still opening: another at once', async () => {
 });
 
 test('unlocked just after an attempt began: it gets 3 s to open, not 8', async () => {
-  const b = await live();
-  b.sockets[0].onclose({ code: 1006 });
+  const b = await lost();
   b.pass(1000);
   b.sockets[1].readyState = 0;
   look(b);
@@ -74,8 +78,7 @@ test('unlocked just after an attempt began: it gets 3 s to open, not 8', async (
 });
 
 test('unlocked while waiting to try again: no more waiting', async () => {
-  const b = await live();
-  b.sockets[0].onclose({ code: 1006 });
+  const b = await lost();
   b.events.window.online();
   assert.equal(b.sockets.length, 2);
 });
@@ -124,8 +127,9 @@ function over(b, sockets) {
   assert.equal(status(b), 'A transmissão terminou');
 }
 
-test('without a host the page waits, and an expired room stays so', async () => {
-  const b = await live();
+test('without a host the page waits, and an expired room stays so', () => {
+  const b = fakeBrowser('');
+  b.sockets[0].onopen();
   b.sockets[0].onmessage({ data: JSON.stringify({ type: 'hostUnavailable' }) });
   b.pass(3_600_000);
   assert.equal(b.sockets.length, 1);
@@ -134,16 +138,12 @@ test('without a host the page waits, and an expired room stays so', async () => 
   over(b, 1);
 });
 
-test('a room its host closed is over, while watching or waiting', async () => {
-  const watching = await live();
-  watching.sockets[0].onclose({ code: 4002 });
-  assert.equal(watching.peers[0].closed, true);
-  over(watching, 1);
-  const waiting = fakeBrowser('');
-  waiting.sockets[0].onopen();
-  waiting.sockets[0].onmessage({ data: JSON.stringify({ type: 'hostUnavailable' }) });
-  waiting.sockets[0].onclose({ code: 4002 });
-  over(waiting, 1);
+test('a room its host closed is over, for who waits for it', () => {
+  const b = fakeBrowser('');
+  b.sockets[0].onopen();
+  b.sockets[0].onmessage({ data: JSON.stringify({ type: 'hostUnavailable' }) });
+  b.sockets[0].onclose({ code: 4002, reason: 'room closed' });
+  over(b, 1);
 });
 
 test('the picture lost just before the room closes: the way back finds it over', async () => {
@@ -152,7 +152,7 @@ test('the picture lost just before the room closes: the way back finds it over',
   b.pass(1000);
   assert.equal(b.sockets.length, 2);
   b.sockets[1].onopen();
-  b.sockets[1].onclose({ code: 4002 });
+  b.sockets[1].onclose({ code: 4002, reason: 'no such room' });
   over(b, 2);
 });
 
@@ -172,13 +172,13 @@ test('a server that does not answer is not the end: the page goes on trying', as
     b.pass(wait);
     assert.equal(b.sockets.length, n + 2);
   }
-  // Nor is a connection lost, or a server that restarts
-  const watching = await live();
+  // Nor is one that stops, for a page without a video
   for (const code of [1006, 1001]) {
-    const { length } = watching.sockets;
-    watching.sockets.at(-1).onclose({ code });
-    assert.equal(status(watching), 'conectando...');
-    watching.pass(15_000);
-    assert.ok(watching.sockets.length > length);
+    const waiting = fakeBrowser('');
+    waiting.sockets[0].onopen();
+    waiting.sockets[0].onclose({ code });
+    assert.equal(status(waiting), 'conectando...');
+    waiting.pass(1000);
+    assert.equal(waiting.sockets.length, 2);
   }
 });

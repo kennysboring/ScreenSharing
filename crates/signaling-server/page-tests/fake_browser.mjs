@@ -166,6 +166,10 @@ export function fakeBrowser(hash, { allowSound = () => true, orientation } = {})
       this.connectionState = state;
       if (this.onconnectionstatechange) this.onconnectionstatechange();
     }
+    // One transport for all, not there before the answer
+    getReceivers() {
+      return [{ transport: this.localDescription ? this.transport : null }];
+    }
     // A track of the host's, as the browser announces it
     track(kind) {
       const receiver = { jitterBufferTarget: null };
@@ -174,7 +178,8 @@ export function fakeBrowser(hash, { allowSound = () => true, orientation } = {})
     }
     async getStats() {
       seen.getStats += 1;
-      this.samples += 1;
+      // `silent`: nothing comes any more
+      if (!this.silent) this.samples += 1;
       return new Map([
         ['remote', { type: 'remote-candidate', candidateType: 'relay', address: '100.64.1.2' }],
         ['local', { type: 'local-candidate', candidateType: 'host', address: '100.64.9.9', port: 5 }],

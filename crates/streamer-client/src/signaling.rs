@@ -185,19 +185,96 @@ async fn created(answer: reqwest::Result<reqwest::Response>) -> Result<CreateRoo
     }
 }
 
-/// A room on the server, for its host to close.
+/// The host's WebSocket.
+pub type Line = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Where rooms are made.
+#[derive(Clone)]
+pub struct Access {
+    client: Client,
+    server: ServerAddr,
+    tls: Option<Arc<ClientConfig>>,
+}
+
+impl Access {
+    pub fn new(server: &ServerAddr) -> Result<Self, String> {
+        // https and wss share one TLS config (public roots only)
+        let tls = if server.tls {
+            Some(crate::tls::client_config(&[])?)
+        } else {
+            None
+        };
+        Ok(Self {
+            client: http_client(tls.as_ref())?,
+            server: server.clone(),
+            tls,
+        })
+    }
+
+    /// Makes a room. The future holds all it needs, as [`create_room`]'s.
+    pub fn new_room(
+        &self,
+        room_secret: &Secret,
+    ) -> impl Future<Output = Result<OpenRoom, String>> + Send + use<> {
+        let creating = create_room(&self.client, &self.server.rooms_url(), room_secret);
+        let access = self.clone();
+        async move {
+            let room = creating.await?;
+            Ok(OpenRoom { access, room })
+        }
+    }
+}
+
+/// Why the host has no WebSocket on its room.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NoLine {
+    /// The server does not know the room, or not as ours: it started again, or the room's time ran
+    /// out
+    Gone,
+    /// Anything else, for the terminal: it may work later
+    Failed(String),
+}
+
+/// A room on the server, for its host to go to and to close.
+#[derive(Clone)]
 pub struct OpenRoom {
-    pub client: Client,
-    pub server: ServerAddr,
-    pub room: CreateRoomResponse,
+    access: Access,
+    room: CreateRoomResponse,
 }
 
 impl OpenRoom {
+    /// The page viewers open.
+    pub fn link(&self) -> String {
+        self.access.server.room_link(&self.room.room_id)
+    }
+
+    /// Opens the host's WebSocket.
+    pub async fn connect(&self) -> Result<Line, NoLine> {
+        let request = build_ws_request(&self.access.server, &self.room).map_err(NoLine::Failed)?;
+        connect_host(request, self.access.tls.as_ref())
+            .await
+            .map_err(|e| match &e {
+                tungstenite::Error::Http(answer)
+                    if matches!(
+                        answer.status(),
+                        StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED
+                    ) =>
+                {
+                    NoLine::Gone
+                }
+                _ => NoLine::Failed(connect_error(&e)),
+            })
+    }
+
     /// Asks the server to close the room, and says whether the room is known to be gone. A server
     /// from before this answers 404 too: it closes the room some minutes after the host leaves.
     pub async fn close(&self) -> bool {
-        let url = format!("{}/{}", self.server.rooms_url(), self.room.room_id);
-        let request = self.client.delete(url).bearer_auth(&self.room.host_token);
+        let url = format!("{}/{}", self.access.server.rooms_url(), self.room.room_id);
+        let request = self
+            .access
+            .client
+            .delete(url)
+            .bearer_auth(&self.room.host_token);
         // Never printed: an error carries the URL, with the room id
         request.send().await.is_ok_and(|answer| {
             answer.status().is_success() || answer.status() == StatusCode::NOT_FOUND

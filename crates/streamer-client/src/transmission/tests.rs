@@ -1,6 +1,8 @@
 //! Transmissions against a signaling server and a viewer made up here, on loopback, with the test
 //! file or a thread in the encoder's place: no GPU, no portal, no PipeWire.
 
+mod away;
+
 use super::*;
 use crate::{encoder_slot::tests::fake_encoder, panel, parse_args};
 use axum::{
@@ -13,6 +15,7 @@ use axum::{
     response::Response,
     routing::{delete, get, post},
 };
+use rtc::peer_connection::configuration::interceptor_registry::register_default_interceptors;
 use std::{
     collections::HashSet,
     process::Command,
@@ -79,14 +82,9 @@ struct Seen {
     audio: AtomicUsize,
 }
 
-impl Server {
-    fn new(until: Until) -> Self {
-        Self::closing(until, Closing::Closes)
-    }
-
-    fn closing(until: Until, closing: Closing) -> Self {
-        let runtime = Runtime::new().unwrap();
-        let seen = Arc::new(Seen {
+impl Seen {
+    fn new(until: Until, closing: Closing) -> Self {
+        Self {
             until,
             closing,
             rooms: Mutex::default(),
@@ -96,7 +94,18 @@ impl Server {
             offers: AtomicUsize::new(0),
             video: AtomicUsize::new(0),
             audio: AtomicUsize::new(0),
-        });
+        }
+    }
+}
+
+impl Server {
+    fn new(until: Until) -> Self {
+        Self::closing(until, Closing::Closes)
+    }
+
+    fn closing(until: Until, closing: Closing) -> Self {
+        let runtime = Runtime::new().unwrap();
+        let seen = Arc::new(Seen::new(until, closing));
         let app = Router::new()
             .route("/rooms", post(room))
             .route("/rooms/{room}", delete(close))
@@ -199,7 +208,14 @@ async fn viewer(mut socket: WebSocket, seen: &Arc<Seen>) {
     };
     let viewer_id = ViewerId(0);
     if seen.until != Until::Live {
-        say(&mut socket, &ServerToHost::ViewerJoined { viewer_id }).await;
+        say(
+            &mut socket,
+            &ServerToHost::ViewerJoined {
+                viewer_id,
+                call: None,
+            },
+        )
+        .await;
     }
     let mut peer = None;
     while let Some(Ok(message)) = socket.recv().await {
@@ -264,9 +280,12 @@ impl PeerConnectionEventHandler for Browser {
 async fn answer(offer: String, seen: &Arc<Seen>) -> (Arc<dyn PeerConnection>, String) {
     let mut media = MediaEngine::default();
     media.register_default_codecs().unwrap();
+    // With receiver reports, as a browser
+    let reports = register_default_interceptors(Default::default(), &mut media).unwrap();
     let (gathered, mut complete) = tokio::sync::mpsc::channel(1);
     let peer = PeerConnectionBuilder::new()
         .with_media_engine(media)
+        .with_interceptor_registry(reports)
         .with_handler(Arc::new(Browser {
             gathered,
             seen: Arc::clone(seen),

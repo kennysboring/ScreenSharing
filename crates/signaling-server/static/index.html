@@ -783,9 +783,18 @@
     const CALL_MS = 20000; // from there to the picture's connection up (TURN over TLS is slow)
     const LOST_MS = 10000; // back from 'disconnected', which often mends itself
     const RETURN_MS = 3000; // any of them, once the page is looked at again
+    // The video does not go through the server: while it comes, a lost WebSocket is got back behind
+    // it, and nothing shows. How long without anything from the host says that it stopped:
+    const CLOSED_STILL_MS = 500; // the host closed the room
+    const HUNG_UP_MS = 500; // the host ended the connection itself: for the server to say why
+    const UNAVAILABLE_STILL_MS = 3000; // the server lost the host, which may be there all the same
     let deadlineTimeout = null;
     let attemptAt = 0;
     let ended = false; // the room is gone: nothing to go back to
+    let roomGone = false; // the same, but the video still comes
+    let hungUp = false; // the host ended the current connection
+    let socketTimeout = null; // the time a WebSocket has to open behind a video
+    let lastCall = null; // what the host knows us by if we come back: its offer's ice-ufrag
     let hasPicture = false; // the current connection's first picture came
     // A relay option this server cannot serve: the page stops there, with the error showing
     let relayError = null;
@@ -846,6 +855,7 @@
     // Lets go of the WebSocket without waiting for it: with the network gone, its onclose would
     // take a long time to come
     function dropWebSocket() {
+      clearTimeout(socketTimeout);
       if (!ws) return;
       ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
       try {
@@ -859,17 +869,79 @@
     function restart() {
       noDeadline();
       dropWebSocket();
+      if (hasPicture) {
+        // The waits so far were of a page that had its video
+        clearTimeout(reconnectTimeout);
+        reconnectTimeout = null;
+        reconnectDelay = 1000;
+      }
       closePeerConnection();
       resetVideo();
+      if (roomGone) {
+        finish();
+        return;
+      }
       updateStatus('conectando...', 'connecting');
       scheduleReconnect();
+    }
+
+    // Whether there is a video that a lost WebSocket must not stop
+    function keepsVideo() {
+      return pc !== null && (hasPicture || pc.connectionState === 'connected');
+    }
+
+    // Calls `then` once nothing came from the host for `ms`. Gives up if the connection is another,
+    // or after `limit` with the host still there.
+    function whenStill(ms, then, limit = Infinity) {
+      const peer = pc;
+      const begun = Date.now();
+      let since = begun;
+      let before = null;
+      const look = async () => {
+        let bytes = before;
+        try {
+          bytes = 0;
+          (await peer.getStats()).forEach((s) => {
+            if (s.type === 'candidate-pair' || s.type === 'inbound-rtp') bytes += s.bytesReceived || 0;
+          });
+        } catch (e) {
+          // As if nothing came
+        }
+        if (peer !== pc) return;
+        const now = Date.now();
+        if (bytes !== before) since = now;
+        before = bytes;
+        if (now - since >= ms) then();
+        else if (now - begun < limit) setTimeout(look, ms / 5);
+      };
+      look();
+    }
+
+    // The host ends the connection within the connection itself, with or without a server. Nothing
+    // else changes until ICE notices, many seconds later.
+    function noticeHangUp(peer) {
+      const [receiver] = peer.getReceivers();
+      const transport = receiver && receiver.transport; // there once the answer is applied
+      if (!transport) return;
+      transport.onstatechange = () => {
+        if (peer !== pc || transport.state !== 'closed') return;
+        hungUp = true;
+        if (roomGone) restart();
+        else deadline(HUNG_UP_MS);
+      };
     }
 
     // The page is looked at again, or the network is back: no waiting for a timer that was set
     // before. A connection that works is left alone.
     function wakeUp() {
       if (ended || relayError || !roomId) return;
-      if (pc && pc.connectionState === 'connected') return;
+      if (pc && pc.connectionState === 'connected') {
+        if (reconnectTimeout) {
+          reconnectDelay = 1000;
+          connectWebSocket();
+        }
+        return;
+      }
       reconnectDelay = 1000;
       if (reconnectTimeout) {
         connectWebSocket();
@@ -899,6 +971,7 @@
       }
       remoteStream = null;
       call = null;
+      hungUp = false;
       updateSoundButton();
       if (keepCandidates) {
         iceBuffer.newConnection();
@@ -978,6 +1051,7 @@
         const state = pc.connectionState;
         if (state === 'connected') {
           noDeadline();
+          noticeHangUp(pc);
           // Back from 'disconnected', with the picture it had
           if (hasPicture) updateStatus('ao vivo', 'live');
           else updateStatus('conectando...', 'connecting');
@@ -995,6 +1069,8 @@
     }
 
     async function handleOffer(offerSdp) {
+      const ufrag = offerSdp.match(/^a=ice-ufrag:(\S+)/m);
+      lastCall = ufrag && ufrag[1];
       const peer = createNewPeerConnection();
       if (!peer) return;
       const synced = wantsSync();
@@ -1091,23 +1167,36 @@
 
       // What is left of the attempt before
       dropWebSocket();
-      closePeerConnection();
       attemptAt = Date.now();
-      deadline(OPEN_MS);
+      const behind = keepsVideo();
+      if (behind) {
+        socketTimeout = setTimeout(() => {
+          dropWebSocket();
+          scheduleReconnect();
+        }, OPEN_MS);
+      } else {
+        closePeerConnection();
+        deadline(OPEN_MS);
+      }
+      // Who we were, so that the host does not have us twice, and whether to call us
+      const live = behind && pc.connectionState === 'connected' ? 1 : 0;
+      const query = lastCall ? `?call=${encodeURIComponent(lastCall)}&live=${live}` : '';
 
       const protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
-      const wsUrl = `${protocol}://${window.location.host}/ws/viewer/${encodeURIComponent(roomId)}`;
+      const wsUrl = `${protocol}://${window.location.host}/ws/viewer/${encodeURIComponent(roomId)}${query}`;
 
       try {
         ws = new WebSocket(wsUrl);
       } catch (e) {
-        noDeadline();
+        if (!behind) noDeadline();
         scheduleReconnect();
         return;
       }
 
       ws.onopen = () => {
         hasConnectedOnce = true;
+        clearTimeout(socketTimeout);
+        if (keepsVideo()) return;
         deadline(CALL_MS);
         updateStatus('aguardando a transmissão...', 'connecting');
       };
@@ -1135,8 +1224,16 @@
             break;
 
           case 'hostUnavailable':
+            if (keepsVideo()) {
+              whenStill(UNAVAILABLE_STILL_MS, restart, 5 * UNAVAILABLE_STILL_MS);
+              break;
+            }
+            if (pc) {
+              // In the middle of a call, which each side may believe over or not
+              restart();
+              break;
+            }
             noDeadline(); // the host may take as long as it wants
-            closePeerConnection();
             resetVideo();
             updateStatus('aguardando a transmissão...', 'connecting');
             break;
@@ -1170,6 +1267,22 @@
       };
 
       ws.onclose = (event) => {
+        // 4000: the room reached its maximum lifetime. 4002: the host closed it, or the link is of
+        // a room that is not there (any more). Reconnecting cannot help
+        const gone = event.code === 4000 || event.code === 4002;
+        if (keepsVideo() && !relayError) {
+          dropWebSocket();
+          if (!gone) {
+            scheduleReconnect();
+            return;
+          }
+          // Over when the video is: a server that started again knows no rooms, and the host is
+          // there. If it is the host that closed the room, that is now
+          roomGone = true;
+          if (hungUp) restart();
+          else if (event.reason === 'room closed') whenStill(CLOSED_STILL_MS, restart);
+          return;
+        }
         noDeadline();
         closePeerConnection();
         resetVideo();
@@ -1177,9 +1290,7 @@
           updateStatus(relayError, 'error');
           return;
         }
-        // 4000: the room reached its maximum lifetime. 4002: the host closed it, or the link is of
-        // a room that is not there (any more). Reconnecting cannot help
-        if (event.code === 4000 || event.code === 4002) {
+        if (gone) {
           finish();
           return;
         }
