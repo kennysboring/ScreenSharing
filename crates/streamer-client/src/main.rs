@@ -1,6 +1,7 @@
 mod audio;
 #[cfg(all(feature = "audio", feature = "screen"))]
 mod captured_sound;
+mod connection_owner;
 mod encoder_slot;
 mod feedback;
 mod handshake;

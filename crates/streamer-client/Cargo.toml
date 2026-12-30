@@ -29,8 +29,8 @@ vaapi-encoder = { path = "../vaapi-encoder" }
 screen-capture = { path = "../screen-capture", optional = true }
 # The stream's sound, for `--audio`
 audio-capture = { path = "../audio-capture", optional = true }
-# How the file with what was chosen of each program's sound is opened
-libc = { version = "0.2", optional = true }
+# Whose this program is, and how the file with what was chosen of each program's sound is opened
+libc = "0.2"
 
 [dev-dependencies]
 # Virtual time (start_paused) for the tests of timed code
@@ -51,4 +51,4 @@ vaapi = ["vaapi-encoder/vaapi"]
 screen = ["vaapi", "dep:screen-capture", "screen-capture/capture", "audio-capture?/capture"]
 # `--audio`: a second track with sound, encoded in Opus (builds libopus: needs cmake): a test
 # tone beside the file source, what this PC's programs play beside the screen
-audio = ["dep:audio-capture", "audio-capture/opus", "dep:libc"]
+audio = ["dep:audio-capture", "audio-capture/opus"]

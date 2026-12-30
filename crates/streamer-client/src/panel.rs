@@ -1,10 +1,14 @@
 //! Local control panel at http://127.0.0.1:8787: shows the room state and the viewer count, and
 //! switches the programs whose sound goes into the stream.
 //!
+//! Other users of this PC can connect here too: only the connections of the user that runs this are
+//! let in (see `connection_owner`), and nothing of the others' is read.
+//!
 //! Every web page open on this PC can send requests here, so all of them need a loopback
-//! connection, our Host (see [`ALLOWED_HOSTS`]) and, if they say it, our Origin; those that change
+//! connection, our Host (see [`PANEL_HOST`]) and, if they say it, our Origin; those that change
 //! something need the Origin, and a token that is new in every run and only our page has.
 
+use crate::connection_owner::{OnlyThisUser, Peer};
 use axum::{
     Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State},
@@ -16,14 +20,13 @@ use axum::{
         },
     },
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::get,
 };
 use common::{ServerToHost, ViewerId, secret::ct_eq};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
-    net::SocketAddr,
     sync::{Arc, Mutex},
 };
 
@@ -140,10 +143,14 @@ enum What {
 const PANEL_ADDR: &str = "127.0.0.1:8787";
 pub const PANEL_URL: &str = "http://127.0.0.1:8787";
 
-/// The Host values the panel answers. Anything else is refused: a page that points its own
+/// The one Host the panel answers. Anything else is refused: a page that points its own
 /// domain at 127.0.0.1 (DNS rebinding) sends its domain as Host, and could otherwise read the
 /// viewer link from the visitor's browser. No CORS headers are sent either.
-const ALLOWED_HOSTS: [&str; 2] = ["127.0.0.1:8787", "localhost:8787"];
+const PANEL_HOST: &str = "127.0.0.1:8787";
+/// Typed, it is sent to [`PANEL_URL`], and nothing else is answered there. A browser tries it on
+/// ::1 first, where another user can listen: a page of theirs would be of the same origin as ours,
+/// and read it from this user's own browser.
+const OTHER_HOST: &str = "localhost:8787";
 
 /// Where the page puts the token. A page of another origin cannot send it without asking first
 /// (CORS), and nothing here answers that.
@@ -151,19 +158,15 @@ const TOKEN_HEADER: HeaderName = HeaderName::from_static("x-panel-token");
 /// More than any change needs.
 const MAX_BODY: usize = 4096;
 
-fn is_our_host(host: &str) -> bool {
-    ALLOWED_HOSTS.iter().any(|a| a.eq_ignore_ascii_case(host))
-}
-
 fn from_loopback(request: &Request) -> bool {
-    let peer = request.extensions().get::<ConnectInfo<SocketAddr>>();
-    peer.is_some_and(|ConnectInfo(peer)| peer.ip().is_loopback())
+    let peer = request.extensions().get::<ConnectInfo<Peer>>();
+    peer.is_some_and(|ConnectInfo(Peer(peer))| peer.ip().is_loopback())
 }
 
-fn host_allowed(headers: &HeaderMap) -> bool {
+fn has_host(headers: &HeaderMap, expected: &str) -> bool {
     let mut hosts = headers.get_all(HOST).iter();
     let host = hosts.next().and_then(|h| h.to_str().ok());
-    hosts.next().is_none() && host.is_some_and(is_our_host)
+    hosts.next().is_none() && host.is_some_and(|host| host.eq_ignore_ascii_case(expected))
 }
 
 /// Browsers say the Origin of every change, and not of the page's own reads.
@@ -175,17 +178,20 @@ fn origin_allowed(headers: &HeaderMap, method: &Method) -> bool {
             .to_str()
             .ok()
             .and_then(|origin| origin.strip_prefix("http://"))
-            .is_some_and(is_our_host),
+            .is_some_and(|host| host == PANEL_HOST),
         _ => false,
     }
 }
 
 async fn only_our_page(request: Request, next: Next) -> Result<Response, StatusCode> {
     let headers = request.headers();
-    if !(from_loopback(&request)
-        && host_allowed(headers)
-        && origin_allowed(headers, request.method()))
-    {
+    if !from_loopback(&request) || !origin_allowed(headers, request.method()) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if has_host(headers, OTHER_HOST) && request.method() == Method::GET && request.uri() == "/" {
+        return Ok(Redirect::temporary(PANEL_URL).into_response());
+    }
+    if !has_host(headers, PANEL_HOST) {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(request).await)
@@ -255,8 +261,8 @@ async fn sound_switch(State(controls): State<Controls>, request: Request) -> Res
 }
 
 pub async fn run_panel(panel: SharedPanel, sound: PanelSound) {
-    let app = panel_router(panel, sound, &new_token())
-        .into_make_service_with_connect_info::<SocketAddr>();
+    let app =
+        panel_router(panel, sound, &new_token()).into_make_service_with_connect_info::<Peer>();
 
     let listener = match tokio::net::TcpListener::bind(PANEL_ADDR).await {
         Ok(l) => l,
@@ -266,7 +272,7 @@ pub async fn run_panel(panel: SharedPanel, sound: PanelSound) {
         }
     };
 
-    if let Err(e) = axum::serve(listener, app).await {
+    if let Err(e) = axum::serve(OnlyThisUser::new(listener), app).await {
         eprintln!("Error in axum::serve: {e}");
     }
 }
@@ -376,7 +382,7 @@ mod tests {
 
     /// Sends `request` from `peer` to a panel with `sound`.
     async fn send(sound: PanelSound, peer: &str, mut request: Request) -> Response {
-        let peer: SocketAddr = peer.parse().unwrap();
+        let peer = Peer(peer.parse().unwrap());
         request.extensions_mut().insert(ConnectInfo(peer));
         panel_router(live_panel(), sound, TOKEN)
             .oneshot(request)
@@ -419,9 +425,8 @@ mod tests {
     async fn test_a_change_from_our_page_is_made() {
         let sound = Arc::new(FakeSound::default());
         let in_call = r#"{"id":"firefox","what":"inCall","on":true}"#;
-        for (host, body) in [("127.0.0.1:8787", OFF), ("localhost:8787", in_call)] {
-            let origin = format!("http://{host}");
-            let request = change(host, Some(&origin), Some(TOKEN), body);
+        for body in [OFF, in_call] {
+            let request = change("127.0.0.1:8787", Some(OUR_ORIGIN), Some(TOKEN), body);
             let response = send(Some(sound.clone()), LOCAL, request).await;
             assert_eq!(response.status(), StatusCode::NO_CONTENT);
         }
@@ -449,6 +454,8 @@ mod tests {
                 OFF,
             ),
             change("evil.example:8787", origin, token, OFF),
+            change("localhost:8787", Some("http://localhost:8787"), token, OFF),
+            change("localhost:8787", origin, token, OFF),
         ];
         for origin in [
             None,
@@ -458,6 +465,7 @@ mod tests {
             Some("https://127.0.0.1:8787"),
             Some("http://127.0.0.1"),
             Some("http://127.0.0.1:8788"),
+            Some("http://localhost:8787"),
             Some("http://127.0.0.1:8787.evil.example"),
             Some("127.0.0.1:8787"),
         ] {
@@ -594,16 +602,28 @@ mod tests {
 
     #[tokio::test]
     async fn test_panel_answers_only_its_local_host() {
-        for host in ["127.0.0.1:8787", "localhost:8787", "LOCALHOST:8787"] {
-            for path in ["/", "/api/status"] {
+        for path in ["/", "/api/status"] {
+            let response = get_with_host(Some("127.0.0.1:8787"), path).await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            assert!(
+                !response
+                    .headers()
+                    .contains_key("access-control-allow-origin"),
+                "no CORS"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_localhost_only_leads_to_the_panels_address() {
+        for host in ["localhost:8787", "LOCALHOST:8787"] {
+            let response = get_with_host(Some(host), "/").await;
+            assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+            assert_eq!(response.headers()["location"], PANEL_URL);
+            assert_eq!(body_of(response).await, "");
+            for path in ["/api/status", "/api/sound"] {
                 let response = get_with_host(Some(host), path).await;
-                assert_eq!(response.status(), StatusCode::OK, "{host} {path}");
-                assert!(
-                    !response
-                        .headers()
-                        .contains_key("access-control-allow-origin"),
-                    "no CORS"
-                );
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
             }
         }
     }
