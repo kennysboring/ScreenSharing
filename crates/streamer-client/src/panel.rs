@@ -58,6 +58,14 @@ pub struct Panel {
 
 pub type SharedPanel = Arc<Mutex<Panel>>;
 
+/// The panel of a transmission whose room is not there yet.
+pub fn creating() -> SharedPanel {
+    Arc::new(Mutex::new(Panel {
+        phase: Phase::Creating,
+        viewers: HashSet::new(),
+    }))
+}
+
 /// The programs' sound, as the panel shows and switches it.
 pub trait Sound: Send + Sync {
     fn view(&self) -> SoundView;

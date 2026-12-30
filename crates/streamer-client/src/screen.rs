@@ -5,16 +5,18 @@
 //! - it idles while no session is subscribed (`receiver_count() == 0`);
 //! - IDRs on request (subscribe, PLI/FIR) go through its PipeWire channel, at most one per second.
 //!
-//! If the share ends outside the app (KDE's indicator, the portal), [`ScreenCapture::ended`]
+//! If the share ends outside the app (KDE's indicator, the portal), [`EncoderThread::ended`]
 //! resolves with an error and the program exits with it.
 
+use crate::encoder_slot::{EncoderSlot, EncoderThread, Joiner};
 use crate::mode::Mode;
+use crate::transmission::Held;
 use crate::video::{EncodedFrame, FrameSource, RequestKeyframe, gop_frames};
 use bytes::Bytes;
 use screen_capture::{
     portal,
     shutdown::StopReason,
-    thread::{self, CaptureControl, CaptureOptions, EncodeOptions, Sizes},
+    thread::{self, CaptureOptions, EncodeOptions, Sizes},
     token::TokenStore,
 };
 use std::{sync::Arc, time::Duration};
@@ -30,46 +32,13 @@ pub const SCREEN_GOP_SECONDS: u32 = 4;
 const FORMAT_TIMEOUT: Duration = Duration::from_secs(15);
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
 
-/// The running capture: stops it, or tells when it ended on its own.
-pub struct ScreenCapture {
-    control: CaptureControl,
-    ended: oneshot::Receiver<Result<(), String>>,
-    /// Kept once known, so asking again never polls the finished channel
-    outcome: Option<Result<(), String>>,
-}
-
-impl ScreenCapture {
-    /// Resolves when the capture has ended and the portal session is closed: `Ok` only if it
-    /// was asked to stop. Cancel-safe (for `select!`), and repeats the outcome once known.
-    pub async fn ended(&mut self) -> Result<(), String> {
-        if let Some(outcome) = &self.outcome {
-            return outcome.clone();
-        }
-        let outcome = (&mut self.ended)
-            .await
-            .unwrap_or_else(|_| Err("the screen capture task ended".to_owned()));
-        self.outcome = Some(outcome.clone());
-        outcome
-    }
-
-    /// Whether it ended without being asked (its outcome is already known).
-    pub fn has_ended_on_its_own(&self) -> bool {
-        self.outcome.as_ref().is_some_and(Result::is_err)
-    }
-
-    /// Stops the capture and waits until the thread and the portal session are gone.
-    pub async fn stop(&mut self) -> Result<(), String> {
-        if self.outcome.is_none() {
-            self.control.stop();
-        }
-        self.ended().await
-    }
-}
-
 /// Opens the portal (dialog, or the restored choice), starts the capture thread publishing on
 /// `frames`, and waits for the negotiated size: the SDP offer announces the H.264 level for the
-/// size sent.
+/// size sent. The capture is in `held` from its start.
+#[allow(clippy::too_many_arguments)]
 pub async fn start_screen_source(
+    slot: &EncoderSlot,
+    held: &mut Held,
     frames: broadcast::Sender<EncodedFrame>,
     mode: Mode,
     gop_seconds: u32,
@@ -77,7 +46,7 @@ pub async fn start_screen_source(
     rate_control: vaapi_encoder::rate::RateControl,
     pacer_factor: f64,
     allow_unsafe_kernel: bool,
-) -> Result<(FrameSource, ScreenCapture), String> {
+) -> Result<FrameSource, String> {
     // Before the portal dialog: the encoder would refuse too, but only after it
     crate::video::check_encode_kernel(allow_unsafe_kernel)?;
     rate_control.validate().map_err(|e| e.to_string())?;
@@ -89,6 +58,8 @@ pub async fn start_screen_source(
             .map_err(|e| format!("forgetting the screen choice: {e}"))?;
         eprintln!("screen: forgot the stored screen choice");
     }
+    // Before the dialog too: nothing is asked for in vain
+    let permit = slot.take().await?;
     let mut portal = portal::open(&store)
         .await
         .map_err(|e| format!("portal: {e}"))?;
@@ -139,6 +110,7 @@ pub async fn start_screen_source(
         }),
         ..Default::default()
     };
+    let joiner = Joiner::start(permit)?;
     let (control, handle) = thread::spawn(portal.node_id, fd, options)
         .map_err(|e| format!("starting the capture thread: {e}"))?;
 
@@ -147,7 +119,7 @@ pub async fn start_screen_source(
     let (ended_tx, ended_rx) = oneshot::channel();
     let watcher = control.clone();
     tokio::spawn(async move {
-        let mut done = tokio::task::spawn_blocking(move || handle.join());
+        let mut done = joiner.watch(handle);
         let joined = tokio::select! {
             joined = &mut done => joined,
             () = portal.closed() => {
@@ -169,11 +141,12 @@ pub async fn start_screen_source(
         };
         let _ = ended_tx.send(outcome);
     });
-    let mut capture = ScreenCapture {
-        control: control.clone(),
-        ended: ended_rx,
-        outcome: None,
-    };
+    let ask_to_stop = control.clone();
+    let capture = held.encoder.insert(EncoderThread::new(
+        move || ask_to_stop.stop(),
+        ended_rx,
+        slot.clone(),
+    ));
 
     let sizes = match tokio::time::timeout(FORMAT_TIMEOUT, format_rx).await {
         Ok(Ok(sizes)) => sizes,
@@ -224,7 +197,7 @@ pub async fn start_screen_source(
             }),
         });
     }
-    Ok((source, capture))
+    Ok(source)
 }
 
 /// `captured 1920x1080, sending 1280x720`, for the startup line.

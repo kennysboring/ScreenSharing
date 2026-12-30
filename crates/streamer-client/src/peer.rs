@@ -114,6 +114,7 @@ struct Handler {
     audio_connected_tx: Option<Sender<()>>,
     handshake: SharedHandshake,
     closing: video::Closing,
+    ending: video::Ending,
     viewer: ViewerId,
     ice_outbox: IceOutbox,
     failed: FailedOutbox,
@@ -177,7 +178,9 @@ impl PeerConnectionEventHandler for Handler {
             // Fails only once the serve loop has ended
             let _ = self.failed.send(self.viewer);
         }
-        println!("connection state: {state}");
+        if !self.ending.begun() {
+            println!("connection state: {state}");
+        }
     }
 }
 
@@ -212,6 +215,8 @@ pub struct Session {
     rtp_clock: SharedRtpClock,
     /// Taken when it starts, on the answer
     audio: Option<SessionAudio>,
+    /// The task of the link lines, once answered
+    report: Option<tokio::task::AbortHandle>,
 }
 
 impl Session {
@@ -266,12 +271,16 @@ impl Session {
                             audio.connected_rx,
                             audio.source,
                             Arc::clone(&self.closing),
+                            self.source.ending(),
                         ),
                         Err(_) => println!("no audio codec negotiated"),
                     }
                 }
 
-                spawn_retransmission_report(Arc::clone(&self.link), Arc::clone(&self.closing));
+                self.report = Some(spawn_retransmission_report(
+                    Arc::clone(&self.link),
+                    Arc::clone(&self.closing),
+                ));
 
                 for candidate in std::mem::take(&mut self.pending) {
                     let _ = self.pc.add_ice_candidate(candidate).await;
@@ -280,6 +289,17 @@ impl Session {
             // Not printed: parse errors can quote the answer's SDP (the viewer's candidates)
             Err(_) => println!("failed to apply the viewer's answer"),
         }
+    }
+
+    /// Ends it: the viewer left, its connection failed, or the transmission is stopping.
+    pub async fn close(self) {
+        // Before closing: the video task's next write fails, and that is its end
+        self.closing
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(report) = &self.report {
+            report.abort();
+        }
+        let _ = self.pc.close().await;
     }
 
     /// Adds the candidate now if the answer was applied, or keeps it until then.
@@ -357,8 +377,11 @@ const RETRANSMISSION_REPORT_INTERVAL: std::time::Duration = std::time::Duration:
 
 /// Every [`RETRANSMISSION_REPORT_INTERVAL`] until the session is closing, prints the link line
 /// (NACKs, resends, the latest receiver report; see `feedback`).
-fn spawn_retransmission_report(link: SharedLink, closing: video::Closing) {
-    tokio::spawn(async move {
+fn spawn_retransmission_report(
+    link: SharedLink,
+    closing: video::Closing,
+) -> tokio::task::AbortHandle {
+    let task = tokio::spawn(async move {
         let mut ticks = tokio::time::interval(RETRANSMISSION_REPORT_INTERVAL);
         ticks.tick().await;
         loop {
@@ -369,6 +392,7 @@ fn spawn_retransmission_report(link: SharedLink, closing: video::Closing) {
             println!("{}", feedback::link_line(&feedback::snapshot(&link)));
         }
     });
+    task.abort_handle()
 }
 
 /// webrtc-rs's settings, with ICE's timeouts if given.
@@ -382,15 +406,18 @@ fn setting_engine(ice_timeouts: Option<IceTimeouts>) -> webrtc::peer_connection:
     }
 }
 
-/// The public STUN server, always offered.
-const STUN_URL: &str = "stun:stun.l.google.com:19302";
+/// The public STUN server.
+pub const STUN_URL: &str = "stun:stun.l.google.com:19302";
 
 /// STUN plus the TURN servers the signaling server sent (with their temporary credentials).
-fn rtc_ice_servers(turn: &[IceServer]) -> Vec<RTCIceServer> {
-    let mut servers = vec![RTCIceServer {
-        urls: vec![STUN_URL.to_owned()],
-        ..Default::default()
-    }];
+fn rtc_ice_servers(stun: Option<&str>, turn: &[IceServer]) -> Vec<RTCIceServer> {
+    let mut servers: Vec<RTCIceServer> = stun
+        .map(|url| RTCIceServer {
+            urls: vec![url.to_owned()],
+            ..Default::default()
+        })
+        .into_iter()
+        .collect();
     servers.extend(turn.iter().map(|s| RTCIceServer {
         urls: s.urls.clone(),
         username: s.username.clone().unwrap_or_default(),
@@ -403,16 +430,17 @@ fn rtc_ice_servers(turn: &[IceServer]) -> Vec<RTCIceServer> {
 /// `turn`: the TURN servers from the signaling server's latest iceServers message (empty
 /// without TURN). The session's own candidates go to `events.ice`, tagged with `viewer`, as
 /// they are gathered: send them after the returned offer; `events.failed` gets `viewer` if its
-/// connection fails.
+/// connection fails. `stun`: the public STUN server, always offered but in tests.
 pub async fn make_offer(
     source: FrameSource,
     audio: Option<AudioSource>,
+    stun: Option<&str>,
     turn: &[IceServer],
     viewer: ViewerId,
     events: SessionEvents,
 ) -> Result<(String, Session), Box<dyn std::error::Error>> {
     let nack = !nack_disabled_for_test();
-    let servers = rtc_ice_servers(turn);
+    let servers = rtc_ice_servers(stun, turn);
     make_offer_with(source, audio, servers, nack, viewer, events, None).await
 }
 
@@ -490,6 +518,7 @@ async fn make_offer_with(
             audio_connected_tx: audio.is_some().then_some(audio_connected_tx),
             handshake: Arc::clone(&handshake),
             closing: Arc::clone(&closing),
+            ending: source.ending(),
             viewer,
             ice_outbox,
             failed,
@@ -549,6 +578,7 @@ async fn make_offer_with(
         ssrc,
         rtp_clock,
         audio,
+        report: None,
     };
     Ok((offer_sdp, session))
 }
@@ -681,12 +711,15 @@ mod tests {
 
     #[test]
     fn test_ice_servers_are_stun_plus_the_turn_ones() {
-        assert_eq!(rtc_ice_servers(&[]).len(), 1);
-        let servers = rtc_ice_servers(&[IceServer {
-            urls: vec!["turn:203.0.113.7:3478?transport=udp".to_owned()],
-            username: Some("1700021600:abc".to_owned()),
-            credential: Some("cred".to_owned()),
-        }]);
+        assert_eq!(rtc_ice_servers(Some(STUN_URL), &[]).len(), 1);
+        let servers = rtc_ice_servers(
+            Some(STUN_URL),
+            &[IceServer {
+                urls: vec!["turn:203.0.113.7:3478?transport=udp".to_owned()],
+                username: Some("1700021600:abc".to_owned()),
+                credential: Some("cred".to_owned()),
+            }],
+        );
         assert_eq!(servers.len(), 2);
         assert_eq!(servers[0].urls, [STUN_URL]);
         assert_eq!(servers[1].urls, ["turn:203.0.113.7:3478?transport=udp"]);
@@ -1867,6 +1900,7 @@ a=sendrecv
             audio_rx,
             sound,
             Arc::clone(&session.closing),
+            session.source.ending(),
         );
         session
     }

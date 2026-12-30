@@ -1,6 +1,7 @@
 mod audio;
 #[cfg(all(feature = "audio", feature = "screen"))]
 mod captured_sound;
+mod encoder_slot;
 mod feedback;
 mod handshake;
 mod keyframe;
@@ -17,33 +18,24 @@ mod signaling;
 #[cfg(all(feature = "audio", feature = "screen"))]
 mod sound_choices;
 mod tls;
+mod transmission;
 mod video;
 
 // The pure parts are the library's (see lib.rs)
 use streamer_client::{proactive_idr, rate_adapt, send_pacer};
 
 use audio::AudioSource;
+use common::ViewerId;
 use common::secret::Secret;
 use common::stop::StopSignals;
-use common::{HostToServer, ServerToHost, SignalMessage, ViewerId};
-use futures_util::{SinkExt, StreamExt};
+use encoder_slot::EncoderSlot;
 use mode::Mode;
-use panel::{PANEL_URL, Panel, PanelSound, Phase, SharedPanel, apply_server_message, run_panel};
-use peer::{Session, SessionEvents, make_offer};
-use signaling::{ServerAddr, build_ws_request, connect_host, create_room, http_client};
-use std::{
-    collections::{HashMap, HashSet},
-    env::args,
-    process::ExitCode,
-    sync::{Arc, Mutex},
-};
-use tokio::sync::broadcast;
-use tokio_tungstenite::tungstenite::Message;
-use video::{
-    CaptureClock, EncodedFrame, FrameSource, RateSetter, TEST_VIDEO_H264_LEVEL, TEST_VIDEO_PATH,
-    start_test_source,
-};
-use webrtc::peer_connection::RTCIceCandidateInit;
+use panel::{PanelSound, run_panel};
+use peer::Session;
+use signaling::ServerAddr;
+use std::{collections::HashMap, env::args, process::ExitCode, sync::Arc};
+use transmission::Transmission;
+use video::{CaptureClock, FrameSource, RateSetter};
 
 /// Frames the source can be ahead of the slowest session before that session lags
 /// (about 1 s at 30 fps). A lagging session drops frames and waits for the next keyframe.
@@ -306,102 +298,6 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
     Ok(options)
 }
 
-/// What runs beside the sessions and must be stopped before exiting: the screen capture.
-#[derive(Default)]
-struct Running {
-    #[cfg(feature = "screen")]
-    screen: Option<screen::ScreenCapture>,
-}
-
-impl Running {
-    /// Resolves only if the capture ended on its own (the user stopped sharing, or an error),
-    /// with the reason.
-    async fn ended(&mut self) -> String {
-        #[cfg(feature = "screen")]
-        if let Some(screen) = &mut self.screen {
-            return match screen.ended().await {
-                Ok(()) => "the screen capture stopped".to_owned(),
-                Err(e) => e,
-            };
-        }
-        std::future::pending().await
-    }
-
-    /// Stops the capture (if still running) and closes the portal session.
-    async fn stop(&mut self) {
-        #[cfg(feature = "screen")]
-        if let Some(screen) = &mut self.screen
-            && let Err(e) = screen.stop().await
-            && !screen.has_ended_on_its_own()
-        {
-            eprintln!("screen capture: {e}");
-        }
-    }
-}
-
-/// Starts the chosen frame source publishing on `frames`.
-async fn start_source(
-    options: &Options,
-    frames: broadcast::Sender<EncodedFrame>,
-) -> Result<(FrameSource, Running), String> {
-    match options.source {
-        SourceKind::File => {
-            start_test_source(frames.clone(), TEST_VIDEO_PATH.to_owned());
-            Ok((
-                FrameSource::new(frames, None, TEST_VIDEO_H264_LEVEL),
-                Running::default(),
-            ))
-        }
-        #[cfg(feature = "vaapi")]
-        SourceKind::VaapiTest => {
-            let gop = options.gop_seconds.unwrap_or(video::VAAPI_TEST_GOP_SECONDS);
-            video::start_vaapi_test_source(
-                frames,
-                gop,
-                options.rate_control(),
-                options.pacer_factor(),
-                options.allow_unsafe_kernel,
-            )
-            .map(|source| (source, Running::default()))
-        }
-        #[cfg(not(feature = "vaapi"))]
-        SourceKind::VaapiTest => {
-            drop(frames);
-            Err("this build has no VA-API support; rebuild with --features vaapi".to_owned())
-        }
-        #[cfg(feature = "screen")]
-        SourceKind::Screen => {
-            // Before the portal's dialog
-            let mode = match options.mode {
-                Some(mode) => mode,
-                None => mode::ask().await?,
-            };
-            let gop = options.gop_seconds.unwrap_or(screen::SCREEN_GOP_SECONDS);
-            let (source, capture) = screen::start_screen_source(
-                frames,
-                mode,
-                gop,
-                options.forget_screen,
-                options.rate_control(),
-                options.pacer_factor(),
-                options.allow_unsafe_kernel,
-            )
-            .await?;
-            Ok((
-                source,
-                Running {
-                    screen: Some(capture),
-                },
-            ))
-        }
-        #[cfg(not(feature = "screen"))]
-        SourceKind::Screen => {
-            drop(frames);
-            Err("this build has no screen capture; rebuild with --features screen".to_owned())
-        }
-    }
-}
-
 /// What starts the sound of `--audio`, on the clock of the video's frames.
 type StartAudio = Box<dyn FnOnce(CaptureClock) -> Result<AudioSource, String>>;
 
@@ -482,278 +378,60 @@ async fn main() -> ExitCode {
         }
     };
 
-    // Started first so a source that cannot run (a VA-API error, the wrong kernel, a cancelled
-    // portal dialog) stops the program before a room is created. No session listens yet, so
-    // the first receiver is dropped: sessions subscribe later.
-    let (frames_tx, _) = broadcast::channel(FRAME_CHANNEL_CAPACITY);
-    // A signal here abandons the start (the mode's menu and the portal's dialog may wait for the
-    // user indefinitely).
-    // Nothing is encoded yet; the process exits and the portal ends its session with the
-    // process's D-Bus connection.
-    let started = tokio::select! {
-        started = start_source(&options, frames_tx) => started,
-        name = stop.recv() => {
-            println!("stopping ({name}) before the source started");
-            return ExitCode::SUCCESS;
-        }
-    };
-    let (source, mut running) = match started {
-        Ok(started) => started,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    // Without sound if it cannot start: the video does not depend on it
-    let audio = start_audio.and_then(|start| {
-        start(source.clock())
-            .inspect_err(|e| eprintln!("audio: {e}: the video goes on, without sound"))
-            .ok()
-    });
-
+    let encoder = EncoderSlot::new();
+    let mut transmission = Transmission::new(encoder.clone());
     let code = tokio::select! {
-        code = serve(&server, &room_secret, &source, audio.as_ref(), sound.flatten(), &mut running) => code,
+        code = transmit(&mut transmission, &options, start_audio, sound.flatten(), &server, &room_secret) => code,
         name = stop.recv() => {
-            println!("stopping ({name})");
+            // Without a source: the mode's menu and the portal's dialog may wait for the user
+            // indefinitely
+            if transmission.has_source() {
+                println!("stopping ({name})");
+            } else {
+                println!("stopping ({name}) before the source started");
+            }
             ExitCode::SUCCESS
         }
     };
     // Every way out (a signal, the server closing, an error) stops the capture and closes the
     // portal session, so the compositor stops sharing. A second signal does not wait for it.
+    let stopped = async {
+        for problem in transmission.stop().await {
+            eprintln!("{problem}");
+        }
+        encoder.free().await;
+    };
     tokio::select! {
-        () = running.stop() => {}
+        () = stopped => {}
         name = stop.recv() => eprintln!("{name} again: exiting without waiting for the capture"),
     }
     code
 }
 
-/// Creates the room and serves viewers until the server closes or the screen capture ends on
-/// its own (an error exit). [`main`] stops it on SIGINT or SIGTERM.
-async fn serve(
+/// The one transmission of the command line, from its source to its end.
+async fn transmit(
+    transmission: &mut Transmission,
+    options: &Options,
+    start_audio: Option<StartAudio>,
+    sound: PanelSound,
     server: &ServerAddr,
     room_secret: &Secret,
-    source: &FrameSource,
-    audio: Option<&AudioSource>,
-    sound: PanelSound,
-    running: &mut Running,
 ) -> ExitCode {
-    let panel: SharedPanel = Arc::new(Mutex::new(Panel {
-        phase: Phase::Creating,
-        viewers: HashSet::new(),
-    }));
+    // Started first so a source that cannot run (a VA-API error, the wrong kernel, a cancelled
+    // portal dialog) stops the program before a room is created
+    if let Err(msg) = transmission.start(options, start_audio).await {
+        eprintln!("{msg}");
+        return ExitCode::FAILURE;
+    }
+    let panel = panel::creating();
     tokio::spawn(run_panel(Arc::clone(&panel), sound));
-
-    // https and wss share one TLS config (public roots only)
-    let tls = if server.tls {
-        match tls::client_config(&[]) {
-            Ok(config) => Some(config),
-            Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    } else {
-        None
-    };
-    let client = match http_client(tls.as_ref()) {
-        Ok(client) => client,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let room = match create_room(&client, &server.rooms_url(), room_secret).await {
-        Ok(room) => {
-            // The link holds the room id, the only key to the room: shown on the local panel,
-            // never written to the terminal or a log
-            println!("room created; the viewer link is on the local panel: {PANEL_URL}");
-            room
-        }
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let request = match build_ws_request(server, &room) {
-        Ok(req) => req,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let ws_stream = match connect_host(request, tls.as_ref()).await {
-        Ok(stream) => stream,
-        Err(e) => {
-            eprintln!("{}", signaling::connect_error(&e));
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let viewer_link = server.room_link(&room.room_id);
-    {
-        // .lock in
-        let mut guard = panel.lock().unwrap();
-
-        guard.phase = Phase::Live { viewer_link };
-    } // .lock out
-
-    let (mut split_sink, mut split_stream) = ws_stream.split();
-
-    let mut sessions: HashMap<ViewerId, Session> = HashMap::new();
-    // TURN servers from the latest iceServers message, for the next offer (empty: STUN only)
-    let mut turn_servers: Vec<common::IceServer> = Vec::new();
-    // The sessions' own ICE candidates (trickle). Read only here, at the top of the loop, so a
-    // viewer's offer (sent below, in the same pass that creates the session) always goes first.
-    let (ice_outbox, mut ice_inbox) = tokio::sync::mpsc::unbounded_channel();
-    // Sessions whose connection failed: closed here without waiting for ViewerLeft
-    let (failed_outbox, mut failed_inbox) = tokio::sync::mpsc::unbounded_channel();
-    let events = SessionEvents {
-        ice: ice_outbox,
-        failed: failed_outbox,
-    };
-    // The encoder's rate follows the viewers' links (sources that can change it)
-    let mut adaptation = source
-        .rate_setter()
-        .map(|setter| Adaptation::new(setter, source.pacer_factor()));
-    let mut rate_ticks = tokio::time::interval(ADAPTATION_INTERVAL);
-    rate_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut proactive_ticks = tokio::time::interval(proactive_idr::POLL_INTERVAL);
-    proactive_ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        if let Some(adaptation) = &mut adaptation {
-            adaptation.room(!sessions.is_empty(), source);
-        }
-        // A rate change the applier's 1 s interval holds back goes out when it ends, not at the
-        // next tick (see `RateApplier`)
-        let rate_due = adaptation.as_ref().and_then(Adaptation::due);
-        let message = tokio::select! {
-            message = split_stream.next() => message,
-            _ = rate_ticks.tick(), if adaptation.is_some() => {
-                if let Some(adaptation) = &mut adaptation {
-                    adaptation.tick(&sessions, source);
-                }
-                continue;
-            }
-            _ = proactive_ticks.tick(), if adaptation.is_some() && !sessions.is_empty() => {
-                if let Some(adaptation) = &mut adaptation {
-                    adaptation.poll_proactive(&sessions, source);
-                }
-                continue;
-            }
-            _ = tokio::time::sleep_until(rate_due.unwrap_or_else(tokio::time::Instant::now)),
-                if rate_due.is_some() => {
-                if let Some(adaptation) = &mut adaptation {
-                    adaptation.retry(source);
-                }
-                continue;
-            }
-            Some(viewer_id) = failed_inbox.recv() => {
-                if let Some(session) = sessions.remove(&viewer_id) {
-                    close_session(session).await;
-                    println!(
-                        "a viewer's connection failed: session closed; active sessions: {}",
-                        sessions.len()
-                    );
-                }
-                continue;
-            }
-            Some((viewer_id, signal)) = ice_inbox.recv() => {
-                // A viewer that left gets nothing more. Never printed: candidates carry IPs
-                if !sessions.contains_key(&viewer_id) {
-                    continue;
-                }
-                let reply = HostToServer::SignalToViewer { to: viewer_id, message: signal };
-                let Ok(json) = serde_json::to_string(&reply) else { continue };
-                if split_sink.send(Message::Text(json.into())).await.is_err() {
-                    break;
-                }
-                continue;
-            }
-            why = running.ended() => {
-                eprintln!("screen capture ended: {why}");
-                return ExitCode::FAILURE;
-            }
-        };
-        let Some(message) = message else { break };
-        let text = match message {
-            Ok(Message::Text(text)) => text,
-            Ok(Message::Close(frame)) => {
-                if let Some(frame) = frame {
-                    println!("the server closed the connection: {}", frame.reason);
-                }
-                break;
-            }
-            Ok(_) => continue,
-            Err(e) => {
-                eprintln!("WebSocket message error: {e}");
-                break;
-            }
-        };
-
-        let Ok(msg) = serde_json::from_str::<ServerToHost>(&text) else {
-            continue;
-        };
-
-        handle_viewer_signal(&msg, &mut sessions).await;
-        // Credentials for the next viewer's peer connection; never printed
-        if let ServerToHost::IceServers { servers } = &msg {
-            turn_servers = servers.clone();
-        }
-
-        let joined = match &msg {
-            ServerToHost::ViewerJoined { viewer_id } => Some(*viewer_id),
-            _ => None,
-        };
-
-        if let ServerToHost::ViewerLeft { viewer_id } = &msg {
-            if let Some(session) = sessions.remove(viewer_id) {
-                close_session(session).await;
-            }
-            println!("active sessions: {}", sessions.len());
-        }
-
-        {
-            //.lock in
-            let mut guard = panel.lock().unwrap();
-            apply_server_message(&mut guard, msg);
-        } //.lock out
-
-        if let Some(viewer_id) = joined {
-            if let Some(adaptation) = &mut adaptation {
-                adaptation.viewer_joining(source);
-            }
-            // Before the session subscribes, while the encoder may still be idle
-            source.viewer_joining();
-            let Some(offer_json) = start_session(
-                viewer_id,
-                &mut sessions,
-                source,
-                audio,
-                &turn_servers,
-                &events,
-            )
-            .await
-            else {
-                continue;
-            };
-            if split_sink
-                .send(Message::Text(offer_json.into()))
-                .await
-                .is_err()
-            {
-                break;
-            }
-            if let Some(session) = sessions.get(&viewer_id) {
-                handshake::mark(&session.handshake, handshake::Phase::OfferSent);
-            }
+    match transmission.serve(server, room_secret, &panel).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(msg) => {
+            eprintln!("{msg}");
+            ExitCode::FAILURE
         }
     }
-
-    ExitCode::SUCCESS
 }
 
 /// How often the rate controller takes a sample of each session and decides.
@@ -1130,80 +808,6 @@ impl Adaptation {
             );
         }
     }
-}
-
-/// Passes a viewer's answer or ICE candidate to that viewer's session.
-async fn handle_viewer_signal(msg: &ServerToHost, sessions: &mut HashMap<ViewerId, Session>) {
-    let ServerToHost::SignalFromViewer { from, message } = msg else {
-        return;
-    };
-    let Some(session) = sessions.get_mut(from) else {
-        return;
-    };
-
-    match message {
-        SignalMessage::Answer { sdp } => session.apply_answer(sdp).await,
-        SignalMessage::Ice {
-            candidate,
-            sdp_mid,
-            sdp_mline_index,
-            username_fragment,
-        } => {
-            let init = RTCIceCandidateInit {
-                candidate: candidate.clone(),
-                sdp_mid: sdp_mid.clone(),
-                sdp_mline_index: *sdp_mline_index,
-                username_fragment: username_fragment.clone(),
-                ..Default::default()
-            };
-            session.add_remote_candidate(init).await;
-        }
-        SignalMessage::Offer { .. } => {}
-    }
-}
-
-/// Closes a session taken out of the map (the viewer left, or its connection failed).
-async fn close_session(session: Session) {
-    // Before closing: the video task's next write fails, and that is its end
-    session
-        .closing
-        .store(true, std::sync::atomic::Ordering::Relaxed);
-    let _ = session.pc.close().await;
-}
-
-/// Creates a session for a new viewer and returns the offer message to send to it.
-async fn start_session(
-    viewer_id: ViewerId,
-    sessions: &mut HashMap<ViewerId, Session>,
-    source: &FrameSource,
-    audio: Option<&AudioSource>,
-    turn_servers: &[common::IceServer],
-    events: &SessionEvents,
-) -> Option<String> {
-    let offer = make_offer(
-        source.clone(),
-        audio.cloned(),
-        turn_servers,
-        viewer_id,
-        events.clone(),
-    );
-    let (sdp, session) = match offer.await {
-        Ok(pair) => pair,
-        // Not printed: WebRTC errors can quote the SDP
-        Err(_) => {
-            eprintln!("could not create the offer for a viewer");
-            return None;
-        }
-    };
-
-    sessions.insert(viewer_id, session);
-    println!("active sessions: {}", sessions.len());
-
-    let reply = HostToServer::SignalToViewer {
-        to: viewer_id,
-        message: SignalMessage::Offer { sdp },
-    };
-    serde_json::to_string(&reply).ok()
 }
 
 #[cfg(test)]
@@ -1766,8 +1370,8 @@ mod tests {
     #[cfg(not(feature = "vaapi"))]
     #[tokio::test]
     async fn test_vaapi_source_needs_the_feature() {
-        let (frames, _) = broadcast::channel(1);
-        let err = start_source(&options(SourceKind::VaapiTest), frames)
+        let err = Transmission::new(EncoderSlot::new())
+            .start(&options(SourceKind::VaapiTest), None)
             .await
             .err();
         assert!(err.is_some_and(|e| e.contains("--features vaapi")));
@@ -1776,8 +1380,8 @@ mod tests {
     #[cfg(not(feature = "screen"))]
     #[tokio::test]
     async fn test_screen_source_needs_the_feature() {
-        let (frames, _) = broadcast::channel(1);
-        let err = start_source(&options(SourceKind::Screen), frames)
+        let err = Transmission::new(EncoderSlot::new())
+            .start(&options(SourceKind::Screen), None)
             .await
             .err();
         assert!(err.is_some_and(|e| e.contains("--features screen")));

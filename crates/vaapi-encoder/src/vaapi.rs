@@ -660,12 +660,14 @@ impl Encoder {
 /// A message on `keyframe_requests` asks for an IDR, rate limited by
 /// `config.min_forced_idr_interval`. While `has_receivers` says nobody listens, nothing is
 /// produced or encoded; the first frame after that is an IDR (see [`FramePacer`]).
+/// Ends within a frame of `stop` saying so.
 /// Returns once the encoder is open, or with the error that prevented opening it.
 pub fn spawn_test_source(
     config: Config,
     start: Instant,
     keyframe_requests: mpsc::Receiver<IdrReason>,
     has_receivers: impl Fn() -> bool + Send + 'static,
+    stop: impl Fn() -> bool + Send + 'static,
     mut publish: impl FnMut(Nal, Duration) + Send + 'static,
 ) -> Result<thread::JoinHandle<()>, Error> {
     let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(), String>>(1);
@@ -695,6 +697,9 @@ pub fn spawn_test_source(
             // For one log line per IDR that serves requests
             let mut requests = IdrRequests::default();
             for index in 0u32.. {
+                if stop() {
+                    return;
+                }
                 // Requests from the sessions: subscribing, PLI/FIR, falling behind
                 while let Ok(reason) = keyframe_requests.try_recv() {
                     requests.record(reason, Instant::now());

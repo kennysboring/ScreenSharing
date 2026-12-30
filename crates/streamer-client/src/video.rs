@@ -1,3 +1,5 @@
+#[cfg(feature = "vaapi")]
+use crate::encoder_slot::{EncoderSlot, EncoderThread, Joiner};
 use crate::{
     pressure::{PressureSlot, QueuePressure},
     rtp::{RTP_HEADER_SIZE, RtpStamper},
@@ -128,6 +130,21 @@ struct SharedPacing {
     factor: f64,
 }
 
+/// Whether the whole transmission is stopping: what ends then ends because of that, and the
+/// sessions say nothing about viewers leaving.
+#[derive(Debug, Clone, Default)]
+pub struct Ending(Arc<std::sync::atomic::AtomicBool>);
+
+impl Ending {
+    pub fn begin(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn begun(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// How a source warms its idle encoder up for a viewer about to join (see
 /// [`FrameSource::viewer_joining`]).
 pub type WarmUp = Arc<dyn Fn() + Send + Sync>;
@@ -163,6 +180,7 @@ pub struct FrameSource {
     h264_level: u8,
     /// For the sender reports (see `sender_report`)
     clock: CaptureClock,
+    ending: Ending,
 }
 
 impl FrameSource {
@@ -197,7 +215,13 @@ impl FrameSource {
             skipped: Arc::default(),
             h264_level,
             clock: clock_since(std::time::Instant::now()),
+            ending: Ending::default(),
         }
+    }
+
+    /// Set once the whole transmission is stopping.
+    pub fn ending(&self) -> Ending {
+        self.ending.clone()
     }
 
     /// The clock of the frames' pts. Without it they count from the source's creation, as the
@@ -324,6 +348,17 @@ impl FrameSource {
     pub fn subscribe(&self) -> broadcast::Receiver<EncodedFrame> {
         self.frames.subscribe()
     }
+
+    /// A frame of one NAL that starts with `nal`, to whoever is subscribed.
+    #[cfg(test)]
+    pub fn send_for_test(&self, nal: u8, pts: Duration) {
+        let _ = self.frames.send(EncodedFrame {
+            data: Bytes::from(vec![nal, 0x88, 0x84]),
+            pts,
+            last_in_frame: nal == 0x65,
+            published: std::time::Instant::now(),
+        });
+    }
 }
 
 /// Forwards the browser's keyframe requests (PLI/FIR, see `keyframe`) from this session's track
@@ -377,15 +412,17 @@ const VAAPI_TEST_FPS: u32 = 30;
 
 /// Starts the VA-API encoder thread on synthetic 1080p frames: a periodic IDR every
 /// `gop_seconds`, at most one requested IDR per second, and `rate_control`. Fails if the
-/// encoder cannot be opened, including on a kernel that is not accepted.
+/// encoder cannot be opened, including on a kernel that is not accepted, or if another still runs
+/// (`slot`).
 #[cfg(feature = "vaapi")]
-pub fn start_vaapi_test_source(
+pub async fn start_vaapi_test_source(
+    slot: &EncoderSlot,
     frames: broadcast::Sender<EncodedFrame>,
     gop_seconds: u32,
     rate_control: vaapi_encoder::rate::RateControl,
     pacer_factor: f64,
     allow_unsafe_kernel: bool,
-) -> Result<FrameSource, String> {
+) -> Result<(FrameSource, EncoderThread), String> {
     check_encode_kernel(allow_unsafe_kernel)?;
     let gop_frames = gop_frames(gop_seconds, VAAPI_TEST_FPS)?;
     let (keyframe_tx, keyframe_rx) = std::sync::mpsc::channel();
@@ -408,13 +445,16 @@ pub fn start_vaapi_test_source(
     // wakes it with an IDR
     let watch = frames.clone();
     let has_receivers = move || watch.receiver_count() > 0;
-    // The thread runs for the life of the process; its handle is not needed
+    let joiner = Joiner::start(slot.take().await?)?;
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
     let start = std::time::Instant::now();
-    vaapi_encoder::vaapi::spawn_test_source(
+    let thread = vaapi_encoder::vaapi::spawn_test_source(
         config,
         start,
         keyframe_rx,
         has_receivers,
+        move || stopped.load(std::sync::atomic::Ordering::Relaxed),
         move |nal, pts| {
             // Fails only if the last session left after the encoder checked: nothing to do
             let _ = publish.send(EncodedFrame {
@@ -426,19 +466,32 @@ pub fn start_vaapi_test_source(
         },
     )
     .map_err(|e| format!("VA-API source: {e}"))?;
+    let joined = joiner.watch(thread);
+    let (ended_tx, ended) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = ended_tx.send(match joined.await {
+            Ok(Ok(())) => Ok(()),
+            _ => Err("the encoder thread panicked".to_owned()),
+        });
+    });
+    let ask_to_stop = move || stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let mut encoder = EncoderThread::new(ask_to_stop, ended, slot.clone());
+    // Without it the viewers just get no more frames
+    encoder.ends_all = false;
     // The same level the encoder writes in its SPS (4.0 for 1080p30)
     let level = vaapi_encoder::bitstream::level_for(width, height, VAAPI_TEST_FPS) as u8;
     let request: RequestKeyframe = Arc::new(move |reason| {
         // Fails only if the encoder thread is gone: nothing to ask then
         let _ = keyframe_tx.send(idr_reason(reason));
     });
-    Ok(FrameSource::with_requester(frames, Some(request), level)
+    let source = FrameSource::with_requester(frames, Some(request), level)
         .with_clock(clock_since(start))
         .with_pacing(
             rate_control.peak_bits_per_second(),
             VAAPI_TEST_FPS,
             pacer_factor,
-        ))
+        );
+    Ok((source, encoder))
 }
 
 /// The kernel check of the sources that encode on the VCE, before anything is opened: an
@@ -474,6 +527,7 @@ pub fn start_session_video(
     closing: Closing,
     link: crate::feedback::SharedLink,
 ) {
+    let ending = source.ending();
     tokio::spawn(async move {
         match connected_rx.recv().await {
             Some(()) => {
@@ -583,10 +637,13 @@ pub fn start_session_video(
                     write,
                 )
                 .await;
-                if let Some(line) = end_message("video", &result) {
+                if let Some(line) = end_message("video", &result)
+                    && !ending.begun()
+                {
                     println!("{line}");
                 }
             }
+            None if ending.begun() => {}
             None => println!("Connection closed before it was established"),
         }
     });
@@ -832,8 +889,11 @@ pub fn nal_type(data: &[u8]) -> Option<u8> {
 }
 
 /// Sends the test video to `tx` in the background, starting over each time the file ends.
-/// Stops if the file cannot be read or has no frames.
-pub fn start_test_source(tx: broadcast::Sender<EncodedFrame>, path: String) {
+/// Stops if the file cannot be read or has no frames, or when the task is aborted.
+pub fn start_test_source(
+    tx: broadcast::Sender<EncodedFrame>,
+    path: String,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         // One ticker and one frame count for every pass, so the pace and the pts carry on
         // across the restart
@@ -853,7 +913,7 @@ pub fn start_test_source(tx: broadcast::Sender<EncodedFrame>, path: String) {
                 }
             }
         }
-    });
+    })
 }
 
 /// `frames` counts the pictures sent so far; picture n gets pts n x 33 ms, and the SPS/PPS before

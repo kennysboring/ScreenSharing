@@ -5,7 +5,7 @@
 //! time a resend came, the sound would have played. Nor does it count in what the rate controller
 //! follows, which is the video alone (see `feedback`).
 
-use crate::video::{CaptureClock, Closing, SinkError, end_message, write_error};
+use crate::video::{CaptureClock, Closing, Ending, SinkError, end_message, write_error};
 use bytes::Bytes;
 use rtc::rtp::{Header, Packet};
 use std::{
@@ -148,6 +148,7 @@ pub fn start_session_audio(
     mut connected_rx: Receiver<()>,
     source: AudioSource,
     closing: Closing,
+    ending: Ending,
 ) {
     tokio::spawn(async move {
         // However long it takes, as the video's
@@ -170,7 +171,9 @@ pub fn start_session_audio(
                 Err(broadcast::error::RecvError::Closed) => break Ok(()),
             }
         };
-        if let Some(line) = end_message("audio", &result) {
+        if let Some(line) = end_message("audio", &result)
+            && !ending.begun()
+        {
             println!("{line}");
         }
     });
