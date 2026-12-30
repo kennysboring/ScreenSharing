@@ -60,8 +60,11 @@ pub async fn start_screen_source(
     }
     // Before the dialog too: nothing is asked for in vain
     let permit = slot.take().await?;
-    let mut portal = portal::open(&store)
+    let (opening, opened) = portal::start_opening(store);
+    held.portal = Some(opening);
+    let mut portal = opened
         .await
+        .map_err(|_| "portal: the task that opens it broke")?
         .map_err(|e| format!("portal: {e}"))?;
     let fd = portal
         .fd

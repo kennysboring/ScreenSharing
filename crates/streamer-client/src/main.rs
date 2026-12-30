@@ -24,7 +24,7 @@ mod video;
 // The pure parts are the library's (see lib.rs)
 use streamer_client::{proactive_idr, rate_adapt, send_pacer};
 
-use audio::AudioSource;
+use audio::{AudioSource, SoundThreads};
 use common::ViewerId;
 use common::secret::Secret;
 use common::stop::StopSignals;
@@ -299,7 +299,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
 }
 
 /// What starts the sound of `--audio`, on the clock of the video's frames.
-type StartAudio = Box<dyn FnOnce(CaptureClock) -> Result<AudioSource, String>>;
+type StartAudio = Box<dyn FnOnce(CaptureClock) -> Result<(AudioSource, SoundThreads), String>>;
 
 /// Checks what `--audio` asks for before anything starts, the portal's dialog above all: an error
 /// here is the command line's, or this build's. With it, what the panel switches.

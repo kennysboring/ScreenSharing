@@ -11,6 +11,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
 /// How long an encoder's thread may take to end.
 pub const STOP_LIMIT: Duration = Duration::from_secs(5);
+/// And what comes after it: closing the portal's session, which has limits of its own.
+const AFTER_LIMIT: Duration = Duration::from_secs(3);
 
 const BUSY: &str = "the encoder of the last transmission did not stop: no other starts beside it. \
                     Close the program and open it again; if that does not help, restart the PC";
@@ -35,6 +37,7 @@ impl EncoderSlot {
         }
     }
 
+    #[cfg(test)]
     pub fn is_free(&self) -> bool {
         self.0.available_permits() > 0
     }
@@ -120,23 +123,25 @@ impl EncoderThread {
         outcome
     }
 
-    /// Stops it and waits for its end, for [`STOP_LIMIT`] at most. One that had already ended on
+    /// Stops it and waits for its end: [`STOP_LIMIT`] at most for the encoder, then
+    /// [`AFTER_LIMIT`] for the rest. One that had already ended on
     /// its own is no error: that was told when it happened.
     pub async fn stop(&mut self) -> Result<(), String> {
         if self.outcome.is_some() {
             return Ok(());
         }
         (self.ask_to_stop)();
-        match tokio::time::timeout(STOP_LIMIT, self.ended()).await {
-            // An encoder that failed while it stopped is over all the same
-            Ok(_) => Ok(()),
-            Err(_) if self.slot.is_free() => {
-                Err("the capture's session with the system did not close in time".to_owned())
-            }
-            Err(_) => Err(format!(
+        let slot = self.slot.clone();
+        if tokio::time::timeout(STOP_LIMIT, slot.free()).await.is_err() {
+            return Err(format!(
                 "the encoder did not stop within {} s",
                 STOP_LIMIT.as_secs()
-            )),
+            ));
+        }
+        // How it ended does not matter: it is over
+        match tokio::time::timeout(AFTER_LIMIT, self.ended()).await {
+            Ok(_) => Ok(()),
+            Err(_) => Err("the screen's session did not close in time".to_owned()),
         }
     }
 }

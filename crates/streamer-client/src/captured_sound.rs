@@ -5,7 +5,7 @@
 //! The video never depends on it: whatever fails here is told, and the sound goes silent.
 
 use crate::{
-    audio::{self, AudioSource, CHANNEL_CAPACITY},
+    audio::{self, AudioSource, CHANNEL_CAPACITY, SoundThreads},
     panel::{PANEL_URL, ProgramView, Sound, SoundView, Switch, SwitchError},
     sound_choices::Store,
     video::CaptureClock,
@@ -21,7 +21,7 @@ use std::{
     collections::BTreeSet,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
-        atomic::AtomicBool,
+        atomic::Ordering,
         mpsc::{self, RecvTimeoutError},
     },
     time::Duration,
@@ -30,9 +30,6 @@ use tokio::sync::broadcast;
 
 /// Silence is sent too, so the encoder is asked for packets with or without news.
 const POLL: Duration = Duration::from_millis(10);
-/// Never set: the capture lasts as long as the process, and PipeWire removes its node and links
-/// with it.
-static STOP: AtomicBool = AtomicBool::new(false);
 
 const ON_MICROPHONE: &str = "it uses the microphone: if it has a voice chat, the voices of the \
                              others in it go into the stream too";
@@ -98,6 +95,13 @@ impl Control {
 
     fn fail(&self, reason: &str) {
         lock(&self.now).failure = Some(reason.to_owned());
+    }
+
+    /// The capture was stopped: nothing is known of the programs any more, and nothing is wrong.
+    fn stopped(&self) {
+        let mut now = lock(&self.now);
+        now.programs.clear();
+        now.failure = None;
     }
 
     fn see(&self, event: &Event) {
@@ -204,12 +208,18 @@ fn silent(programs: &BTreeSet<Program>) -> Option<String> {
     })
 }
 
-/// Starts capturing, for the life of the process. `clock` must be CLOCK_MONOTONIC, the blocks'.
-pub fn start(control: &Arc<Control>, clock: CaptureClock) -> Result<AudioSource, String> {
+/// Starts capturing, until the threads are stopped. `clock` must be CLOCK_MONOTONIC, the blocks'.
+pub fn start(
+    control: &Arc<Control>,
+    clock: CaptureClock,
+) -> Result<(AudioSource, SoundThreads), String> {
     try_start(control, clock).inspect_err(|e| control.fail(e))
 }
 
-fn try_start(control: &Arc<Control>, clock: CaptureClock) -> Result<AudioSource, String> {
+fn try_start(
+    control: &Arc<Control>,
+    clock: CaptureClock,
+) -> Result<(AudioSource, SoundThreads), String> {
     let (packets, _) = broadcast::channel(CHANNEL_CAPACITY);
     let source = AudioSource::new(packets.clone(), Arc::clone(&clock));
     let mut encoder = Encoder::new(clock()).map_err(|e| format!("Opus encoder: {e}"))?;
@@ -219,12 +229,20 @@ fn try_start(control: &Arc<Control>, clock: CaptureClock) -> Result<AudioSource,
     };
     let control = Arc::clone(control);
     let (sender, events) = mpsc::channel();
+    let mut threads = SoundThreads::default();
+    let stop = threads.stop_flag();
     // Not on PipeWire's thread: the encoding, nor a terminal that takes its time
     let encode = move || {
         let mut terminal = Terminal::default();
         let mut gone = false;
         loop {
-            match events.recv_timeout(POLL) {
+            let event = events.recv_timeout(POLL);
+            // After the wait: the capture that was stopped may be gone already
+            if stop.load(Ordering::Relaxed) {
+                control.stopped();
+                return;
+            }
+            match event {
                 Ok(Event::Block(block)) => encoder.push(&block, clock()),
                 Ok(event) => {
                     control.see(&event);
@@ -247,18 +265,18 @@ fn try_start(control: &Arc<Control>, clock: CaptureClock) -> Result<AudioSource,
             }
         }
     };
-    let thread = |name: &str| std::thread::Builder::new().name(name.to_owned());
-    thread("sound-encoder")
-        .spawn(encode)
+    threads
+        .spawn("sound-encoder", encode)
         .map_err(|e| format!("encoder thread: {e}"))?;
-    thread("sound-capture")
-        .spawn(move || {
-            capture::run(&options, &STOP, move |event| {
+    let stop = threads.stop_flag();
+    threads
+        .spawn("sound-capture", move || {
+            capture::run(&options, &stop, move |event| {
                 let _ = sender.send(event);
             });
         })
         .map_err(|e| format!("capture thread: {e}"))?;
-    Ok(source)
+    Ok((source, threads))
 }
 
 /// What the terminal was told, not to say it again: a PipeWire that is gone is tried every second.
@@ -553,7 +571,7 @@ mod tests {
             .unwrap();
         let clock: CaptureClock = Arc::new(screen_capture::thread::monotonic_now);
         let control = Control::new(Choices::default(), Err("a test".to_owned()));
-        let source = start(&control, Arc::clone(&clock)).unwrap();
+        let (source, _threads) = start(&control, Arc::clone(&clock)).unwrap();
         let mut packets = source.subscribe();
         let mut out = Vec::new();
         let end = clock() + Duration::from_secs(seconds);
@@ -566,5 +584,64 @@ mod tests {
             out.extend_from_slice(&packet.data);
         }
         std::fs::write(std::env::var("SOUND_TEST_OUT").unwrap(), out).unwrap();
+    }
+
+    /// Starts and stops 20 times while a program named "mpv" plays: each time its sound comes, and
+    /// nothing is left after. As above, against a container's PipeWire.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "captures: only in a container"]
+    async fn test_20_captures_leave_nothing_in_a_container() {
+        assert!(std::path::Path::new("/.dockerenv").exists(), "no container");
+        let open = || {
+            let count = |dir| std::fs::read_dir(dir).unwrap().count();
+            (count("/proc/self/task"), count("/proc/self/fd"))
+        };
+        let memory = || {
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let line = status.lines().find(|l| l.starts_with("VmRSS:")).unwrap();
+            line.split_whitespace().nth(1).unwrap().to_owned()
+        };
+        // The capture's node, as the rest of the PC sees it
+        let node = || {
+            let dump = std::process::Command::new("pw-dump").output();
+            String::from_utf8(dump.unwrap().stdout)
+                .unwrap()
+                .contains("\"screensharing-audio\"")
+        };
+        let clock: CaptureClock = Arc::new(screen_capture::thread::monotonic_now);
+        // One for all, as the panel's
+        let control = Control::new(Choices::default(), Err("a test".to_owned()));
+        let mut before = None;
+        for cycle in 0..25 {
+            if cycle == 5 {
+                before = Some((open(), memory()));
+            }
+            let (source, threads) = start(&control, Arc::clone(&clock)).unwrap();
+            let mut packets = source.subscribe();
+            // Silence is a few bytes, but for the encoder's first packets
+            let heard = async {
+                let mut loud = 0;
+                while loud < 10 {
+                    let packet = packets.recv().await.unwrap();
+                    let captured = control.view().programs.iter().any(|p| p.captured);
+                    let is_loud = captured && packet.data.len() >= 40;
+                    loud = if is_loud { loud + 1 } else { 0 };
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), heard)
+                .await
+                .expect("the program's sound");
+            assert!(node(), "{cycle}: the node is there");
+            let start = std::time::Instant::now();
+            assert_eq!(threads.stop().await, Ok(()));
+            assert!(start.elapsed() < Duration::from_secs(1), "{cycle}");
+            assert!(!node(), "{cycle}: the node is gone");
+            assert!(control.view().programs.is_empty());
+            assert!(control.view().failure.is_none());
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (before, after) = (before.unwrap(), (open(), memory()));
+        println!("usage before {before:?}, after {after:?} (threads, files), kB");
+        assert_eq!(before.0, after.0);
     }
 }

@@ -7,7 +7,7 @@
 
 use crate::{
     ADAPTATION_INTERVAL, Adaptation, FRAME_CHANNEL_CAPACITY, Options, SourceKind, StartAudio,
-    audio::AudioSource,
+    audio::{AudioSource, SoundThreads},
     encoder_slot::{EncoderSlot, EncoderThread},
     handshake,
     panel::{PANEL_URL, Phase, SharedPanel, apply_server_message},
@@ -29,7 +29,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, tungstenite::Message};
 use webrtc::peer_connection::RTCIceCandidateInit;
 
 /// How long each part but the encoder may take to end (see `encoder_slot::STOP_LIMIT`).
-const PART_LIMIT: Duration = Duration::from_secs(3);
+pub const PART_LIMIT: Duration = Duration::from_secs(3);
 
 /// A session with its offer.
 type Offered = (String, Session);
@@ -39,8 +39,12 @@ type Offered = (String, Session);
 pub struct Held {
     /// The test file's task
     file: Option<JoinHandle<()>>,
+    /// The portal's session until the capture has it
+    #[cfg(feature = "screen")]
+    pub portal: Option<screen_capture::portal::Opening>,
     /// The encoder, with the capture that feeds it
     pub encoder: Option<EncoderThread>,
+    sound: Option<SoundThreads>,
     sessions: HashMap<ViewerId, Session>,
     /// A session being created or closed: a task of its own, so that it is not lost halfway
     changing: JoinSet<Option<Offered>>,
@@ -82,11 +86,15 @@ impl Transmission {
         let (frames, _) = broadcast::channel(FRAME_CHANNEL_CAPACITY);
         let source = start_source(options, frames, &self.slot, &mut self.held).await?;
         // Without sound if it cannot start: the video does not depend on it
-        self.audio = start_audio.and_then(|start| {
-            start(source.clock())
-                .inspect_err(|e| eprintln!("audio: {e}: the video goes on, without sound"))
-                .ok()
-        });
+        if let Some(start) = start_audio {
+            match start(source.clock()) {
+                Ok((audio, threads)) => {
+                    self.audio = Some(audio);
+                    self.held.sound = Some(threads);
+                }
+                Err(e) => eprintln!("audio: {e}: the video goes on, without sound"),
+            }
+        }
         self.source = Some(source);
         Ok(())
     }
@@ -100,7 +108,10 @@ impl Transmission {
         self.audio = None;
         let Held {
             file,
+            #[cfg(feature = "screen")]
+            portal,
             encoder,
+            sound,
             sessions,
             changing,
             server,
@@ -115,6 +126,13 @@ impl Transmission {
             part(&mut parts, "the test file", async move {
                 let _ = file.await;
             });
+        }
+        #[cfg(feature = "screen")]
+        if let Some(portal) = portal {
+            part(&mut parts, "the screen's session", portal.stop());
+        }
+        if let Some(sound) = sound {
+            parts.spawn(sound.stop());
         }
         for session in sessions.into_values() {
             part(&mut parts, "a viewer's connection", session.close());

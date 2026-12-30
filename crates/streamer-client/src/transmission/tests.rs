@@ -396,6 +396,14 @@ async fn test_an_end_that_panics_is_told_and_the_rest_ends() {
     assert!(ended.await.is_ok());
 }
 
+/// The test tone, in a build that has it.
+fn sound() -> Option<StartAudio> {
+    #[cfg(feature = "audio")]
+    return Some(Box::new(crate::audio::start_test_tone));
+    #[cfg(not(feature = "audio"))]
+    None
+}
+
 /// What this process has open.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Usage {
@@ -485,13 +493,18 @@ async fn cycles_with_the_test_file() {
             before = Some(Usage::settled().await);
         }
         server.seen.video.store(0, Ordering::Relaxed);
+        server.seen.audio.store(0, Ordering::Relaxed);
         let mut transmission = transmission(&slot);
-        transmission.start(&options, None).await.unwrap();
+        transmission.start(&options, sound()).await.unwrap();
         transmission.held.encoder = Some(fake_encoder(&slot, false).await.unwrap().0);
         let feeding = feed_keyframes(&transmission);
         serve_until(&mut transmission, &server, Duration::from_millis(100)).await;
         feeding.abort();
         let _ = feeding.await;
+        if cfg!(feature = "audio") {
+            let packets = || server.seen.audio.load(Ordering::Relaxed);
+            wait_until("the sound", Duration::from_secs(5), || packets() > 0).await;
+        }
         assert_eq!(transmission.stop().await, Vec::<String>::new(), "{cycle}");
         if cycle % 10 == 0 {
             println!("usage {cycle}: {} kB", Usage::now().memory_kb);

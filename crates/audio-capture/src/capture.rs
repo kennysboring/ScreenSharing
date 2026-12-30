@@ -31,7 +31,10 @@ use std::{
     cell::RefCell,
     collections::{BTreeSet, HashMap, HashSet, VecDeque},
     rc::{Rc, Weak},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -82,7 +85,7 @@ fn monotonic_now() -> Duration {
 
 /// Captures until `stop`, connecting again whenever PipeWire goes away. `on_event` runs on this
 /// thread, between audio blocks: it must be quick.
-pub fn run(options: &Options, stop: &'static AtomicBool, on_event: impl FnMut(Event) + 'static) {
+pub fn run(options: &Options, stop: &Arc<AtomicBool>, on_event: impl FnMut(Event) + 'static) {
     pw::init();
     let on_event: OnEvent = Rc::new(RefCell::new(on_event));
     while !stop.load(Ordering::Relaxed) {
@@ -331,7 +334,7 @@ impl State {
 /// One connection, from start to end: why it ended.
 fn session(
     options: &Options,
-    stop: &'static AtomicBool,
+    stop: &Arc<AtomicBool>,
     on_event: &OnEvent,
 ) -> Result<String, pw::Error> {
     let mainloop = MainLoopRc::new(None)?;
@@ -420,6 +423,7 @@ fn session(
         let state = Rc::downgrade(&state);
         let mainloop = mainloop.downgrade();
         let ended = Rc::clone(&ended);
+        let stop = Arc::clone(stop);
         move |_| {
             if stop.load(Ordering::Relaxed)
                 && let Some(mainloop) = mainloop.upgrade()

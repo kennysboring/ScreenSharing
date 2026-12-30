@@ -26,6 +26,7 @@ use std::{
     path::{Path, PathBuf},
     process::ExitCode,
     sync::{
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -34,8 +35,6 @@ use std::{
 
 const DEFAULT_SECONDS: u64 = 10;
 const MAX_SECONDS: u64 = 60;
-
-static STOP: AtomicBool = AtomicBool::new(false);
 
 struct Args {
     out: Option<PathBuf>,
@@ -215,8 +214,10 @@ fn probe() -> Result<(), String> {
         list_only: args.out.is_none(),
     };
     let (sender, events) = mpsc::channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
     let capture = std::thread::spawn(move || {
-        run(&options, &STOP, move |event| {
+        run(&options, &stopped, move |event| {
             let _ = sender.send(event);
         });
     });
@@ -262,7 +263,7 @@ fn probe() -> Result<(), String> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
     }
-    STOP.store(true, Ordering::Relaxed);
+    stop.store(true, Ordering::Relaxed);
     capture.join().map_err(|_| "the capture thread panicked")?;
 
     let Some(out) = args.out else { return Ok(()) };

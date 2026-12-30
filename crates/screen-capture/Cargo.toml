@@ -10,6 +10,7 @@ edition = "2024"
 capture = [
     "dep:ashpd",
     "dep:futures-util",
+    "dep:tokio",
     "dep:pipewire",
     "dep:vaapi-encoder",
     "vaapi-encoder/vaapi",
@@ -26,11 +27,14 @@ ashpd = { version = "0.14", default-features = false, features = ["tokio", "scre
 # to negotiate DMA-BUF modifiers (the system PipeWire is 1.6), as in spikes/capture
 pipewire = { version = "0.10", features = ["v1_2_0"], optional = true }
 futures-util = { workspace = true, optional = true }
+# The time limits and the task of the portal session
+tokio = { workspace = true, optional = true }
 # DMA-BUF import and the VPP (RGB to NV12)
 vaapi-encoder = { path = "../vaapi-encoder", optional = true }
 
 [dev-dependencies]
-tokio = { workspace = true }
+# Virtual time for the tests of the portal's limits
+tokio = { workspace = true, features = ["test-util"] }
 
 # Capture probe (3b): portal + PipeWire + import + VPP, no encode
 [[example]]

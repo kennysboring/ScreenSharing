@@ -5,11 +5,15 @@
 //! time a resend came, the sound would have played. Nor does it count in what the rate controller
 //! follows, which is the video alone (see `feedback`).
 
+use crate::transmission::PART_LIMIT;
 use crate::video::{CaptureClock, Closing, Ending, SinkError, end_message, write_error};
 use bytes::Bytes;
 use rtc::rtp::{Header, Packet};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{broadcast, mpsc::Receiver};
@@ -62,6 +66,56 @@ impl AudioSource {
 
     pub fn subscribe(&self) -> broadcast::Receiver<AudioPacket> {
         self.packets.subscribe()
+    }
+}
+
+/// The threads of a transmission's sound. Dropped, they end a moment later, unwatched.
+#[derive(Default)]
+pub struct SoundThreads {
+    stop: Arc<AtomicBool>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl SoundThreads {
+    /// What the threads look at, often: set, they end.
+    #[cfg_attr(not(feature = "audio"), allow(dead_code))]
+    pub fn stop_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.stop)
+    }
+
+    #[cfg_attr(not(feature = "audio"), allow(dead_code))]
+    pub fn spawn(
+        &mut self,
+        name: &str,
+        run: impl FnOnce() + Send + 'static,
+    ) -> std::io::Result<()> {
+        let thread = std::thread::Builder::new().name(name.to_owned());
+        self.threads.push(thread.spawn(run)?);
+        Ok(())
+    }
+
+    /// Ends them all, within [`PART_LIMIT`].
+    pub async fn stop(mut self) -> Result<(), String> {
+        self.stop.store(true, Ordering::Relaxed);
+        let ended = async {
+            while !self.threads.iter().all(|thread| thread.is_finished()) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        if tokio::time::timeout(PART_LIMIT, ended).await.is_err() {
+            return Err("the sound's capture did not stop in time".to_owned());
+        }
+        for thread in std::mem::take(&mut self.threads) {
+            // Finished: this does not wait. A panic was printed as it happened
+            let _ = thread.join();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SoundThreads {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -222,10 +276,10 @@ fn tone(first: u64, count: u64) -> Vec<f32> {
         .collect()
 }
 
-/// Starts a thread that encodes a test tone, a different one in each channel, by `clock`, for the
-/// life of the process. Nothing of this PC's sound is captured, and nothing plays on it.
+/// Starts a thread that encodes a test tone, a different one in each channel, by `clock`. Nothing
+/// of this PC's sound is captured, and nothing plays on it.
 #[cfg(feature = "audio")]
-pub fn start_test_tone(clock: CaptureClock) -> Result<AudioSource, String> {
+pub fn start_test_tone(clock: CaptureClock) -> Result<(AudioSource, SoundThreads), String> {
     use audio_capture::{encoder::Encoder, hold::Block};
     let (packets, _) = broadcast::channel(CHANNEL_CAPACITY);
     let source = AudioSource::new(packets.clone(), Arc::clone(&clock));
@@ -233,9 +287,11 @@ pub fn start_test_tone(clock: CaptureClock) -> Result<AudioSource, String> {
     let mut encoder = Encoder::new(start).map_err(|e| format!("Opus encoder: {e}"))?;
     let samples_in = |time: Duration| (time.as_nanos() * 48_000 / 1_000_000_000) as u64;
     let time_of = |samples: u64| Duration::from_nanos(samples * 1_000_000_000 / 48_000);
+    let mut threads = SoundThreads::default();
+    let stop = threads.stop_flag();
     let run = move || {
         let mut done = 0;
-        loop {
+        while !stop.load(Ordering::Relaxed) {
             std::thread::sleep(Duration::from_millis(10));
             let now = clock();
             let count = samples_in(now.saturating_sub(start)).saturating_sub(done);
@@ -251,11 +307,10 @@ pub fn start_test_tone(clock: CaptureClock) -> Result<AudioSource, String> {
             }
         }
     };
-    std::thread::Builder::new()
-        .name("test-tone".to_owned())
-        .spawn(run)
+    threads
+        .spawn("test-tone", run)
         .map_err(|e| format!("test tone thread: {e}"))?;
-    Ok(source)
+    Ok((source, threads))
 }
 
 #[cfg(test)]
@@ -330,11 +385,53 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn test_the_threads_end_when_told_or_dropped_and_one_that_hangs_is_told() {
+        let running = |threads: &mut SoundThreads| {
+            let (stop, alive) = (threads.stop_flag(), Arc::new(()));
+            let here = Arc::downgrade(&alive);
+            let run = move || {
+                let _alive = alive;
+                while !stop.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            };
+            threads.spawn("test", run).unwrap();
+            here
+        };
+        let mut threads = SoundThreads::default();
+        let first = running(&mut threads);
+        // One that broke does not keep the other
+        threads
+            .spawn("test", || panic!("expected in this test"))
+            .unwrap();
+        assert_eq!(threads.stop().await, Ok(()));
+        assert_eq!(first.strong_count(), 0);
+
+        let mut dropped = SoundThreads::default();
+        let second = running(&mut dropped);
+        drop(dropped);
+        while second.strong_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+
+        let mut hangs = SoundThreads::default();
+        let (_release, released) = std::sync::mpsc::channel::<()>();
+        hangs
+            .spawn("test", move || {
+                let _ = released.recv();
+            })
+            .unwrap();
+        tokio::time::pause();
+        let problem = hangs.stop().await.unwrap_err();
+        assert!(problem.contains("did not stop in time"), "{problem}");
+    }
+
     #[cfg(feature = "audio")]
     #[tokio::test]
     async fn test_the_tone_comes_as_a_packet_every_20_ms_soon_after_its_time() {
         let clock = crate::video::clock_since(std::time::Instant::now());
-        let source = start_test_tone(Arc::clone(&clock)).expect("tone");
+        let (source, _threads) = start_test_tone(Arc::clone(&clock)).expect("tone");
         let mut packets = source.subscribe();
         let mut last: Option<AudioPacket> = None;
         for _ in 0..50 {

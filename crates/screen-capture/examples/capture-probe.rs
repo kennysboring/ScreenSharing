@@ -681,7 +681,7 @@ async fn run() -> Result<(), String> {
         None => None,
     };
 
-    let mut portal = portal::open(&store)
+    let mut portal = portal::open(&store, std::future::pending::<()>())
         .await
         .map_err(|e| format!("portal: {e}"))?;
     eprintln!("portal: node {}, size {:?}", portal.node_id, portal.size);
