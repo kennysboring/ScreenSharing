@@ -57,7 +57,7 @@ test('relay keeps every TURN URL, relay-tls only turns:, both with the relay pol
 });
 
 test('with no TURN server the option allows, an error and no configuration', () => {
-  assert.match(peerConfig([STUN], 'any').error, /no TURN server/);
-  assert.match(peerConfig([STUN, turn(UDP)], 'tls').error, /no TURN over TLS/);
+  assert.match(peerConfig([STUN], 'any').error, /não oferece TURN/);
+  assert.match(peerConfig([STUN, turn(UDP)], 'tls').error, /não oferece TURN por TLS/);
   assert.equal(peerConfig([STUN], 'any').config, undefined);
 });

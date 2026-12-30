@@ -19,8 +19,8 @@ use axum::{
     response::Response,
 };
 use common::{
-    CLOSE_HOST_UNAVAILABLE, CLOSE_ROOM_EXPIRED, CLOSE_SERVER_SHUTTING_DOWN, IceServer,
-    ServerToHost, ServerToViewer, SignalMessage, ViewerId, ViewerToServer,
+    CLOSE_HOST_UNAVAILABLE, CLOSE_ROOM_CLOSED, CLOSE_ROOM_EXPIRED, CLOSE_SERVER_SHUTTING_DOWN,
+    IceServer, ServerToHost, ServerToViewer, SignalMessage, ViewerId, ViewerToServer,
 };
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc::{Receiver, channel, error::TrySendError};
@@ -105,10 +105,19 @@ pub async fn ws_viewer(
     let admission = {
         // .lock in
         let mut guard = state.lock().unwrap();
-        let room = guard.0.get_mut(&room_id).ok_or(StatusCode::NOT_FOUND)?;
-        admit_viewer(room, ice_servers)
+        guard
+            .0
+            .get_mut(&room_id)
+            .map(|room| admit_viewer(room, ice_servers))
     }; // .lock out
 
+    let Some(admission) = admission else {
+        // Upgraded only to say so: a page is not told the status of a refused WebSocket, and could
+        // not tell this from a server that does not answer
+        return Ok(ws.on_upgrade(|mut socket| async move {
+            let _ = socket.send(close_message(CLOSE_ROOM_CLOSED)).await;
+        }));
+    };
     match admission {
         Admission::Admitted(receiver, id) => {
             let stopping = shutdown.listener();
@@ -155,6 +164,10 @@ async fn web_socket_upgrade_viewer(
                 match ws_receiver {
                     Some(ServerToViewer::RoomExpired) => {
                         let _ = sink.send(close_message(CLOSE_ROOM_EXPIRED)).await;
+                        break;
+                    }
+                    Some(ServerToViewer::RoomClosed) => {
+                        let _ = sink.send(close_message(CLOSE_ROOM_CLOSED)).await;
                         break;
                     }
                     Some(msg) => {
@@ -370,6 +383,18 @@ mod tests {
         tokio::sync::mpsc::Receiver<ServerToHost>,
         axum_server::Handle<std::net::SocketAddr>,
     ) {
+        let (addr, limit, host_rx, handle, _) = served_room().await;
+        (addr, limit, host_rx, handle)
+    }
+
+    /// The same, with the rooms.
+    async fn served_room() -> (
+        std::net::SocketAddr,
+        crate::limits::IpLimit,
+        tokio::sync::mpsc::Receiver<ServerToHost>,
+        axum_server::Handle<std::net::SocketAddr>,
+        SharedState,
+    ) {
         use axum::{Router, routing::get};
         let (host_tx, host_rx) = channel(CAPACITY_CHANNEL);
         let state: SharedState = std::sync::Arc::new(std::sync::Mutex::new(
@@ -389,7 +414,7 @@ mod tests {
                 ping_every: std::time::Duration::from_millis(100),
                 pong_within: std::time::Duration::from_millis(300),
             }))
-            .with_state(state);
+            .with_state(std::sync::Arc::clone(&state));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("addr");
@@ -403,7 +428,7 @@ mod tests {
         .expect("server")
         .handle(handle.clone());
         tokio::spawn(server.serve(app.into_make_service()));
-        (addr, limit, host_rx, handle)
+        (addr, limit, host_rx, handle, state)
     }
 
     /// A viewer's WebSocket to room "r", as the page opens it (same Origin).
@@ -440,6 +465,45 @@ mod tests {
         .await
         .ok()
         .flatten()
+    }
+
+    /// How the server closes a viewer's WebSocket.
+    async fn closed_with(
+        socket: &mut tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+    ) -> u16 {
+        use tokio_tungstenite::tungstenite::Message;
+        let end = async {
+            loop {
+                match socket.next().await {
+                    Some(Ok(Message::Close(Some(frame)))) => return u16::from(frame.code),
+                    Some(Ok(_)) => {}
+                    other => panic!("no close frame: {other:?}"),
+                }
+            }
+        };
+        let limit = std::time::Duration::from_secs(2);
+        tokio::time::timeout(limit, end).await.expect("closed")
+    }
+
+    #[tokio::test]
+    async fn test_viewers_of_a_closed_room_are_told_and_so_is_who_comes_later() {
+        let (addr, limit, _host_rx, handle, state) = served_room().await;
+        let (mut one, mut two) = (viewer_socket(addr).await, viewer_socket(addr).await);
+        crate::rooms::close_room(&mut state.lock().unwrap().0, "r");
+        for socket in [&mut one, &mut two] {
+            assert_eq!(closed_with(socket).await, CLOSE_ROOM_CLOSED.0);
+        }
+        let mut late = viewer_socket(addr).await;
+        assert_eq!(closed_with(&mut late).await, CLOSE_ROOM_CLOSED.0);
+        // Nobody's place on the server is held
+        let until = Instant::now() + std::time::Duration::from_secs(2);
+        while limit.open(addr.ip()) != 0 {
+            assert!(Instant::now() < until, "a place not freed");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        handle.shutdown();
     }
 
     #[tokio::test]

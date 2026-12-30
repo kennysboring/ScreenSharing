@@ -260,8 +260,8 @@ test('#stats,relay forces the relay and samples; #relay-tls uses only turns:', a
 test('a relay option the server cannot serve: a clear error, no connection, no retry', async () => {
   const udpOnly = { ...TURN, urls: [TURN.urls[0]] };
   for (const [hash, servers, want] of [
-    ['#relay', null, 'relay: this server offers no TURN server'],
-    ['#relay-tls', [udpOnly], 'relay-tls: this server offers no TURN over TLS (turns:)'],
+    ['#relay', null, 'relay: este servidor não oferece TURN'],
+    ['#relay-tls', [udpOnly], 'relay-tls: este servidor não oferece TURN por TLS (turns:)'],
   ]) {
     const b = fakeBrowser(hash);
     b.sockets[0].onopen();

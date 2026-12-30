@@ -31,7 +31,7 @@ Inbound rules, the same in the AWS security group and in a VPS firewall:
 
 | Port | Source | For | Open at |
 |---|---|---|---|
-| TCP 443 | 0.0.0.0/0 | viewer page, POST /rooms, WebSockets (TLS) | step 2 |
+| TCP 443 | 0.0.0.0/0 | viewer page, POST and DELETE /rooms, WebSockets (TLS) | step 2 |
 | TCP 80 | 0.0.0.0/0 | only the ACME http-01 challenge | step 2 |
 | TCP 22 | your IP only | SSH (or none, with SSM Session Manager or SSH over a VPN) | step 2 |
 | UDP 3478 | 0.0.0.0/0 | STUN / TURN | step 10, after coturn is verified |

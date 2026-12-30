@@ -11,7 +11,7 @@ mod viewer;
 
 use axum::{
     Extension, Router,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use common::stop::StopSignals;
 use config::Config;
@@ -64,6 +64,7 @@ async fn main() -> std::process::ExitCode {
     let app = Router::new()
         .route("/health", get(api::health_check))
         .route("/rooms", post(api::create_room))
+        .route("/rooms/{room_id}", delete(api::close_room))
         .route("/room/{room_id}", get(api::get_html))
         .route("/ws/host/{room_id}", get(host::ws_host))
         .route("/ws/viewer/{room_id}", get(viewer::ws_viewer))

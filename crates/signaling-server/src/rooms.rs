@@ -114,6 +114,18 @@ fn close_expired(room: &Room) {
     }
 }
 
+/// Removes a room at its host's request and tells its viewers. One whose channel is full loses the
+/// message, and finds out when it comes back: the room is not there. The host's own WebSocket ends
+/// with the room.
+pub fn close_room(rooms: &mut HashMap<String, Room>, room_id: &str) {
+    let Some(room) = rooms.remove(room_id) else {
+        return;
+    };
+    for viewer in room.viewers.values() {
+        let _ = viewer.try_send(ServerToViewer::RoomClosed);
+    }
+}
+
 /// A WebSocket close frame with an application code and reason.
 pub fn close_message((code, reason): (u16, &str)) -> axum::extract::ws::Message {
     axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {

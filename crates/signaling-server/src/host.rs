@@ -128,11 +128,11 @@ async fn web_socket_upgrade_host(
 }
 
 /// Compared in constant time, so the time taken does not tell how much of a guess was right.
-fn host_token_matches(expected: Uuid, given: Uuid) -> bool {
+pub fn host_token_matches(expected: Uuid, given: Uuid) -> bool {
     common::secret::ct_eq(expected.as_bytes(), given.as_bytes())
 }
 
-fn extract_token(headers: &HeaderMap) -> Option<Uuid> {
+pub fn extract_token(headers: &HeaderMap) -> Option<Uuid> {
     let authorization = headers.get(AUTHORIZATION)?;
     let string = authorization.to_str().ok()?.strip_prefix("Bearer ")?;
     Uuid::parse_str(string).ok()

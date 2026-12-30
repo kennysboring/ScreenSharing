@@ -1,9 +1,12 @@
-//! Plain HTTP routes: health check, room creation and the viewer page.
+//! Plain HTTP routes: health check, creating and closing a room, and the viewer page.
 
-use crate::rooms::{Room, SharedState};
+use crate::{
+    host::{extract_token, host_token_matches},
+    rooms::{self, Room, SharedState},
+};
 use axum::{
     Extension, Json,
-    extract::State,
+    extract::{Path, State},
     http::{
         HeaderMap, StatusCode,
         header::{AUTHORIZATION, CACHE_CONTROL, REFERRER_POLICY},
@@ -70,6 +73,28 @@ pub async fn create_room(
     Ok(Json(response))
 }
 
+/// Closes a room at once, only for its host: the one with the token its creation answered. The link
+/// is then good for nothing, and the viewers are told.
+pub async fn close_room(
+    State(state): State<SharedState>,
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+) -> StatusCode {
+    let Some(token) = extract_token(&headers) else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    // .lock in
+    let mut guard = state.lock().unwrap();
+    match guard.0.get(&room_id) {
+        None => StatusCode::NOT_FOUND,
+        Some(room) if !host_token_matches(room.host_token, token) => StatusCode::UNAUTHORIZED,
+        Some(_) => {
+            rooms::close_room(&mut guard.0, &room_id);
+            StatusCode::NO_CONTENT
+        }
+    }
+} // .lock out
+
 /// The viewer page. Its URL holds the room id, the only key to the room: no Referer carries it
 /// to other sites, and no cache keeps the page.
 pub async fn get_html() -> impl IntoResponse {
@@ -120,6 +145,81 @@ mod tests {
 
     fn rooms(state: &SharedState) -> usize {
         state.lock().unwrap().0.len()
+    }
+
+    async fn close(state: &SharedState, room: &str, auth: Option<&str>) -> StatusCode {
+        close_room(
+            State(Arc::clone(state)),
+            Path(room.to_owned()),
+            headers(auth),
+        )
+        .await
+    }
+
+    /// A room made as the streamer makes it: its id, and its host's Authorization.
+    async fn made(state: &SharedState, secret: &Arc<Secret>) -> (String, String) {
+        let auth = headers(Some(&format!("Bearer {SECRET}")));
+        let made = create_room(
+            State(Arc::clone(state)),
+            Extension(Arc::clone(secret)),
+            auth,
+        )
+        .await;
+        let CreateRoomResponse {
+            room_id,
+            host_token,
+        } = made.unwrap().0;
+        (room_id, format!("Bearer {host_token}"))
+    }
+
+    #[tokio::test]
+    async fn test_only_the_host_of_a_room_closes_it() {
+        let (state, secret) = setup();
+        let (room, owner) = made(&state, &secret).await;
+        let (other, other_owner) = made(&state, &secret).await;
+        let (sender, mut viewer) = tokio::sync::mpsc::channel(1);
+        let add = |guard: &mut AllRooms| {
+            let room = guard.0.get_mut(&room).unwrap();
+            room.viewers.insert(common::ViewerId(0), sender);
+        };
+        add(&mut state.lock().unwrap());
+
+        // Not even who may create rooms, or the host of another
+        let creator = format!("Bearer {SECRET}");
+        for auth in [
+            None,
+            Some(""),
+            Some("Bearer "),
+            Some(&*creator),
+            Some(&*other_owner),
+        ] {
+            assert_eq!(close(&state, &room, auth).await, StatusCode::UNAUTHORIZED);
+        }
+        assert_eq!(rooms(&state), 2);
+        assert!(viewer.try_recv().is_err(), "nothing was said");
+
+        let ended = close(&state, &room, Some(&owner)).await;
+        assert_eq!(ended, StatusCode::NO_CONTENT);
+        assert_eq!(viewer.try_recv(), Ok(common::ServerToViewer::RoomClosed));
+        let left: Vec<String> = state.lock().unwrap().0.keys().cloned().collect();
+        assert_eq!(left, [other]);
+        let again = close(&state, &room, Some(&owner)).await;
+        assert_eq!(again, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn test_a_closed_room_leaves_its_place() {
+        let (state, secret) = setup();
+        for _ in 0..3 * MAX_ROOMS {
+            let (room, owner) = made(&state, &secret).await;
+            close(&state, &room, Some(&owner)).await;
+        }
+        let auth = format!("Bearer {SECRET}");
+        for _ in 0..MAX_ROOMS {
+            assert_eq!(create(&state, &secret, Some(&auth)).await, StatusCode::OK);
+        }
+        let full = create(&state, &secret, Some(&auth)).await;
+        assert_eq!(full, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

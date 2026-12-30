@@ -1,4 +1,4 @@
-//! Talks to the signaling server: creates the room and opens the host WebSocket, over TLS
+//! Talks to the signaling server: creates and closes the room and opens the host WebSocket, over TLS
 //! (https and wss) unless the server is on this machine or the local network.
 
 use common::{CreateRoomResponse, secret::Secret};
@@ -153,18 +153,19 @@ pub fn build_ws_request(server: &ServerAddr, room: &CreateRoomResponse) -> Resul
     Ok(request)
 }
 
-/// Creates a room, authenticated with the room secret (reqwest marks the header sensitive).
-pub async fn create_room(
+/// Creates a room, authenticated with the room secret (reqwest marks the header sensitive). The
+/// future holds all it needs: it can be a task of its own.
+pub fn create_room(
     client: &Client,
     url: &str,
     room_secret: &Secret,
-) -> Result<CreateRoomResponse, String> {
-    let response = match client
-        .post(url)
-        .bearer_auth(room_secret.expose())
-        .send()
-        .await
-    {
+) -> impl Future<Output = Result<CreateRoomResponse, String>> + Send + use<> {
+    let request = client.post(url).bearer_auth(room_secret.expose());
+    async move { created(request.send().await).await }
+}
+
+async fn created(answer: reqwest::Result<reqwest::Response>) -> Result<CreateRoomResponse, String> {
+    let response = match answer {
         Ok(response) => response,
         Err(e) => return Err(format!("Server is not responding. Error: {e}")),
     };
@@ -181,6 +182,26 @@ pub async fn create_room(
                 .to_string(),
         ),
         other_status => Err(format!("Error: unexpected status: {other_status}")),
+    }
+}
+
+/// A room on the server, for its host to close.
+pub struct OpenRoom {
+    pub client: Client,
+    pub server: ServerAddr,
+    pub room: CreateRoomResponse,
+}
+
+impl OpenRoom {
+    /// Asks the server to close the room, and says whether the room is known to be gone. A server
+    /// from before this answers 404 too: it closes the room some minutes after the host leaves.
+    pub async fn close(&self) -> bool {
+        let url = format!("{}/{}", self.server.rooms_url(), self.room.room_id);
+        let request = self.client.delete(url).bearer_auth(&self.room.host_token);
+        // Never printed: an error carries the URL, with the room id
+        request.send().await.is_ok_and(|answer| {
+            answer.status().is_success() || answer.status() == StatusCode::NOT_FOUND
+        })
     }
 }
 

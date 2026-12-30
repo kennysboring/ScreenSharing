@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="pt-BR">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Video Viewer</title>
+  <title>Transmissão de tela</title>
   <style>
     * {
       box-sizing: border-box;
@@ -192,9 +192,9 @@
     <video id="remoteVideo" autoplay muted playsinline></video>
     <div class="status-badge">
       <span class="status-dot" id="statusDot"></span>
-      <span id="statusText">connecting...</span>
+      <span id="statusText">conectando...</span>
     </div>
-    <button id="soundBtn" class="sound-off" type="button" lang="pt-BR" hidden>
+    <button id="soundBtn" class="sound-off" type="button" hidden>
       <span class="pill when-off">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M11 5 6 9H2v6h4l5 4z" fill="currentColor"/>
@@ -209,7 +209,7 @@
         </svg>
       </span>
     </button>
-    <button id="fullscreenBtn" type="button" lang="pt-BR">
+    <button id="fullscreenBtn" type="button">
       <span class="pill when-out">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Tela cheia">
           <path d="M8 3H3v5M16 3h5v5M21 16v5h-5M3 16v5h5"/>
@@ -305,8 +305,8 @@
       if (turn.length === 0) {
         return {
           error: relay === 'tls'
-            ? 'relay-tls: this server offers no TURN over TLS (turns:)'
-            : 'relay: this server offers no TURN server',
+            ? 'relay-tls: este servidor não oferece TURN por TLS (turns:)'
+            : 'relay: este servidor não oferece TURN',
         };
       }
       return { config: { iceServers: turn, iceTransportPolicy: 'relay' } };
@@ -765,7 +765,7 @@
     const RETURN_MS = 3000; // any of them, once the page is looked at again
     let deadlineTimeout = null;
     let attemptAt = 0;
-    let ended = false; // the room expired: nothing to go back to
+    let ended = false; // the room is gone: nothing to go back to
     // A relay option this server cannot serve: the page stops there, with the error showing
     let relayError = null;
 
@@ -814,7 +814,7 @@
       dropWebSocket();
       closePeerConnection();
       resetVideo();
-      updateStatus('connecting...', 'connecting');
+      updateStatus('conectando...', 'connecting');
       scheduleReconnect();
     }
 
@@ -880,7 +880,7 @@
       try {
         pc = new RTCPeerConnection(config);
       } catch (err) {
-        updateStatus('failed to create peer connection', 'error');
+        updateStatus('este navegador não conseguiu abrir a conexão de vídeo', 'error');
         return null;
       }
 
@@ -911,7 +911,7 @@
         // The sound was on before a reconnection: on again, if the browser lets it
         if (!video.muted) playWithSound();
         updateSoundButton();
-        updateStatus('live', 'live');
+        updateStatus('ao vivo', 'live');
 
         // Try to minimize latency by setting the receiver's jitterBufferTarget, if supported
         // (Note: jitterBufferTarget = 0 asks for minimum latency; on an unstable network 50 to 100 ms can be used)
@@ -930,13 +930,13 @@
         const state = pc.connectionState;
         if (state === 'connected') {
           noDeadline();
-          updateStatus('live', 'live');
+          updateStatus('ao vivo', 'live');
         } else if (state === 'connecting') {
-          updateStatus('connecting...', 'connecting');
+          updateStatus('conectando...', 'connecting');
         } else if (state === 'failed') {
           restart();
         } else if (state === 'disconnected') {
-          updateStatus('disconnected', 'error');
+          updateStatus('conexão perdida, tentando voltar...', 'error');
           deadline(LOST_MS);
         }
       };
@@ -979,7 +979,7 @@
         updateSync();
       } catch (err) {
         if (peer === pc) {
-          updateStatus('WebRTC error', 'error');
+          updateStatus('erro na conexão de vídeo', 'error');
         }
       }
     }
@@ -1030,7 +1030,7 @@
 
     function connectWebSocket() {
       if (!roomId) {
-        updateStatus('room unavailable', 'error');
+        updateStatus('link inválido', 'error');
         return;
       }
 
@@ -1059,7 +1059,7 @@
       ws.onopen = () => {
         hasConnectedOnce = true;
         deadline(CALL_MS);
-        updateStatus('waiting for the host...', 'connecting');
+        updateStatus('aguardando a transmissão...', 'connecting');
       };
 
       ws.onmessage = (event) => {
@@ -1088,7 +1088,7 @@
             noDeadline(); // the host may take as long as it wants
             closePeerConnection();
             resetVideo();
-            updateStatus('waiting for the host...', 'connecting');
+            updateStatus('aguardando a transmissão...', 'connecting');
             break;
 
           case 'signalFromHost':
@@ -1112,9 +1112,10 @@
       };
 
       ws.onerror = () => {
-        // The browser WebSocket does not expose the HTTP status. If it never connected, show room unavailable
+        // The browser WebSocket does not expose the HTTP status: a server that does
+        // not answer, or a full room. A room that does not exist is told by a close code
         if (!hasConnectedOnce) {
-          updateStatus('room unavailable', 'error');
+          updateStatus('não foi possível entrar, tentando de novo...', 'error');
         }
       };
 
@@ -1126,22 +1127,23 @@
           updateStatus(relayError, 'error');
           return;
         }
-        // 4000: the room reached its maximum lifetime; reconnecting cannot help
-        if (event.code === 4000) {
+        // 4000: the room reached its maximum lifetime. 4002: the host closed it, or the link is of
+        // a room that is not there (any more). Reconnecting cannot help
+        if (event.code === 4000 || event.code === 4002) {
           ended = true;
-          updateStatus('room expired', 'error');
+          updateStatus('A transmissão terminou', 'ended');
           return;
         }
         // 4001: no host yet; try again later, with a growing wait
         if (event.code === 4001) {
-          updateStatus('waiting for the host...', 'connecting');
+          updateStatus('aguardando a transmissão...', 'connecting');
           scheduleReconnect();
           return;
         }
         if (!hasConnectedOnce) {
-          updateStatus('room unavailable', 'error');
+          updateStatus('não foi possível entrar, tentando de novo...', 'error');
         } else {
-          updateStatus('connecting...', 'connecting');
+          updateStatus('conectando...', 'connecting');
         }
         scheduleReconnect();
       };
@@ -1394,6 +1396,7 @@
       const overlay = document.createElement('div');
       overlay.id = 'statsOverlay';
       overlay.className = 'stats-overlay';
+      overlay.lang = 'en';
       overlay.textContent = statsText(recorder);
       videoContainer.appendChild(overlay);
       const row = document.createElement('div');
@@ -1410,6 +1413,7 @@
       const saveBtn = document.createElement('button');
       saveBtn.id = 'saveStatsBtn';
       saveBtn.type = 'button';
+      saveBtn.lang = 'en';
       const label = document.createElement('span');
       label.className = 'pill';
       label.textContent = 'Save CSV';
@@ -1461,7 +1465,7 @@
     if (OPTIONS.stats) startStats();
 
     // Start the connection
-    updateStatus('connecting...', 'connecting');
+    updateStatus('conectando...', 'connecting');
     connectWebSocket();
   </script>
 </body>

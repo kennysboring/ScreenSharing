@@ -40,7 +40,7 @@ test('a WebSocket that never opens is given up for another', async () => {
   b.sockets[2].onopen();
   await b.offer();
   b.peers.at(-1).become('connected');
-  assert.equal(status(b), 'live');
+  assert.equal(status(b), 'ao vivo');
   assert.equal(b.pending(), 0);
 });
 
@@ -106,14 +106,73 @@ test('a host that never makes the call, or a call that never connects: again', a
   assert.equal(b.sockets.length, 3);
 });
 
+// Nothing brings it back: not time, nor looking at the page, nor the network
+function over(b, sockets) {
+  assert.equal(status(b), 'A transmissão terminou');
+  assert.equal(b.elements.remoteVideo.srcObject, null);
+  assert.equal(b.pending(), 0);
+  look(b);
+  b.events.window.online();
+  b.pass(3_600_000);
+  assert.equal(b.sockets.length, sockets);
+  assert.equal(status(b), 'A transmissão terminou');
+}
+
 test('without a host the page waits, and an expired room stays so', async () => {
   const b = await live();
   b.sockets[0].onmessage({ data: JSON.stringify({ type: 'hostUnavailable' }) });
   b.pass(3_600_000);
   assert.equal(b.sockets.length, 1);
+  assert.equal(status(b), 'aguardando a transmissão...');
   b.sockets[0].onclose({ code: 4000 });
-  look(b);
-  b.pass(60_000);
-  assert.equal(b.sockets.length, 1);
-  assert.equal(status(b), 'room expired');
+  over(b, 1);
+});
+
+test('a room its host closed is over, while watching or waiting', async () => {
+  const watching = await live();
+  watching.sockets[0].onclose({ code: 4002 });
+  assert.equal(watching.peers[0].closed, true);
+  over(watching, 1);
+  const waiting = fakeBrowser('');
+  waiting.sockets[0].onopen();
+  waiting.sockets[0].onmessage({ data: JSON.stringify({ type: 'hostUnavailable' }) });
+  waiting.sockets[0].onclose({ code: 4002 });
+  over(waiting, 1);
+});
+
+test('the picture lost just before the room closes: the way back finds it over', async () => {
+  const b = await live();
+  b.peers[0].become('failed');
+  b.pass(1000);
+  assert.equal(b.sockets.length, 2);
+  b.sockets[1].onopen();
+  b.sockets[1].onclose({ code: 4002 });
+  over(b, 2);
+});
+
+test('the link of a room that is not there is over at once', () => {
+  const b = fakeBrowser('');
+  b.sockets[0].onopen();
+  b.sockets[0].onclose({ code: 4002 });
+  over(b, 1);
+});
+
+test('a server that does not answer is not the end: the page goes on trying', async () => {
+  const b = fakeBrowser('');
+  for (const [n, wait] of [1000, 2000, 4000, 8000, 15_000, 15_000].entries()) {
+    b.sockets.at(-1).onerror();
+    b.sockets.at(-1).onclose({ code: 1006 });
+    assert.equal(status(b), 'não foi possível entrar, tentando de novo...');
+    b.pass(wait);
+    assert.equal(b.sockets.length, n + 2);
+  }
+  // Nor is a connection lost, or a server that restarts
+  const watching = await live();
+  for (const code of [1006, 1001]) {
+    const { length } = watching.sockets;
+    watching.sockets.at(-1).onclose({ code });
+    assert.equal(status(watching), 'conectando...');
+    watching.pass(15_000);
+    assert.ok(watching.sockets.length > length);
+  }
 });

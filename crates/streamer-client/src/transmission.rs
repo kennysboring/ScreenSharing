@@ -12,7 +12,9 @@ use crate::{
     handshake,
     panel::{Phase, SharedPanel, apply_server_message},
     peer::{STUN_URL, Session, SessionEvents, make_offer},
-    signaling::{self, ServerAddr, build_ws_request, connect_host, create_room, http_client},
+    signaling::{
+        self, OpenRoom, ServerAddr, build_ws_request, connect_host, create_room, http_client,
+    },
     tls,
     video::{EncodedFrame, FrameSource, TEST_VIDEO_H264_LEVEL, TEST_VIDEO_PATH, start_test_source},
 };
@@ -30,6 +32,8 @@ use webrtc::peer_connection::RTCIceCandidateInit;
 
 /// How long each part but the encoder may take to end (see `encoder_slot::STOP_LIMIT`).
 pub const PART_LIMIT: Duration = Duration::from_secs(3);
+/// How long the server may take to close the room, within that.
+const ROOM_LIMIT: Duration = Duration::from_secs(2);
 
 /// A session with its offer.
 type Offered = (String, Session);
@@ -48,6 +52,9 @@ pub struct Held {
     sessions: HashMap<ViewerId, Session>,
     /// A session being created or closed: a task of its own, so that it is not lost halfway
     changing: JoinSet<Option<Offered>>,
+    /// The room being asked for: a task of its own, so that one the server made is not lost
+    asking: JoinSet<Result<OpenRoom, String>>,
+    room: Option<OpenRoom>,
     server: Option<SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>>,
 }
 
@@ -114,6 +121,8 @@ impl Transmission {
             sound,
             sessions,
             changing,
+            asking,
+            room,
             server,
         } = std::mem::take(&mut self.held);
         let mut parts = JoinSet::new();
@@ -138,11 +147,19 @@ impl Transmission {
             part(&mut parts, "a viewer's connection", session.close());
         }
         part(&mut parts, "a viewer's connection", close_all(changing));
-        if let Some(mut server) = server {
-            part(&mut parts, "the server's connection", async move {
-                let _ = server.close().await;
-            });
-        }
+        parts.spawn(async move {
+            // The room first: its viewers hear that it is over, not that the host is away
+            let closed = tokio::time::timeout(ROOM_LIMIT, close_room(asking, room))
+                .await
+                .unwrap_or(false);
+            if let Some(mut server) = server {
+                let left = PART_LIMIT - ROOM_LIMIT;
+                let _ = tokio::time::timeout(left, server.close()).await;
+            }
+            closed
+                .then_some(())
+                .ok_or_else(|| ROOM_NOT_CLOSED.to_owned())
+        });
         let mut problems = Vec::new();
         while let Some(ended) = parts.join_next().await {
             match ended {
@@ -170,6 +187,8 @@ impl Transmission {
             encoder,
             sessions,
             changing,
+            asking,
+            room: held_room,
             server: held_server,
             ..
         } = &mut self.held;
@@ -182,12 +201,23 @@ impl Transmission {
         };
         let client = http_client(tls.as_ref())?;
 
-        let room = create_room(&client, &server.rooms_url(), room_secret).await?;
+        let creating = create_room(&client, &server.rooms_url(), room_secret);
+        let server = server.clone();
+        asking.spawn(async move {
+            Ok(OpenRoom {
+                room: creating.await?,
+                client,
+                server,
+            })
+        });
+        let asked = asking.join_next().await;
+        let OpenRoom { room, server, .. } =
+            held_room.insert(asked.ok_or("no room")?.map_err(|e| e.to_string())??);
         // The link holds the room id, the only key to the room: shown on the local panel, never
         // written to the terminal or a log
         println!("room created; the viewer link is on the local panel: {panel_url}");
 
-        let request = build_ws_request(server, &room)?;
+        let request = build_ws_request(server, room)?;
         let ws_stream = connect_host(request, tls.as_ref())
             .await
             .map_err(|e| signaling::connect_error(&e))?;
@@ -280,6 +310,8 @@ impl Transmission {
             let text = match message {
                 Ok(Message::Text(text)) => text,
                 Ok(Message::Close(frame)) => {
+                    // It is going away, or the room is
+                    *held_room = None;
                     if let Some(frame) = frame {
                         println!("the server closed the connection: {}", frame.reason);
                     }
@@ -405,6 +437,23 @@ fn part(
             .await
             .map_err(|_| format!("{what} did not close in time"))
     });
+}
+
+const ROOM_NOT_CLOSED: &str = "the server did not confirm that the room is closed: its link may stay \
+                               open for some minutes, without a picture";
+
+/// Closes the room, the one still being asked for too. False if it may still be there.
+async fn close_room(
+    mut asking: JoinSet<Result<OpenRoom, String>>,
+    mut room: Option<OpenRoom>,
+) -> bool {
+    while let Some(asked) = asking.join_next().await {
+        room = asked.ok().and_then(Result::ok);
+    }
+    match room {
+        Some(room) => room.close().await,
+        None => true,
+    }
 }
 
 /// Waits for what was being created or closed, and closes what comes out of it.

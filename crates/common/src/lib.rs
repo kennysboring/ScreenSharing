@@ -100,6 +100,9 @@ pub enum ServerToViewer {
     /// The room reached its maximum lifetime. Never sent as JSON: the server closes the
     /// WebSocket with code [`CLOSE_ROOM_EXPIRED`] instead.
     RoomExpired,
+    /// The host closed the room. Never sent as JSON: the server closes the WebSocket with code
+    /// [`CLOSE_ROOM_CLOSED`] instead.
+    RoomClosed,
     /// TURN servers with fresh temporary credentials, sent first to an admitted viewer
     IceServers {
         servers: Vec<IceServer>,
@@ -135,6 +138,9 @@ impl std::fmt::Debug for IceServer {
 pub const CLOSE_ROOM_EXPIRED: (u16, &str) = (4000, "room expired");
 /// WebSocket close code and reason for a viewer refused because the room has no host.
 pub const CLOSE_HOST_UNAVAILABLE: (u16, &str) = (4001, "host unavailable");
+/// WebSocket close code and reason for a viewer whose room the host closed, and for one that comes
+/// to a room that does not exist, or no longer does: there is nothing to try again.
+pub const CLOSE_ROOM_CLOSED: (u16, &str) = (4002, "room closed");
 /// WebSocket close code and reason when the signaling server stops (1001 "going away"): the
 /// viewer page reconnects with its backoff, the streamer ends.
 pub const CLOSE_SERVER_SHUTTING_DOWN: (u16, &str) = (1001, "server shutting down");

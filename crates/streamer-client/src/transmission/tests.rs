@@ -6,16 +6,18 @@ use crate::{encoder_slot::tests::fake_encoder, panel, parse_args};
 use axum::{
     Json, Router,
     extract::{
-        State,
+        Path, State,
         ws::{Message as Frame, WebSocket, WebSocketUpgrade},
     },
+    http::{HeaderMap, StatusCode},
     response::Response,
-    routing::{get, post},
+    routing::{delete, get, post},
 };
 use std::{
+    collections::HashSet,
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Instant,
@@ -25,6 +27,9 @@ use webrtc::peer_connection::{
     MediaEngine, PeerConnection, PeerConnectionBuilder, PeerConnectionEventHandler,
     RTCIceGatheringState, RTCSessionDescription,
 };
+
+/// Rooms the real server has at most.
+const MAX_ROOMS: usize = 10;
 
 /// How far the server goes before it stops answering.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -49,8 +54,23 @@ struct Server {
     seen: Arc<Seen>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Closing {
+    Closes,
+    Old,
+    Hangs,
+}
+
 struct Seen {
     until: Until,
+    /// How it answers the request to close a room: as asked, as a server from before that request
+    /// (404), or never
+    closing: Closing,
+    /// Rooms made and not closed, by their number
+    rooms: Mutex<HashSet<usize>>,
+    made: AtomicUsize,
+    /// Hosts that left with their room there: its viewers hear that the host is away
+    left_first: AtomicUsize,
     /// Host connections open now
     hosts: AtomicUsize,
     /// Offers that reached the viewer
@@ -61,9 +81,17 @@ struct Seen {
 
 impl Server {
     fn new(until: Until) -> Self {
+        Self::closing(until, Closing::Closes)
+    }
+
+    fn closing(until: Until, closing: Closing) -> Self {
         let runtime = Runtime::new().unwrap();
         let seen = Arc::new(Seen {
             until,
+            closing,
+            rooms: Mutex::default(),
+            made: AtomicUsize::new(0),
+            left_first: AtomicUsize::new(0),
             hosts: AtomicUsize::new(0),
             offers: AtomicUsize::new(0),
             video: AtomicUsize::new(0),
@@ -71,6 +99,7 @@ impl Server {
         });
         let app = Router::new()
             .route("/rooms", post(room))
+            .route("/rooms/{room}", delete(close))
             .route("/ws/host/{room}", get(host))
             .with_state(Arc::clone(&seen));
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -85,6 +114,10 @@ impl Server {
             address: ServerAddr::parse(&address).unwrap(),
             seen,
         }
+    }
+
+    fn rooms(&self) -> usize {
+        self.seen.rooms.lock().unwrap().len()
     }
 
     fn reached(&self) -> bool {
@@ -107,23 +140,53 @@ impl Drop for Server {
     }
 }
 
-async fn room(State(seen): State<Arc<Seen>>) -> Json<common::CreateRoomResponse> {
+async fn room(
+    State(seen): State<Arc<Seen>>,
+) -> Result<Json<common::CreateRoomResponse>, StatusCode> {
     if seen.until == Until::Asked {
         std::future::pending::<()>().await;
     }
-    Json(common::CreateRoomResponse {
-        room_id: "example".to_owned(),
-        host_token: "example".to_owned(),
-    })
+    let number = seen.made.fetch_add(1, Ordering::Relaxed);
+    let mut rooms = seen.rooms.lock().unwrap();
+    if rooms.len() >= MAX_ROOMS {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    rooms.insert(number);
+    Ok(Json(common::CreateRoomResponse {
+        room_id: number.to_string(),
+        host_token: format!("token-{number}"),
+    }))
 }
 
-async fn host(State(seen): State<Arc<Seen>>, ws: WebSocketUpgrade) -> Response {
+async fn close(
+    State(seen): State<Arc<Seen>>,
+    Path(room): Path<usize>,
+    headers: HeaderMap,
+) -> StatusCode {
+    match seen.closing {
+        Closing::Closes => {}
+        Closing::Old => return StatusCode::NOT_FOUND,
+        Closing::Hangs => std::future::pending().await,
+    }
+    assert_eq!(headers["authorization"], format!("Bearer token-{room}"));
+    assert!(seen.rooms.lock().unwrap().remove(&room), "closed once");
+    StatusCode::NO_CONTENT
+}
+
+async fn host(
+    State(seen): State<Arc<Seen>>,
+    Path(room): Path<usize>,
+    ws: WebSocketUpgrade,
+) -> Response {
     if seen.until == Until::Room {
         std::future::pending::<()>().await;
     }
     ws.on_upgrade(move |socket| async move {
         seen.hosts.fetch_add(1, Ordering::Relaxed);
         viewer(socket, &seen).await;
+        if seen.rooms.lock().unwrap().contains(&room) {
+            seen.left_first.fetch_add(1, Ordering::Relaxed);
+        }
         seen.hosts.fetch_sub(1, Ordering::Relaxed);
     })
 }
@@ -282,6 +345,7 @@ async fn assert_clean(what: &str, before: usize, slot: &EncoderSlot, server: &Se
     assert!(slot.is_free(), "{what}: an encoder runs");
     let hosts = || server.seen.hosts.load(Ordering::Relaxed);
     wait_until(&format!("{what}: host"), limit, || hosts() == 0).await;
+    assert_eq!(server.rooms(), 0, "{what}: a room is left");
 }
 
 /// Serves until the server says it got where it goes, plus `more`, and drops that there.
@@ -318,9 +382,18 @@ async fn test_a_stop_in_any_phase_of_the_room_leaves_nothing() {
         let _ = feeding.await;
         assert!(!slot.is_free());
         let start = Instant::now();
-        assert_eq!(transmission.stop().await, Vec::<String>::new(), "{until:?}");
-        assert!(start.elapsed() < Duration::from_secs(2), "{until:?}");
+        let problems = transmission.stop().await;
+        if until == Until::Asked {
+            // No answer to wait for longer: there may be a room, or not
+            assert_eq!(problems, [ROOM_NOT_CLOSED]);
+            assert!(start.elapsed() < ROOM_LIMIT + Duration::from_millis(500));
+        } else {
+            assert_eq!(problems, Vec::<String>::new(), "{until:?}");
+            assert!(start.elapsed() < Duration::from_secs(1), "{until:?}");
+        }
         assert_clean(&format!("{until:?}"), before, &slot, &server).await;
+        let left_first = server.seen.left_first.load(Ordering::Relaxed);
+        assert_eq!(left_first, 0, "{until:?}: the room goes first");
     }
 }
 
@@ -343,6 +416,63 @@ async fn test_a_stop_at_any_moment_leaves_nothing() {
         assert_clean(&format!("{ms} ms"), before, &slot, &server).await;
     }
     assert!(server.seen.offers.load(Ordering::Relaxed) > 0, "got to it");
+}
+
+/// Its rooms go on, as they did: the program is not kept, nor told of a problem.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_server_that_cannot_close_a_room_changes_nothing() {
+    let slot = EncoderSlot::new();
+    let server = Server::closing(Until::Live, Closing::Old);
+    let mut transmission = with_frames(&slot);
+    serve_until(&mut transmission, &server, Duration::ZERO).await;
+    let start = Instant::now();
+    assert_eq!(transmission.stop().await, Vec::<String>::new());
+    assert!(start.elapsed() < Duration::from_secs(1));
+    let hosts = || server.seen.hosts.load(Ordering::Relaxed);
+    wait_until("the host left", Duration::from_secs(1), || hosts() == 0).await;
+    assert_eq!(server.rooms(), 1);
+}
+
+/// The server does not answer the request to close the room, or is gone: the encoder ends as soon
+/// as ever, and the rest within its limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_room_that_does_not_close_does_not_keep_the_encoder() {
+    for gone in [false, true] {
+        let slot = EncoderSlot::new();
+        let mut server = Server::closing(Until::Live, Closing::Hangs);
+        let mut transmission = with_frames(&slot);
+        transmission.held.encoder = Some(fake_encoder(&slot, false).await.unwrap().0);
+        serve_until(&mut transmission, &server, Duration::ZERO).await;
+        if gone {
+            server.runtime.take().unwrap().shutdown_background();
+        }
+        let start = Instant::now();
+        let (problems, freed) = tokio::join!(transmission.stop(), async {
+            slot.free().await;
+            start.elapsed()
+        });
+        assert!(freed < Duration::from_millis(300), "{gone}: {freed:?}");
+        assert_eq!(problems, [ROOM_NOT_CLOSED], "{gone}");
+        let took = start.elapsed();
+        assert!(took < PART_LIMIT + Duration::from_millis(300), "{took:?}");
+    }
+}
+
+/// More than the server has places for, one after the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_15_transmissions_do_not_fill_the_server() {
+    let slot = EncoderSlot::new();
+    let server = Server::new(Until::Watched);
+    for cycle in 0..15 {
+        server.seen.video.store(0, Ordering::Relaxed);
+        let mut transmission = with_frames(&slot);
+        let feeding = feed_keyframes(&transmission);
+        serve_until(&mut transmission, &server, Duration::ZERO).await;
+        feeding.abort();
+        assert_eq!(transmission.stop().await, Vec::<String>::new());
+        assert_eq!(server.rooms(), 0, "{cycle}");
+    }
+    assert_eq!(server.seen.made.load(Ordering::Relaxed), 15);
 }
 
 #[tokio::test(flavor = "multi_thread")]
