@@ -79,6 +79,15 @@ export function fakeBrowser(hash, { allowSound = () => true, orientation } = {})
       this.style = {};
       this.videoWidth = 0;
       this.videoHeight = 0;
+      this.readyState = 0;
+    }
+    // Another stream, or none: the picture of the one before is gone
+    set srcObject(stream) {
+      this.stream = stream;
+      Object.assign(this, { videoWidth: 0, videoHeight: 0, readyState: 0 });
+    }
+    get srcObject() {
+      return this.stream ?? null;
     }
     async play() {
       seen.plays.push(this.muted ? 'muted' : 'sound');
@@ -110,7 +119,7 @@ export function fakeBrowser(hash, { allowSound = () => true, orientation } = {})
     for (const f of observers) f();
   };
   const picture = (width, height) => {
-    Object.assign(elements.remoteVideo, { videoWidth: width, videoHeight: height });
+    Object.assign(elements.remoteVideo, { videoWidth: width, videoHeight: height, readyState: 4 });
     elements.remoteVideo.listeners.resize();
   };
   const sockets = [];

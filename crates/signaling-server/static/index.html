@@ -66,6 +66,26 @@
       pointer-events: none;
       z-index: 10;
     }
+    /* Without a picture the message is all there is to see */
+    /* No taller than the screen, for its center to be the screen's */
+    .video-container:not(.with-picture) {
+      max-height: 100vh;
+      max-height: 100dvh;
+    }
+    .video-container:not(.with-picture) .status-badge {
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: max-content;
+      max-width: calc(100% - 32px);
+      flex-direction: column;
+      gap: 14px;
+      background: none;
+      backdrop-filter: none;
+      font-size: clamp(20px, 5vw, 34px);
+      line-height: 1.3;
+      text-align: center;
+    }
     .status-dot {
       width: 8px;
       height: 8px;
@@ -190,7 +210,7 @@
 
   <div class="video-container" id="videoContainer">
     <video id="remoteVideo" autoplay muted playsinline></video>
-    <div class="status-badge">
+    <div class="status-badge" role="status">
       <span class="status-dot" id="statusDot"></span>
       <span id="statusText">conectando...</span>
     </div>
@@ -766,6 +786,7 @@
     let deadlineTimeout = null;
     let attemptAt = 0;
     let ended = false; // the room is gone: nothing to go back to
+    let hasPicture = false; // the current connection's first picture came
     // A relay option this server cannot serve: the page stops there, with the error showing
     let relayError = null;
 
@@ -783,6 +804,32 @@
       } else if (type === 'error') {
         statusDot.classList.add('error');
       }
+    }
+
+    // The current connection has a picture to show, or none (yet, or any more)
+    function setPicture(there) {
+      hasPicture = there;
+      videoContainer.classList.toggle('with-picture', there);
+    }
+
+    // Only now is it live: the connection and its track are there before any picture is, and there
+    // may never be one
+    function pictureCame() {
+      if (hasPicture || !remoteStream || !video.videoWidth || video.readyState < 2) return;
+      setPicture(true);
+      updateStatus('ao vivo', 'live');
+    }
+    for (const type of ['loadeddata', 'resize', 'playing']) {
+      video.addEventListener(type, pictureCame);
+    }
+
+    // The transmission is over, and nothing here comes back
+    function finish() {
+      ended = true;
+      updateStatus('A transmissão terminou', 'ended');
+      updateFullscreenButton();
+      // The iPhone's own player shows the video alone, without the message
+      if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen();
     }
 
     // Starts again unless noDeadline() comes within `ms`
@@ -862,6 +909,7 @@
 
     function resetVideo() {
       video.srcObject = null;
+      setPicture(false);
     }
 
     function createNewPeerConnection() {
@@ -904,6 +952,7 @@
         if (!remoteStream) {
           remoteStream = new MediaStream();
           video.srcObject = remoteStream;
+          setPicture(false);
         }
         if (event.track) {
           remoteStream.addTrack(event.track);
@@ -911,7 +960,6 @@
         // The sound was on before a reconnection: on again, if the browser lets it
         if (!video.muted) playWithSound();
         updateSoundButton();
-        updateStatus('ao vivo', 'live');
 
         // Try to minimize latency by setting the receiver's jitterBufferTarget, if supported
         // (Note: jitterBufferTarget = 0 asks for minimum latency; on an unstable network 50 to 100 ms can be used)
@@ -930,7 +978,9 @@
         const state = pc.connectionState;
         if (state === 'connected') {
           noDeadline();
-          updateStatus('ao vivo', 'live');
+          // Back from 'disconnected', with the picture it had
+          if (hasPicture) updateStatus('ao vivo', 'live');
+          else updateStatus('conectando...', 'connecting');
         } else if (state === 'connecting') {
           updateStatus('conectando...', 'connecting');
         } else if (state === 'failed') {
@@ -1130,8 +1180,7 @@
         // 4000: the room reached its maximum lifetime. 4002: the host closed it, or the link is of
         // a room that is not there (any more). Reconnecting cannot help
         if (event.code === 4000 || event.code === 4002) {
-          ended = true;
-          updateStatus('A transmissão terminou', 'ended');
+          finish();
           return;
         }
         // 4001: no host yet; try again later, with a growing wait
@@ -1205,7 +1254,13 @@
       updateSync();
     });
 
-    // Fullscreen button
+    // Fullscreen button. Once the transmission is over there is nothing to enlarge, but whoever is
+    // in fullscreen still needs the way out.
+    function updateFullscreenButton() {
+      const full = Boolean(document.fullscreenElement || document.webkitFullscreenElement);
+      fullscreenBtn.classList.toggle('full', full);
+      fullscreenBtn.hidden = ended && !full;
+    }
     fullscreenBtn.addEventListener('click', () => {
       const target = videoContainer;
       if (!document.fullscreenElement && !document.webkitFullscreenElement) {
@@ -1265,8 +1320,7 @@
       }
     }
     function fullscreenChanged() {
-      const full = document.fullscreenElement || document.webkitFullscreenElement;
-      fullscreenBtn.classList.toggle('full', Boolean(full));
+      updateFullscreenButton();
       followShape();
     }
     // However it ends: the button, Esc or the phone's back button

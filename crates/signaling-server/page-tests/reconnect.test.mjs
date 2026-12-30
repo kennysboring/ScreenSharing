@@ -9,8 +9,14 @@ async function live() {
   const b = fakeBrowser('');
   b.sockets[0].onopen();
   await b.offer();
-  b.peers[0].become('connected');
+  watch(b);
   return b;
+}
+// The latest connection comes up, and its first picture with it
+function watch(b) {
+  b.peers.at(-1).become('connected');
+  b.peers.at(-1).track('video');
+  b.picture(1920, 1080);
 }
 const status = (b) => b.elements.statusText.textContent;
 const look = (b) => b.events.document.visibilitychange();
@@ -39,7 +45,7 @@ test('a WebSocket that never opens is given up for another', async () => {
   assert.equal(b.sockets[1].onclose, null);
   b.sockets[2].onopen();
   await b.offer();
-  b.peers.at(-1).become('connected');
+  watch(b);
   assert.equal(status(b), 'ao vivo');
   assert.equal(b.pending(), 0);
 });

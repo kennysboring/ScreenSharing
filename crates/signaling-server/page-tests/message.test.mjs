@@ -1,0 +1,91 @@
+// Tests what the viewer page says and where: large in the middle without a picture, small in the
+// corner with one, and what is left once the transmission is over. Run with:
+//   node --test crates/signaling-server/page-tests/
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { fakeBrowser } from './fake_browser.mjs';
+
+const status = (b) => b.elements.statusText.textContent;
+const small = (b) => b.elements.videoContainer.classList.contains('with-picture');
+
+async function connected(kinds = ['video']) {
+  const b = fakeBrowser('');
+  b.sockets[0].onopen();
+  await b.offer();
+  for (const kind of kinds) b.peers[0].track(kind);
+  b.peers[0].become('connected');
+  return b;
+}
+
+test('it is live when the picture comes, not when the connection does', async () => {
+  const b = await connected(['video', 'audio']);
+  assert.equal(status(b), 'conectando...');
+  assert.equal(small(b), false);
+  // A size without a picture to show yet
+  Object.assign(b.elements.remoteVideo, { videoWidth: 1920, videoHeight: 1080, readyState: 1 });
+  b.elements.remoteVideo.listeners.resize();
+  assert.equal(status(b), 'conectando...');
+  b.elements.remoteVideo.readyState = 2;
+  b.elements.remoteVideo.listeners.loadeddata();
+  assert.equal(status(b), 'ao vivo');
+  assert.equal(small(b), true);
+});
+
+test('the last picture stays while a lost connection mends itself, and goes with the connection', async () => {
+  const b = await connected();
+  b.picture(1920, 1080);
+  b.peers[0].become('disconnected');
+  assert.equal(status(b), 'conexão perdida, tentando voltar...');
+  assert.equal(small(b), true);
+  b.peers[0].become('connected');
+  assert.equal(status(b), 'ao vivo');
+  b.peers[0].become('failed');
+  assert.equal(status(b), 'conectando...');
+  assert.equal(small(b), false);
+  // The new connection's own picture is waited for
+  b.pass(1000);
+  b.sockets.at(-1).onopen();
+  await b.offer();
+  b.peers.at(-1).track('video');
+  b.peers.at(-1).become('connected');
+  assert.equal(status(b), 'conectando...');
+  b.picture(1920, 1080);
+  assert.equal(status(b), 'ao vivo');
+});
+
+test('nothing to press once it is over', async () => {
+  const b = await connected(['video', 'audio']);
+  b.picture(1920, 1080);
+  const { soundBtn, fullscreenBtn } = b.elements;
+  assert.deepEqual([soundBtn.hidden, Boolean(fullscreenBtn.hidden)], [false, false]);
+  b.sockets[0].onclose({ code: 4000 });
+  assert.equal(status(b), 'A transmissão terminou');
+  assert.equal(small(b), false);
+  assert.deepEqual([soundBtn.hidden, fullscreenBtn.hidden], [true, true]);
+});
+
+test('over in fullscreen: the way out stays until it is used', async () => {
+  const b = await connected();
+  b.picture(1920, 1080);
+  b.fullscreen(b.elements.videoContainer);
+  b.sockets[0].onclose({ code: 4000 });
+  assert.equal(b.elements.fullscreenBtn.hidden, false);
+  let left = 0;
+  b.document.exitFullscreen = async () => { left += 1; };
+  b.elements.fullscreenBtn.listeners.click();
+  assert.equal(left, 1);
+  b.fullscreen(null);
+  assert.equal(b.elements.fullscreenBtn.hidden, true);
+});
+
+test('over in the player of the iPhone, which hides the message: out of it', async () => {
+  const b = await connected();
+  b.picture(1920, 1080);
+  let left = 0;
+  Object.assign(b.elements.remoteVideo, {
+    webkitDisplayingFullscreen: true,
+    webkitExitFullscreen: () => { left += 1; },
+  });
+  b.sockets[0].onclose({ code: 4000 });
+  assert.equal(left, 1);
+});
