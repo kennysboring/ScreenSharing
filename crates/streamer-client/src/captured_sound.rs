@@ -6,7 +6,7 @@
 
 use crate::{
     audio::{self, AudioSource, CHANNEL_CAPACITY, SoundThreads},
-    panel::{PANEL_URL, ProgramView, Sound, SoundView, Switch, SwitchError},
+    panel::{ProgramView, Sound, SoundView, Switch, SwitchError},
     sound_choices::Store,
     video::CaptureClock,
 };
@@ -209,16 +209,19 @@ fn silent(programs: &BTreeSet<Program>) -> Option<String> {
 }
 
 /// Starts capturing, until the threads are stopped. `clock` must be CLOCK_MONOTONIC, the blocks'.
+/// `panel_url` is for the terminal.
 pub fn start(
     control: &Arc<Control>,
     clock: CaptureClock,
+    panel_url: String,
 ) -> Result<(AudioSource, SoundThreads), String> {
-    try_start(control, clock).inspect_err(|e| control.fail(e))
+    try_start(control, clock, panel_url).inspect_err(|e| control.fail(e))
 }
 
 fn try_start(
     control: &Arc<Control>,
     clock: CaptureClock,
+    panel_url: String,
 ) -> Result<(AudioSource, SoundThreads), String> {
     let (packets, _) = broadcast::channel(CHANNEL_CAPACITY);
     let source = AudioSource::new(packets.clone(), Arc::clone(&clock));
@@ -233,7 +236,10 @@ fn try_start(
     let stop = threads.stop_flag();
     // Not on PipeWire's thread: the encoding, nor a terminal that takes its time
     let encode = move || {
-        let mut terminal = Terminal::default();
+        let mut terminal = Terminal {
+            failed: false,
+            panel_url,
+        };
         let mut gone = false;
         loop {
             let event = events.recv_timeout(POLL);
@@ -280,9 +286,9 @@ fn try_start(
 }
 
 /// What the terminal was told, not to say it again: a PipeWire that is gone is tried every second.
-#[derive(Default)]
 struct Terminal {
     failed: bool,
+    panel_url: String,
 }
 
 impl Terminal {
@@ -306,14 +312,14 @@ impl Terminal {
                      every second"
                 )
             }),
-            Event::Programs(programs) => Some(list(programs)),
+            Event::Programs(programs) => Some(list(programs, &self.panel_url)),
             Event::Block(_) => None,
         }
     }
 }
 
 /// The programs playing, one per line, and what to know of them.
-fn list(programs: &BTreeSet<Program>) -> String {
+fn list(programs: &BTreeSet<Program>, panel_url: &str) -> String {
     if programs.is_empty() {
         return "audio: no program is playing".to_owned();
     }
@@ -331,7 +337,7 @@ fn list(programs: &BTreeSet<Program>) -> String {
         text += &format!("\naudio: WARNING: {silent}");
     }
     if programs.iter().any(can_switch) {
-        text += &format!("\naudio: turn programs on and off at {PANEL_URL}");
+        text += &format!("\naudio: turn programs on and off at {panel_url}");
     }
     text
 }
@@ -358,6 +364,13 @@ mod tests {
         control
     }
 
+    fn terminal() -> Terminal {
+        Terminal {
+            failed: false,
+            panel_url: "http://127.0.0.1:8787".to_owned(),
+        }
+    }
+
     #[test]
     fn test_the_list_says_who_is_captured_and_why_the_others_are_not() {
         let programs = BTreeSet::from([
@@ -369,7 +382,7 @@ mod tests {
             program("Firefox", None),
             program("mpv", Some(Reason::TurnedOff)),
         ]);
-        let text = Terminal::default().text(&Event::Programs(programs));
+        let text = terminal().text(&Event::Programs(programs));
         assert_eq!(
             text,
             Some(format!(
@@ -379,7 +392,7 @@ mod tests {
                  audio: turn programs on and off at http://127.0.0.1:8787"
             ))
         );
-        let none = Terminal::default().text(&Event::Programs(BTreeSet::new()));
+        let none = terminal().text(&Event::Programs(BTreeSet::new()));
         assert_eq!(none.as_deref(), Some("audio: no program is playing"));
     }
 
@@ -395,7 +408,7 @@ mod tests {
             control(&folder, &programs).view().silent.as_deref(),
             Some(why)
         );
-        assert!(list(&programs.into()).contains(&format!("WARNING: {why}")));
+        assert!(list(&programs.into(), "").contains(&format!("WARNING: {why}")));
         // Nothing playing, or something in: there is nothing to explain
         for programs in [vec![], vec![discord, program("mpv", None)]] {
             assert_eq!(control(&folder, &programs).view().silent, None);
@@ -488,7 +501,7 @@ mod tests {
 
     #[test]
     fn test_a_failure_is_told_once_until_the_capture_is_back() {
-        let mut terminal = Terminal::default();
+        let mut terminal = terminal();
         let gone = Event::Disconnected("no PipeWire".to_owned());
         assert_eq!(terminal.text(&Event::Connected), None, "nothing failed yet");
         let told = terminal.text(&gone).expect("told");
@@ -506,7 +519,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "serves the panel to look at it"]
     async fn test_serves_the_panel() {
-        use crate::panel::{Panel, Phase, run_panel};
+        use crate::panel::{Panel, Phase, listen, run_panel};
         use audio_capture::graph::{Graph, Properties};
         let seconds = std::env::var("PANEL_DEMO_SECONDS").expect("for how long");
         let folder = Folder::new();
@@ -549,7 +562,13 @@ mod tests {
             viewers: Default::default(),
         };
         let sound: crate::panel::PanelSound = Some(control.clone());
-        tokio::spawn(run_panel(Arc::new(Mutex::new(panel)), sound));
+        let (listener, port) = listen().await.unwrap();
+        tokio::spawn(run_panel(
+            listener,
+            port,
+            Arc::new(Mutex::new(panel)),
+            sound,
+        ));
         let end = tokio::time::Instant::now() + Duration::from_secs(seconds.parse().unwrap());
         while tokio::time::Instant::now() < end {
             let programs = graph.plan(&control.choices.get()).programs;
@@ -571,7 +590,7 @@ mod tests {
             .unwrap();
         let clock: CaptureClock = Arc::new(screen_capture::thread::monotonic_now);
         let control = Control::new(Choices::default(), Err("a test".to_owned()));
-        let (source, _threads) = start(&control, Arc::clone(&clock)).unwrap();
+        let (source, _threads) = start(&control, Arc::clone(&clock), String::new()).unwrap();
         let mut packets = source.subscribe();
         let mut out = Vec::new();
         let end = clock() + Duration::from_secs(seconds);
@@ -616,7 +635,7 @@ mod tests {
             if cycle == 5 {
                 before = Some((open(), memory()));
             }
-            let (source, threads) = start(&control, Arc::clone(&clock)).unwrap();
+            let (source, threads) = start(&control, Arc::clone(&clock), String::new()).unwrap();
             let mut packets = source.subscribe();
             // Silence is a few bytes, but for the encoder's first packets
             let heard = async {

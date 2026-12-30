@@ -16,6 +16,7 @@ mod rtp;
 mod screen;
 mod sender_report;
 mod signaling;
+mod single_instance;
 #[cfg(all(feature = "audio", feature = "screen"))]
 mod sound_choices;
 mod tls;
@@ -31,9 +32,10 @@ use common::secret::Secret;
 use common::stop::StopSignals;
 use encoder_slot::EncoderSlot;
 use mode::Mode;
-use panel::{PanelSound, run_panel};
+use panel::{PanelSound, SharedPanel, run_panel};
 use peer::Session;
 use signaling::ServerAddr;
+use single_instance::Refused;
 use std::{collections::HashMap, env::args, process::ExitCode, sync::Arc};
 use transmission::{Transmission, stop_before_exit};
 use video::{CaptureClock, FrameSource, RateSetter};
@@ -305,7 +307,7 @@ type StartAudio = Box<dyn FnOnce(CaptureClock) -> Result<(AudioSource, SoundThre
 /// Checks what `--audio` asks for before anything starts, the portal's dialog above all: an error
 /// here is the command line's, or this build's. With it, what the panel switches.
 #[cfg(feature = "audio")]
-fn prepare_audio(options: &Options) -> Result<(StartAudio, PanelSound), String> {
+fn prepare_audio(options: &Options, panel_url: &str) -> Result<(StartAudio, PanelSound), String> {
     let choices = audio_capture::choices::Choices::new(
         &options.audio_exclude,
         &options.audio_allow,
@@ -316,16 +318,17 @@ fn prepare_audio(options: &Options) -> Result<(StartAudio, PanelSound), String> 
         {
             let control = captured_sound::Control::new(choices, sound_choices::Store::from_env());
             let sound: PanelSound = Some(control.clone());
+            let panel_url = panel_url.to_owned();
             let start = move |clock| {
                 println!("audio: capturing what the programs on this PC play, Discord never");
-                captured_sound::start(&control, clock)
+                captured_sound::start(&control, clock, panel_url)
             };
             return Ok((Box::new(start), sound));
         }
         #[cfg(not(feature = "screen"))]
         return Err("this build has no screen capture; rebuild with --features screen".to_owned());
     }
-    drop(choices);
+    drop((choices, panel_url));
     let start = |clock| {
         println!("audio: a test tone, 440 Hz on the left and 1000 Hz on the right");
         audio::start_test_tone(clock)
@@ -334,7 +337,7 @@ fn prepare_audio(options: &Options) -> Result<(StartAudio, PanelSound), String> 
 }
 
 #[cfg(not(feature = "audio"))]
-fn prepare_audio(_options: &Options) -> Result<(StartAudio, PanelSound), String> {
+fn prepare_audio(_options: &Options, _panel_url: &str) -> Result<(StartAudio, PanelSound), String> {
     Err("this build has no audio; rebuild with --features audio".to_owned())
 }
 
@@ -362,7 +365,32 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let (start_audio, sound) = match options.audio.then(|| prepare_audio(&options)).transpose() {
+    // Before anything opens, the portal's dialog and the encoder above all
+    let mut instance = match single_instance::take() {
+        Ok(instance) => instance,
+        Err(refused) => {
+            eprintln!("{}", why_not(&refused));
+            return ExitCode::FAILURE;
+        }
+    };
+    let (listener, port) = match panel::listen().await {
+        Ok(listening) => listening,
+        Err(e) => {
+            eprintln!("no port for the local panel: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = instance.set_panel(port) {
+        eprintln!("another copy will not be told where this one's panel is: {e}");
+    }
+    instance.hold_until_exit();
+    let panel_url = panel::Address::new(port).url();
+    if port != panel::PORT {
+        println!("another program has the local panel's usual address: it is at {panel_url}");
+    }
+
+    let audio = options.audio.then(|| prepare_audio(&options, &panel_url));
+    let (start_audio, sound) = match audio.transpose() {
         Ok(prepared) => prepared.unzip(),
         Err(msg) => {
             eprintln!("{msg}");
@@ -379,9 +407,16 @@ async fn main() -> ExitCode {
         }
     };
 
+    let panel = panel::creating();
+    tokio::spawn(run_panel(
+        listener,
+        port,
+        Arc::clone(&panel),
+        sound.flatten(),
+    ));
     let mut transmission = Transmission::new(EncoderSlot::new());
     let code = tokio::select! {
-        code = transmit(&mut transmission, &options, start_audio, sound.flatten(), &server, &room_secret) => code,
+        code = transmit(&mut transmission, &options, start_audio, &server, &room_secret, &panel, &panel_url) => code,
         name = stop.recv() => {
             // Without a source: the mode's menu and the portal's dialog may wait for the user
             // indefinitely
@@ -401,14 +436,31 @@ async fn main() -> ExitCode {
     code
 }
 
+/// What the person who opened a second copy is told.
+fn why_not(refused: &Refused) -> String {
+    match refused {
+        Refused::Running(Some(port)) => format!(
+            "the program is already open on this PC: its panel is at {}. Only one runs at a time",
+            panel::Address::new(*port).url()
+        ),
+        Refused::Running(None) => {
+            "the program is already open on this PC. Only one runs at a time".to_owned()
+        }
+        Refused::Unknown(why) => {
+            format!("cannot tell whether the program is already open on this PC: {why}")
+        }
+    }
+}
+
 /// The one transmission of the command line, from its source to its end.
 async fn transmit(
     transmission: &mut Transmission,
     options: &Options,
     start_audio: Option<StartAudio>,
-    sound: PanelSound,
     server: &ServerAddr,
     room_secret: &Secret,
+    panel: &SharedPanel,
+    panel_url: &str,
 ) -> ExitCode {
     // Started first so a source that cannot run (a VA-API error, the wrong kernel, a cancelled
     // portal dialog) stops the program before a room is created
@@ -416,9 +468,8 @@ async fn transmit(
         eprintln!("{msg}");
         return ExitCode::FAILURE;
     }
-    let panel = panel::creating();
-    tokio::spawn(run_panel(Arc::clone(&panel), sound));
-    match transmission.serve(server, room_secret, &panel).await {
+    let served = transmission.serve(server, room_secret, panel, panel_url);
+    match served.await {
         Ok(()) => ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("{msg}");
@@ -1128,7 +1179,7 @@ mod tests {
                 "Vesktop",
             ];
             let options = parse(&args).expect("the names are checked next");
-            let refused = prepare_audio(&options).err().expect("refused");
+            let refused = prepare_audio(&options, "").err().expect("refused");
             assert!(refused.contains("never captured"), "{refused}");
         }
     }
@@ -1136,7 +1187,7 @@ mod tests {
     #[cfg(not(feature = "audio"))]
     #[test]
     fn test_audio_needs_the_feature() {
-        let refused = prepare_audio(&options(SourceKind::File)).err();
+        let refused = prepare_audio(&options(SourceKind::File), "").err();
         assert!(refused.is_some_and(|e| e.contains("--features audio")));
     }
 

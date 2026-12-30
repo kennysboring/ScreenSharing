@@ -1,11 +1,11 @@
-//! Local control panel at http://127.0.0.1:8787: shows the room state and the viewer count, and
-//! switches the programs whose sound goes into the stream.
+//! Local control panel at http://127.0.0.1:8787, or another port if that one is taken: shows the
+//! room state and the viewer count, and switches the programs whose sound goes into the stream.
 //!
 //! Other users of this PC can connect here too: only the connections of the user that runs this are
 //! let in (see `connection_owner`), and nothing of the others' is read.
 //!
 //! Every web page open on this PC can send requests here, so all of them need a loopback
-//! connection, our Host (see [`PANEL_HOST`]) and, if they say it, our Origin; those that change
+//! connection, our Host (see [`Address`]) and, if they say it, our Origin; those that change
 //! something need the Origin, and a token that is new in every run and only our page has.
 
 use crate::connection_owner::{OnlyThisUser, Peer};
@@ -27,8 +27,11 @@ use common::{ServerToHost, ViewerId, secret::ct_eq};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
+    io,
+    net::Ipv4Addr,
     sync::{Arc, Mutex},
 };
+use tokio::net::TcpListener;
 
 #[derive(Serialize)]
 #[serde(
@@ -139,18 +142,54 @@ enum What {
     InCall,
 }
 
-/// Only on this machine: the panel shows the viewer link, which holds the room id.
-const PANEL_ADDR: &str = "127.0.0.1:8787";
-pub const PANEL_URL: &str = "http://127.0.0.1:8787";
+/// The panel's usual port. If another program has it (another user's copy, too), the next free one
+/// of [`PORTS`], and if none is, any.
+pub const PORT: u16 = 8787;
+const PORTS: u16 = 10;
 
-/// The one Host the panel answers. Anything else is refused: a page that points its own
-/// domain at 127.0.0.1 (DNS rebinding) sends its domain as Host, and could otherwise read the
-/// viewer link from the visitor's browser. No CORS headers are sent either.
-const PANEL_HOST: &str = "127.0.0.1:8787";
-/// Typed, it is sent to [`PANEL_URL`], and nothing else is answered there. A browser tries it on
-/// ::1 first, where another user can listen: a page of theirs would be of the same origin as ours,
-/// and read it from this user's own browser.
-const OTHER_HOST: &str = "localhost:8787";
+/// Where the panel is.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Address {
+    /// The one Host the panel answers. Anything else is refused: a page that points its own
+    /// domain at 127.0.0.1 (DNS rebinding) sends its domain as Host, and could otherwise read the
+    /// viewer link from the visitor's browser. No CORS headers are sent either.
+    host: String,
+    /// Typed, it is sent to [`Self::url`], and nothing else is answered there. A browser tries it
+    /// on ::1 first, where another user can listen: a page of theirs would be of the same origin
+    /// as ours, and read it from this user's own browser.
+    other_host: String,
+}
+
+impl Address {
+    pub fn new(port: u16) -> Self {
+        Self {
+            host: format!("127.0.0.1:{port}"),
+            other_host: format!("localhost:{port}"),
+        }
+    }
+
+    pub fn url(&self) -> String {
+        format!("http://{}", self.host)
+    }
+}
+
+/// Takes a port for the panel, and says which.
+pub async fn listen() -> io::Result<(TcpListener, u16)> {
+    let listener = listen_from(PORT).await?;
+    let port = listener.local_addr()?.port();
+    Ok((listener, port))
+}
+
+async fn listen_from(first: u16) -> io::Result<TcpListener> {
+    // Only on this machine: the panel shows the viewer link, which holds the room id
+    for port in first..first.saturating_add(PORTS) {
+        match TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await {
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse => {}
+            bound => return bound,
+        }
+    }
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await
+}
 
 /// Where the page puts the token. A page of another origin cannot send it without asking first
 /// (CORS), and nothing here answers that.
@@ -170,7 +209,7 @@ fn has_host(headers: &HeaderMap, expected: &str) -> bool {
 }
 
 /// Browsers say the Origin of every change, and not of the page's own reads.
-fn origin_allowed(headers: &HeaderMap, method: &Method) -> bool {
+fn origin_allowed(headers: &HeaderMap, method: &Method, address: &Address) -> bool {
     let mut origins = headers.get_all(ORIGIN).iter();
     match (origins.next(), origins.next()) {
         (None, _) => method.is_safe(),
@@ -178,20 +217,27 @@ fn origin_allowed(headers: &HeaderMap, method: &Method) -> bool {
             .to_str()
             .ok()
             .and_then(|origin| origin.strip_prefix("http://"))
-            .is_some_and(|host| host == PANEL_HOST),
+            .is_some_and(|host| host == address.host),
         _ => false,
     }
 }
 
-async fn only_our_page(request: Request, next: Next) -> Result<Response, StatusCode> {
+async fn only_our_page(
+    State(address): State<Arc<Address>>,
+    request: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
     let headers = request.headers();
-    if !from_loopback(&request) || !origin_allowed(headers, request.method()) {
+    if !from_loopback(&request) || !origin_allowed(headers, request.method(), &address) {
         return Err(StatusCode::FORBIDDEN);
     }
-    if has_host(headers, OTHER_HOST) && request.method() == Method::GET && request.uri() == "/" {
-        return Ok(Redirect::temporary(PANEL_URL).into_response());
+    if has_host(headers, &address.other_host)
+        && request.method() == Method::GET
+        && request.uri() == "/"
+    {
+        return Ok(Redirect::temporary(&address.url()).into_response());
     }
-    if !has_host(headers, PANEL_HOST) {
+    if !has_host(headers, &address.host) {
         return Err(StatusCode::FORBIDDEN);
     }
     Ok(next.run(request).await)
@@ -211,7 +257,7 @@ fn new_token() -> String {
     )
 }
 
-fn panel_router(panel: SharedPanel, sound: PanelSound, token: &str) -> Router {
+fn panel_router(panel: SharedPanel, sound: PanelSound, token: &str, address: Address) -> Router {
     let controls = Controls {
         sound,
         token: token.into(),
@@ -225,7 +271,10 @@ fn panel_router(panel: SharedPanel, sound: PanelSound, token: &str) -> Router {
         .with_state(panel)
         .merge(controls)
         .layer(DefaultBodyLimit::max(MAX_BODY))
-        .layer(middleware::from_fn(only_our_page))
+        .layer(middleware::from_fn_with_state(
+            Arc::new(address),
+            only_our_page,
+        ))
 }
 
 async fn sound_view(State(controls): State<Controls>) -> Json<Option<SoundView>> {
@@ -260,18 +309,10 @@ async fn sound_switch(State(controls): State<Controls>, request: Request) -> Res
     status.into_response()
 }
 
-pub async fn run_panel(panel: SharedPanel, sound: PanelSound) {
-    let app =
-        panel_router(panel, sound, &new_token()).into_make_service_with_connect_info::<Peer>();
-
-    let listener = match tokio::net::TcpListener::bind(PANEL_ADDR).await {
-        Ok(l) => l,
-        Err(e) => {
-            eprintln!("Error: could not bind the port: {e}");
-            return;
-        }
-    };
-
+/// Serves the panel on what [`listen`] gave.
+pub async fn run_panel(listener: TcpListener, port: u16, panel: SharedPanel, sound: PanelSound) {
+    let app = panel_router(panel, sound, &new_token(), Address::new(port))
+        .into_make_service_with_connect_info::<Peer>();
     if let Err(e) = axum::serve(OnlyThisUser::new(listener), app).await {
         eprintln!("Error in axum::serve: {e}");
     }
@@ -384,7 +425,7 @@ mod tests {
     async fn send(sound: PanelSound, peer: &str, mut request: Request) -> Response {
         let peer = Peer(peer.parse().unwrap());
         request.extensions_mut().insert(ConnectInfo(peer));
-        panel_router(live_panel(), sound, TOKEN)
+        panel_router(live_panel(), sound, TOKEN, Address::new(PORT))
             .oneshot(request)
             .await
             .unwrap()
@@ -619,12 +660,67 @@ mod tests {
         for host in ["localhost:8787", "LOCALHOST:8787"] {
             let response = get_with_host(Some(host), "/").await;
             assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
-            assert_eq!(response.headers()["location"], PANEL_URL);
+            assert_eq!(response.headers()["location"], OUR_ORIGIN);
             assert_eq!(body_of(response).await, "");
             for path in ["/api/status", "/api/sound"] {
                 let response = get_with_host(Some(host), path).await;
                 assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_on_another_port_only_that_ones_host_and_origin_count() {
+        let answer = async |host: &str, origin: Option<&str>, path: &str| {
+            let mut request = Request::get(path).header(HOST, host);
+            if let Some(origin) = origin {
+                request = request.header(ORIGIN, origin);
+            }
+            let mut request = request.body(Body::empty()).unwrap();
+            let peer = Peer(LOCAL.parse().unwrap());
+            request.extensions_mut().insert(ConnectInfo(peer));
+            let router = panel_router(live_panel(), None, TOKEN, Address::new(8790));
+            router.oneshot(request).await.unwrap()
+        };
+        let us = "127.0.0.1:8790";
+        for (host, origin, status) in [
+            (us, None, 200),
+            (us, Some("http://127.0.0.1:8790"), 200),
+            // Whoever has the usual port is another program
+            (us, Some(OUR_ORIGIN), 403),
+            ("127.0.0.1:8787", None, 403),
+            ("localhost:8787", None, 403),
+        ] {
+            let response = answer(host, origin, "/").await;
+            assert_eq!(response.status().as_u16(), status, "{host} {origin:?}");
+        }
+        let response = answer("localhost:8790", None, "/").await;
+        assert_eq!(response.headers()["location"], "http://127.0.0.1:8790");
+    }
+
+    #[tokio::test]
+    async fn test_a_taken_port_leads_to_the_next_and_then_to_any() {
+        // Ports nobody has, from one the system gave
+        let first = {
+            let any = listen_from(0).await.unwrap();
+            any.local_addr().unwrap().port()
+        };
+        if first > u16::MAX - 2 * PORTS {
+            return;
+        }
+        let mut taken = Vec::new();
+        for _ in 0..=PORTS {
+            taken.push(listen_from(first).await.unwrap());
+        }
+        let ports: Vec<u16> = taken
+            .iter()
+            .map(|listener| listener.local_addr().unwrap().port())
+            .collect();
+        let near = |port: &u16| (first..first + PORTS).contains(port);
+        assert!(ports[..5].is_sorted() && near(&ports[0]), "{ports:?}");
+        assert!(!near(ports.last().unwrap()), "{ports:?}");
+        for listener in taken {
+            assert!(listener.local_addr().unwrap().ip().is_loopback());
         }
     }
 

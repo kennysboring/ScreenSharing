@@ -10,7 +10,7 @@ use crate::{
     audio::{AudioSource, SoundThreads},
     encoder_slot::{EncoderSlot, EncoderThread, STOP_LIMIT},
     handshake,
-    panel::{PANEL_URL, Phase, SharedPanel, apply_server_message},
+    panel::{Phase, SharedPanel, apply_server_message},
     peer::{STUN_URL, Session, SessionEvents, make_offer},
     signaling::{self, ServerAddr, build_ws_request, connect_host, create_room, http_client},
     tls,
@@ -162,6 +162,7 @@ impl Transmission {
         server: &ServerAddr,
         room_secret: &Secret,
         panel: &SharedPanel,
+        panel_url: &str,
     ) -> Result<(), String> {
         let source = self.source.as_ref().ok_or("there is nothing to send")?;
         let audio = self.audio.as_ref();
@@ -184,7 +185,7 @@ impl Transmission {
         let room = create_room(&client, &server.rooms_url(), room_secret).await?;
         // The link holds the room id, the only key to the room: shown on the local panel, never
         // written to the terminal or a log
-        println!("room created; the viewer link is on the local panel: {PANEL_URL}");
+        println!("room created; the viewer link is on the local panel: {panel_url}");
 
         let request = build_ws_request(server, &room)?;
         let ws_stream = connect_host(request, tls.as_ref())
