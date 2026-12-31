@@ -1,0 +1,47 @@
+# AMD graphics cards by what encodes video on them: the only list, embedded at build time by
+# vaapi_encoder::gpu.
+#
+# From the Linux kernel's own driver, v7.3: the PCI ids and their chips are pciidlist, in
+# drivers/gpu/drm/amd/amdgpu/amdgpu_drv.c, and the block of each chip is what si.c, cik.c, vi.c
+# and amdgpu_discovery.c, beside it, set up for it (vce_v*, vcn_v*, or none that encodes).
+#
+# AMD's last chip with a VCE is VEGA20 (2018), so a new card is not missing under "vce". The driver
+# has no ids for the cards after those here: they are known by the blocks it lists for each in
+# sysfs. A card that neither knows is taken for one with a VCE, and follows accepted-kernels.txt.
+# CYAN_SKILLFISH is left out on purpose: only some of them have a block that encodes.
+#
+# One chip per line: its block (vce, vcn or none), its name, and its PCI device ids.
+vce TAHITI 6780 6784 6788 678a 6790 6791 6792 6798 6799 679a 679b 679e 679f
+vce PITCAIRN 6800 6801 6802 6806 6808 6809 6810 6811 6816 6817 6818 6819
+vce VERDE 6820 6821 6822 6823 6824 6825 6826 6827 6828 6829 682a 682b 682c 682d 682f 6830 6831 6835 6837 6838 6839 683b 683d 683f
+vce BONAIRE 6640 6641 6646 6647 6649 664d 6650 6651 6658 665c 665d 665f
+vce HAWAII 67a0 67a1 67a2 67a8 67a9 67aa 67b0 67b1 67b8 67b9 67ba 67be
+vce KAVERI 1304 1305 1306 1307 1309 130a 130b 130c 130d 130e 130f 1310 1311 1312 1313 1315 1316 1317 1318 131b 131c 131d
+vce KABINI 9830 9831 9832 9833 9834 9835 9836 9837 9838 9839 983a 983b 983c 983d 983e 983f
+vce MULLINS 9850 9851 9852 9853 9854 9855 9856 9857 9858 9859 985a 985b 985c 985d 985e 985f
+vce TONGA 6920 6921 6928 6929 692b 692f 6930 6938 6939 693b
+vce FIJI 7300 730f
+vce CARRIZO 9870 9874 9875 9876 9877
+vce STONEY 98e4
+vce POLARIS10 67c0 67c1 67c2 67c4 67c7 67c8 67c9 67ca 67cc 67cf 67d0 67d4 67df 6fdf
+vce POLARIS11 67e0 67e1 67e3 67e7 67e8 67e9 67eb 67ef 67ff
+vce POLARIS12 6980 6981 6985 6986 6987 698f 6995 6997 699f
+vce VEGAM 694c 694e 694f
+vce VEGA10 6860 6861 6862 6863 6864 6867 6868 6869 686a 686b 686c 686d 686e 686f 687f
+vce VEGA12 69a0 69a1 69a2 69a3 69af
+vce VEGA20 66a0 66a1 66a2 66a3 66a4 66a7 66af
+vcn RAVEN 15d8 15dd
+vcn RENOIR 15e7 1636 1638 164c
+vcn NAVI10 7310 7312 7318 7319 731a 731b 731e 731f
+vcn NAVI12 7360 7362
+vcn NAVI14 7340 7341 7347 734f
+vcn SIENNA_CICHLID 73a0 73a1 73a2 73a3 73a5 73a8 73a9 73ab 73ac 73ad 73ae 73af 73bf
+vcn NAVY_FLOUNDER 73c0 73c1 73c3 73da 73db 73dc 73dd 73de 73df
+vcn DIMGREY_CAVEFISH 73e0 73e1 73e2 73e3 73e8 73e9 73ea 73eb 73ec 73ed 73ef 73ff
+vcn YELLOW_CARP 164d 1681
+vcn ARCTURUS 7388 738c 738e 7390
+vcn ALDEBARAN 7408 740c 740f 7410
+none OLAND 6600 6601 6602 6603 6604 6605 6606 6607 6608 6610 6611 6613 6617 6620 6621 6623 6631
+none HAINAN 6660 6663 6664 6665 6667 666f
+none TOPAZ 6900 6901 6902 6903 6907
+none BEIGE_GOBY 7420 7421 7422 7423 7424 743f

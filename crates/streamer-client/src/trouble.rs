@@ -24,6 +24,10 @@ pub enum Kind {
     Portal,
     /// Nobody tried to encode on this kernel, where it may hang the GPU
     Kernel,
+    /// No graphics card that can be used
+    NoEncoder,
+    /// Which card would encode cannot be told
+    CardUnclear,
     /// The last encoder still runs, and no other starts beside it
     EncoderStuck,
     /// Sharing was ended outside the program (KDE's indicator)
@@ -80,6 +84,19 @@ impl fmt::Display for Trouble {
     }
 }
 
+#[cfg(feature = "vaapi")]
+impl From<vaapi_encoder::gpu::Refusal> for Trouble {
+    fn from(why: vaapi_encoder::gpu::Refusal) -> Self {
+        use vaapi_encoder::gpu::Refusal;
+        let kind = match &why {
+            Refusal::Kernel(_) => Kind::Kernel,
+            Refusal::Unsupported(_) => Kind::NoEncoder,
+            Refusal::Unclear(_) => Kind::CardUnclear,
+        };
+        Self::new(kind, why.to_string())
+    }
+}
+
 impl From<String> for Trouble {
     fn from(detail: String) -> Self {
         Self::new(Kind::Other, detail)
@@ -105,6 +122,27 @@ mod tests {
         assert!(shown.starts_with("kernel 7.2.11-arch1-1: "), "{shown}");
         assert!(shown.ends_with("Nothing was opened."), "{shown}");
         assert!(!shown.contains("unsafe") && !shown.contains("override"));
+    }
+
+    #[cfg(feature = "vaapi")]
+    #[test]
+    fn test_each_refusal_of_the_card_is_told_apart() {
+        use vaapi_encoder::gpu::{NO_DISPLAY, NO_ENCODER, Refusal, is_of_the_card};
+        for (why, kind) in [
+            (Refusal::Kernel("x".to_owned()), Kind::Kernel),
+            (Refusal::Unsupported("x".to_owned()), Kind::NoEncoder),
+            (Refusal::Unclear("x".to_owned()), Kind::CardUnclear),
+        ] {
+            assert_eq!(Trouble::from(why), Trouble::new(kind, "x"));
+        }
+        // As they come from the capture, which puts more around
+        assert!(is_of_the_card(&format!(
+            "opening the encoder: {NO_ENCODER} for"
+        )));
+        assert!(is_of_the_card(&format!(
+            "{NO_DISPLAY} on the graphics card"
+        )));
+        assert!(!is_of_the_card("vaCreateSurfaces: 0x12"));
     }
 
     #[test]

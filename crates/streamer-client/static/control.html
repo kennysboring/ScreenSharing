@@ -247,6 +247,10 @@ secret_file = ~/.config/screensharing/room-secret</pre>
       'Clique em Transmitir de novo. Se acontecer outra vez, saia da sua sessão do Linux e entre de novo.'],
     kernel: ['Este Linux ainda não foi testado', 'O programa só transmite nas versões do kernel em que foi testado, porque em outras a placa de vídeo pode travar o PC. Nada foi aberto nem transmitido.',
       'Reinicie o PC e escolha, no menu de inicialização, uma das versões testadas. A lista está nos detalhes técnicos.'],
+    noEncoder: ['Sua placa de vídeo ainda não é suportada', 'O programa precisa de uma placa AMD ou Intel que grave vídeo em H.264, e não encontrou uma que sirva neste PC. As da NVIDIA ainda não funcionam. Nada foi transmitido.',
+      'Se o PC também tem um vídeo integrado AMD ou Intel, veja se ele está ligado na BIOS. Se a sua placa é AMD ou Intel, pode faltar o driver de vídeo com H.264. Os detalhes técnicos dizem o que foi encontrado.'],
+    cardUnclear: ['Não deu para identificar a placa de vídeo', 'O programa não conseguiu saber qual placa de vídeo seria usada. Em algumas, transmitir pode travar o PC, então ele não arrisca. Nada foi aberto nem transmitido.',
+      'Reinicie o PC e tente de novo. Se acontecer outra vez, mande os detalhes técnicos para quem cuida do programa.'],
     encoderStuck: ['A transmissão anterior não terminou', 'A imagem e o link foram encerrados, mas a parte que usa a placa de vídeo não respondeu. Para não travar o PC, outra transmissão não pode começar agora.',
       'Espere um pouco: se ela terminar, esta tela muda sozinha. Se não mudar, feche o programa e abra de novo. Se ainda assim não funcionar, reinicie o PC.'],
     other: ['Algo deu errado', 'A transmissão não pôde continuar.',
@@ -255,7 +259,7 @@ secret_file = ~/.config/screensharing/room-secret</pre>
 
   // Where trying again cannot help, or is refused
   const SETTINGS = ['settingsMissing', 'settingsWrong', 'secretWrong'];
-  const NO_AGAIN = ['kernel', 'encoderStuck', ...SETTINGS];
+  const NO_AGAIN = ['kernel', 'noEncoder', 'cardUnclear', 'encoderStuck', ...SETTINGS];
 
   let shown = null; // the last status
   let screen = null;

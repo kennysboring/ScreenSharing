@@ -1,6 +1,7 @@
 //! Kernel lock: H.264 encode hangs the RX 580's VCE on kernels 7.2.2 and later (seen on
-//! 7.2.11), so encoding only runs on the kernels where it was tested, listed in
-//! `accepted-kernels.txt` (at the crate's root; the GPU scripts read the same file).
+//! 7.2.11), so there encoding only runs on the kernels where it was tested, listed in
+//! `accepted-kernels.txt` (at the crate's root; the GPU scripts read the same file). Which cards
+//! this is about is in [`crate::gpu`].
 
 /// The accepted kernels file, embedded at build time: the only list.
 const ACCEPTED_KERNELS_FILE: &str = include_str!("../accepted-kernels.txt");

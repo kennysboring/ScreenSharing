@@ -2,8 +2,8 @@
 //! CQP, CBR or VBR ([`RateControl`]), packed SPS/PPS/slice headers so the driver writes SPS/PPS
 //! in front of every IDR.
 //!
-//! Only runs on an accepted kernel (see [`crate::kernel`]): on 7.2.2+ H.264 encode hangs the
-//! RX 580's VCE.
+//! On the AMD cards with a VCE it only runs on an accepted kernel (see [`crate::gpu`]): on 7.2.2+
+//! H.264 encode hangs the RX 580's.
 
 use crate::{
     Error, Nal,
@@ -11,6 +11,7 @@ use crate::{
         MAX_FRAME_NUM, QP, Vui, build_headers, level_for, nal_type, pps_bytes, slice_header,
         split_nals, sps_bytes,
     },
+    gpu::{Card, NO_ENCODER},
     kernel,
     pacer::{FramePacer, KEEPALIVE},
     rate::{MiscKind, MiscSet, Mode, RateControl, is_filler, misc_for_frame},
@@ -141,23 +142,20 @@ pub struct Encoder {
 impl Encoder {
     pub fn open(config: &Config) -> Result<Self, Error> {
         config.validate()?;
-        let release = kernel::running_release()?;
-        if !config.allow_unsafe_kernel && !kernel::encode_allowed(&release) {
-            return Err(format!(
-                "kernel {release}: VA-API encode only runs on the kernels where it was tested \
-                 (accepted: {})",
-                kernel::accepted_list()
-            )
-            .into());
-        }
-
-        let display = Display::open().ok_or("could not open a VA-API display")?;
+        // The caller checked before the portal; here it is the very card that is opened
+        let card = Card::find()?;
+        card.check_kernel(kernel::running_release, config.allow_unsafe_kernel)?;
+        let display = card.open()?;
         if !display.query_config_profiles()?.contains(&PROFILE)
             || !display
                 .query_config_entrypoints(PROFILE)?
                 .contains(&ENTRYPOINT)
         {
-            return Err("the driver has no H.264 Constrained Baseline encoder".into());
+            return Err(format!(
+                "{NO_ENCODER} for the graphics card {card}: it cannot encode this, or the driver \
+                 was installed without H.264"
+            )
+            .into());
         }
         let mut attrs = [
             VAConfigAttrib {

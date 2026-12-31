@@ -2,11 +2,12 @@
 //! RX 580 (Mesa radeonsi, VCE).
 //!
 //! The GPU-free parts (bitstream headers, IDR scheduling, frame pacing, the size to send,
-//! synthetic frames, the kernel lock) always build and are tested by `cargo test`. The encoder
+//! synthetic frames, which card encodes, the kernel lock) always build and are tested by `cargo test`. The encoder
 //! ([`vaapi`]) and the RGB to NV12 conversion of capture buffers ([`vpp`]) are behind the `vaapi`
 //! feature, because they need libva and libclang to build.
 
 pub mod bitstream;
+pub mod gpu;
 pub mod kernel;
 pub mod pacer;
 pub mod rate;

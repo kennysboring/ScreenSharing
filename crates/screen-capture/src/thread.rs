@@ -49,6 +49,7 @@ use std::{
 use vaapi_encoder::{
     Nal,
     bitstream::{PIC_INIT_QP, nal_type, slice_qp},
+    gpu::Card,
     libva::{self, Display, Image, Surface, UsageHint, VAImageFormat},
     pacer::{FramePacer, KEEPALIVE, Reason},
     rate::RateControl,
@@ -1703,8 +1704,10 @@ fn run(
         .map_err(|e| failed("PipeWire connection", &e))?;
 
     // Replaced by the encoder's display when encoding (see State::configure)
-    let display = Display::open()
-        .ok_or_else(|| StopReason::Failed("could not open a VA-API display".to_owned()))?;
+    let display = Card::find()
+        .map_err(vaapi_encoder::Error::from)
+        .and_then(|card| card.open())
+        .map_err(|e| StopReason::Failed(e.to_string()))?;
     let nv12 = display
         .query_image_formats()
         .map_err(|e| failed("vaQueryImageFormats", &format!("{e:?}")))?

@@ -69,11 +69,10 @@ struct ChosenScreen {
     settings: Settings,
 }
 
-/// Opens the dialog. The encoder's kernel is checked first: it would refuse too, but only after
-/// the dialog.
+/// Opens the dialog. The card and its kernel are checked first: the encoder would refuse too, but
+/// only after the dialog.
 pub fn ask(settings: Settings, which: Which) -> Result<Box<dyn Dialog>, Trouble> {
-    crate::video::check_encode_kernel(settings.allow_unsafe_kernel)
-        .map_err(|e| Trouble::new(Kind::Kernel, e))?;
+    crate::video::check_card(settings.allow_unsafe_kernel)?;
     let checked = settings.rate_control.validate();
     checked.map_err(|e| e.to_string())?;
     gop_frames(settings.gop_seconds, SCREEN_FPS)?;
@@ -273,8 +272,12 @@ fn watch(
         }
         let outcome = match joined {
             Ok(Ok(outcome)) => outcome.map_err(|reason| {
-                let kind = match reason {
+                let kind = match &reason {
                     StopReason::SharingEnded => Kind::SharingEnded,
+                    // It looked fine until it was opened
+                    StopReason::Failed(why) if vaapi_encoder::gpu::is_of_the_card(why) => {
+                        Kind::NoEncoder
+                    }
                     _ => Kind::Capture,
                 };
                 Trouble::new(kind, reason.to_string())

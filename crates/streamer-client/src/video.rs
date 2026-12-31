@@ -495,8 +495,8 @@ pub async fn start_vaapi_test_source(
     rate_control: vaapi_encoder::rate::RateControl,
     pacer_factor: f64,
     allow_unsafe_kernel: bool,
-) -> Result<(FrameSource, EncoderThread), String> {
-    check_encode_kernel(allow_unsafe_kernel)?;
+) -> Result<(FrameSource, EncoderThread), crate::trouble::Trouble> {
+    check_card(allow_unsafe_kernel)?;
     let gop_frames = gop_frames(gop_seconds, VAAPI_TEST_FPS)?;
     let (keyframe_tx, keyframe_rx) = std::sync::mpsc::channel();
     let (width, height) = (1920, 1080);
@@ -567,13 +567,19 @@ pub async fn start_vaapi_test_source(
     Ok((source, encoder))
 }
 
-/// The kernel check of the sources that encode on the VCE, before anything is opened: an
-/// accepted kernel, or another with `--allow-unsafe-kernel` (then a warning).
+/// Which card encodes, and whether it may on this kernel, before anything is opened: an accepted
+/// kernel, or another with `--allow-unsafe-kernel` (then a warning), on the cards it matters to.
 #[cfg(feature = "vaapi")]
-pub fn check_encode_kernel(allow_unsafe_kernel: bool) -> Result<(), String> {
-    use vaapi_encoder::kernel::{self, KernelCheck};
-    let release = kernel::running_release().map_err(|e| format!("kernel release: {e}"))?;
-    if kernel::check_encode_kernel(&release, allow_unsafe_kernel)? == KernelCheck::Overridden {
+pub fn check_card(allow_unsafe_kernel: bool) -> Result<(), crate::trouble::Trouble> {
+    use vaapi_encoder::{
+        gpu::Card,
+        kernel::{self, KernelCheck},
+    };
+    let card = Card::find()?;
+    println!("graphics card: {card}");
+    let check = card.check_kernel(kernel::running_release, allow_unsafe_kernel)?;
+    if check == Some(KernelCheck::Overridden) {
+        let release = kernel::running_release().unwrap_or_default();
         eprintln!(
             "WARNING: kernel {release} is not an accepted kernel ({}); encoding on the VCE \
              anyway (--allow-unsafe-kernel): it may hang the GPU",
