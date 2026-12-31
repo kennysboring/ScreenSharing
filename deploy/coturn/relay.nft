@@ -1,0 +1,30 @@
+#!/usr/sbin/nft -f
+# /etc/screensharing/relay.nft: what the relay may not send. Loaded by coturn.service each time it
+# starts (so after a reboot too), and again by relay-stop.sh if it is gone.
+#
+# A table of its own: no other rule of the machine is touched, and this one only looks at what
+# coturn's user sends from the relay's ports. Loading it twice is the same as once.
+table inet screensharing_relay
+delete table inet screensharing_relay
+table inet screensharing_relay {
+    # Relay ports whose transmission has no quota left, put here by relay-stop.sh. They leave by
+    # themselves a minute after it last said so.
+    set stopped {
+        type inet_service
+        flags timeout
+    }
+    chain output {
+        type filter hook output priority filter; policy accept;
+        # Its own questions to the machine's DNS resolver, should their port fall among these (the
+        # relay itself reaches no loopback address: denied-peer-ip)
+        meta skuid "turnserver" ip daddr 127.0.0.0/8 accept
+        # Below 1024 are the services of others: DNS, NTP, SIP... never a browser or the streamer
+        meta skuid "turnserver" udp sport 49160-49200 udp dport < 1024 counter drop
+        # Refused, coturn ends the session
+        meta skuid "turnserver" udp sport @stopped counter drop
+    }
+    chain input {
+        type filter hook input priority filter; policy accept;
+        udp dport @stopped counter drop
+    }
+}

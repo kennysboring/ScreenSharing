@@ -3,6 +3,7 @@
 use crate::{
     guard::{Guard, Place},
     host::{extract_token, host_token_matches},
+    relay::Relay,
     rooms::{self, Room, SharedState},
 };
 use axum::{
@@ -60,6 +61,7 @@ pub async fn create_room(
     ConnectInfo(from): ConnectInfo<SocketAddr>,
     State(state): State<SharedState>,
     Extension(guard): Extension<Arc<Guard>>,
+    Extension(relay): Extension<Arc<Relay>>,
     Extension(secret): Extension<Arc<Secret>>,
     headers: HeaderMap,
 ) -> Result<Json<CreateRoomResponse>, StatusCode> {
@@ -89,7 +91,8 @@ pub async fn create_room(
         {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-        let room = Room::new(guard.next_number(), from.ip(), host_token);
+        let mut room = Room::new(guard.next_number(), from.ip(), host_token);
+        room.relay = relay.made(room.number, from.ip());
         rooms.0.insert(room_id, room);
     } // .lock out
 
@@ -223,6 +226,7 @@ mod tests {
             client(n),
             State(Arc::clone(state)),
             Extension(Arc::clone(guard)),
+            Extension(Arc::new(Relay::none())),
             Extension(Arc::clone(secret)),
             headers(auth),
         )
@@ -253,6 +257,7 @@ mod tests {
             client(1),
             State(Arc::clone(state)),
             Extension(guard()),
+            Extension(Arc::new(Relay::none())),
             Extension(Arc::clone(secret)),
             auth,
         )

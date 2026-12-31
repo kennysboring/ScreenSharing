@@ -2,12 +2,12 @@
 
 use crate::guard::{Guard, Place, Reading};
 use crate::keepalive::{Keepalive, KeepaliveTiming, Tick};
+use crate::relay::Relay;
 use crate::rooms::{
     CAPACITY_CHANNEL, MAX_MESSAGE_SIZE, Room, SharedState, Viewer, close_message, message_size,
     remove_viewer, say_ended,
 };
 use crate::shutdown::{Shutdown, Stopping};
-use crate::turn::{self, SharedTurn};
 use axum::Extension;
 use axum::{
     extract::{
@@ -22,8 +22,8 @@ use axum::{
 };
 use common::{
     CLOSE_ENDED, CLOSE_HOST_UNAVAILABLE, CLOSE_NO_ROOM, CLOSE_ROOM_CLOSED, CLOSE_ROOM_EXPIRED,
-    CLOSE_SERVER_SHUTTING_DOWN, Call, IceServer, ServerToHost, ServerToViewer, SignalMessage,
-    ViewerId, ViewerToServer,
+    CLOSE_SERVER_SHUTTING_DOWN, Call, ServerToHost, ServerToViewer, SignalMessage, ViewerId,
+    ViewerToServer,
 };
 use futures_util::{SinkExt, StreamExt};
 use std::{
@@ -63,17 +63,11 @@ struct Newcomer {
     call: Option<Call>,
 }
 
-/// Admits a viewer into `room`. With TURN, both sides first get the fresh `ice_servers` for
-/// this connection: the host right before ViewerJoined, the viewer as its first message.
+/// Admits a viewer into `room`. The TURN servers come to it later, with the host's offer.
 ///
 /// Who comes back with its call while its old WebSocket still seems open (a network that went away
 /// says nothing, and the server only notices up to 45 s later) takes its own place, not another.
-fn admit_viewer(
-    room: &mut Room,
-    guard: &Guard,
-    ice_servers: Option<Vec<IceServer>>,
-    who: Newcomer,
-) -> Admission {
+fn admit_viewer(room: &mut Room, guard: &Guard, who: Newcomer) -> Admission {
     let Newcomer {
         ip,
         from_there,
@@ -94,8 +88,8 @@ fn admit_viewer(
         return Admission::Unavailable;
     }
     let id = ViewerId(room.next_viewer_id);
-    // It needs free places for ViewerLeft, IceServers and ViewerJoined
-    if host.sender.capacity() < 3 {
+    // It needs free places for ViewerLeft and ViewerJoined
+    if host.sender.capacity() < 2 {
         return Admission::Unavailable;
     }
     // Last: what is refused above takes nothing from it
@@ -112,11 +106,6 @@ fn admit_viewer(
             lost: true,
         });
     }
-    if let Some(servers) = &ice_servers {
-        let _ = host.sender.try_send(ServerToHost::IceServers {
-            servers: servers.clone(),
-        });
-    }
     if host
         .sender
         .try_send(ServerToHost::ViewerJoined {
@@ -128,9 +117,6 @@ fn admit_viewer(
         return Admission::Unavailable;
     }
     let (sender, receiver) = channel::<ServerToViewer>(CAPACITY_CHANNEL);
-    if let Some(servers) = ice_servers {
-        let _ = sender.try_send(ServerToViewer::IceServers { servers });
-    }
     let viewer = Viewer {
         sender,
         ip,
@@ -167,7 +153,7 @@ pub async fn ws_viewer(
     Path(room_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
     State(state): State<SharedState>,
-    Extension(turn): Extension<SharedTurn>,
+    Extension(relay): Extension<Arc<Relay>>,
     Extension(guard): Extension<Arc<Guard>>,
     Extension(shutdown): Extension<Shutdown>,
     Extension(keepalive): Extension<KeepaliveTiming>,
@@ -177,7 +163,6 @@ pub async fn ws_viewer(
     if !same_origin(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
-    let ice_servers = turn::fresh(&turn);
     let admission = {
         // .lock in
         let mut rooms = state.lock().unwrap();
@@ -191,7 +176,15 @@ pub async fn ws_viewer(
             call: returning(&query),
         };
         let room = rooms.0.get_mut(&room_id);
-        room.map(|room| admit_viewer(room, &guard, ice_servers, who))
+        room.map(|room| {
+            let admission = admit_viewer(room, &guard, who);
+            if let Admission::Admitted(..) = admission {
+                let ip = from.ip().to_canonical();
+                let text = format!("room={} viewer ip={ip}", room.number);
+                relay.record.write(&text, true);
+            }
+            admission
+        })
     }; // .lock out
 
     let Some(admission) = admission else {
@@ -418,7 +411,7 @@ mod tests {
     fn test_a_room_without_host_refuses_the_viewer_without_taking_a_place() {
         let mut r = room(None);
         assert!(matches!(
-            admit_viewer(&mut r, &guard(), None, from(HERE, None)),
+            admit_viewer(&mut r, &guard(), from(HERE, None)),
             Admission::NoHost
         ));
         assert!(r.viewers.is_empty());
@@ -433,8 +426,7 @@ mod tests {
             sender: host_tx,
             ip: HERE,
         }));
-        let Admission::Admitted(_receiver, id) =
-            admit_viewer(&mut r, &guard(), None, from(HERE, None))
+        let Admission::Admitted(_receiver, id) = admit_viewer(&mut r, &guard(), from(HERE, None))
         else {
             panic!("should be admitted");
         };
@@ -449,43 +441,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn test_with_turn_both_sides_get_the_servers_first() {
-        let (host_tx, mut host_rx) = channel(CAPACITY_CHANNEL);
-        let mut r = room(Some(Host {
-            id: Uuid::new_v4(),
-            sender: host_tx,
-            ip: HERE,
-        }));
-        let servers = vec![IceServer {
-            urls: vec!["turn:203.0.113.7:3478".to_string()],
-            username: Some("1700021600:abc".to_string()),
-            credential: Some("cred".to_string()),
-        }];
-        let Admission::Admitted(mut viewer_rx, id) =
-            admit_viewer(&mut r, &guard(), Some(servers.clone()), from(HERE, None))
-        else {
-            panic!("should be admitted");
-        };
-        assert_eq!(
-            host_rx.try_recv(),
-            Ok(ServerToHost::IceServers {
-                servers: servers.clone()
-            })
-        );
-        assert_eq!(
-            host_rx.try_recv(),
-            Ok(ServerToHost::ViewerJoined {
-                viewer_id: id,
-                call: None
-            })
-        );
-        assert_eq!(
-            viewer_rx.try_recv(),
-            Ok(ServerToViewer::IceServers { servers })
-        );
-    }
-
     /// A viewer who has the call `id`, and the host's messages up to then read.
     fn with_call(r: &mut Room, g: &Guard, ip: IpAddr, id: &str) -> ViewerId {
         let from_there = r.viewers_from(Place::of(ip));
@@ -494,7 +449,7 @@ mod tests {
             from_there,
             call: None,
         };
-        let Admission::Admitted(_, viewer) = admit_viewer(r, g, None, who) else {
+        let Admission::Admitted(_, viewer) = admit_viewer(r, g, who) else {
             panic!("admitted");
         };
         r.called(viewer, id);
@@ -528,7 +483,7 @@ mod tests {
                     call: Some(call.clone()),
                 };
                 let old = ViewerId(round * 5 + n);
-                let Admission::Admitted(_, new) = admit_viewer(&mut r, &g, None, who) else {
+                let Admission::Admitted(_, new) = admit_viewer(&mut r, &g, who) else {
                     panic!("round {round}, viewer {n}");
                 };
                 assert_eq!(new, ViewerId(old.0 + 5));
@@ -552,7 +507,7 @@ mod tests {
             live: true,
         };
         for call in [None, Some(stranger)] {
-            let refused = admit_viewer(&mut r, &g, None, from(HERE, call));
+            let refused = admit_viewer(&mut r, &g, from(HERE, call));
             assert!(matches!(refused, Admission::Unavailable));
         }
     }
@@ -571,9 +526,9 @@ mod tests {
             from_there,
             call: None,
         };
-        let refused = admit_viewer(&mut r, &g, None, who(15));
+        let refused = admit_viewer(&mut r, &g, who(15));
         assert!(matches!(refused, Admission::Unavailable));
-        let last = admit_viewer(&mut r, &g, None, who(14));
+        let last = admit_viewer(&mut r, &g, who(14));
         assert!(matches!(last, Admission::Admitted(..)));
     }
 
@@ -587,12 +542,12 @@ mod tests {
         }));
         for _ in 0..5 {
             assert!(matches!(
-                admit_viewer(&mut r, &guard(), None, from(HERE, None)),
+                admit_viewer(&mut r, &guard(), from(HERE, None)),
                 Admission::Admitted(..)
             ));
         }
         assert!(matches!(
-            admit_viewer(&mut r, &guard(), None, from(HERE, None)),
+            admit_viewer(&mut r, &guard(), from(HERE, None)),
             Admission::Unavailable
         ));
         assert_eq!(r.viewers.len(), 5);
@@ -633,7 +588,7 @@ mod tests {
         ));
         let app = Router::new()
             .route("/ws/viewer/{room_id}", get(ws_viewer))
-            .layer(Extension(SharedTurn::new(None)))
+            .layer(Extension(Arc::new(Relay::none())))
             .layer(Extension(guard()))
             .layer(Extension(Shutdown::new()))
             .layer(Extension(KeepaliveTiming {
@@ -856,7 +811,7 @@ mod tests {
         }
         let mut next = {
             let mut guard = state.lock().unwrap();
-            crate::rooms::register_host(guard.0.get_mut("r").unwrap(), HERE, None).0
+            crate::rooms::register_host(guard.0.get_mut("r").unwrap(), HERE).0
         };
         assert_eq!(
             next.recv().await,

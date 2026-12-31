@@ -76,8 +76,8 @@ pub enum ServerToHost {
     /// The room reached its maximum lifetime. Never sent as JSON: the server closes the
     /// WebSocket with code [`CLOSE_ROOM_EXPIRED`] instead.
     RoomExpired,
-    /// TURN servers with fresh temporary credentials, for the next peer connections (sent
-    /// when the host connects and before each ViewerJoined)
+    /// TURN servers with fresh temporary credentials, for the next peer connections. The server
+    /// no longer sends it: the relay is the viewer's alone
     IceServers { servers: Vec<IceServer> },
 }
 
@@ -121,10 +121,15 @@ pub enum ServerToViewer {
     /// The host closed the room. Never sent as JSON: the server closes the WebSocket with code
     /// [`CLOSE_ROOM_CLOSED`] instead.
     RoomClosed,
-    /// TURN servers with fresh temporary credentials, sent first to an admitted viewer
+    /// TURN servers with fresh temporary credentials, sent before each offer
     IceServers {
         servers: Vec<IceServer>,
+        /// There is a relay, but its quota is over
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        relay_over: bool,
     },
+    /// The relay's quota is over: who watches through it cannot go on
+    RelayOver,
 }
 
 /// A STUN or TURN server for a peer connection, as RTCIceServer takes it. The credential is a
@@ -637,6 +642,7 @@ mod tests {
                 username: Some("1700000000:abc".to_string()),
                 credential: Some("c2VjcmV0LXBhc3N3b3Jk".to_string()),
             }],
+            relay_over: false,
         };
         let json = serde_json::to_string(&message).unwrap();
         assert_eq!(

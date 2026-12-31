@@ -28,10 +28,18 @@ Environment=SCREENSHARING_TURN_SECRET_FILE=%d/turn-secret
 RuntimeDirectory=screensharing
 RuntimeDirectoryMode=0700
 Environment=SCREENSHARING_ADMIN_SOCKET=/run/screensharing/admin.sock
-# The blocked addresses, kept across restarts
-StateDirectory=screensharing/signaling
+# The blocked addresses, the relay's count and the record, kept across restarts: only this user and
+# root can enter
+StateDirectory=screensharing/signaling screensharing/signaling/record
 StateDirectoryMode=0700
 Environment=SCREENSHARING_BLOCKS_FILE=/var/lib/screensharing/signaling/blocks
+# The relay's quotas (README, "The relay's quotas"): what coturn's meter says, the month's total of the
+# traffic cutoff, and the ports for relay-stop.sh
+Environment=SCREENSHARING_RELAY_USAGE_DIR=/run/screensharing-relay
+Environment=SCREENSHARING_TRAFFIC_DIR=/var/lib/screensharing/traffic
+Environment=SCREENSHARING_RELAY_FILE=/var/lib/screensharing/signaling/relay
+Environment=SCREENSHARING_RELAY_STOP_FILE=/run/screensharing/stopped-relays
+Environment=SCREENSHARING_RECORD_DIR=/var/lib/screensharing/signaling/record
 
 # Ports 443 and 80 without running as root
 AmbientCapabilities=CAP_NET_BIND_SERVICE

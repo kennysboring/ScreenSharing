@@ -469,19 +469,19 @@ impl Guard {
         let Some(file) = &self.file else {
             return Ok(());
         };
-        write_whole(file, &state_text(inner)).map_err(|e| format!("{}: {e}", file.display()))
+        write_whole(file, &state_text(inner), 0o600).map_err(|e| format!("{}: {e}", file.display()))
     }
 }
 
 /// Replaces `file` at once: whoever reads it finds the old text or the new, whatever happens.
-fn write_whole(file: &Path, text: &str) -> std::io::Result<()> {
+pub fn write_whole(file: &Path, text: &str, mode: u32) -> std::io::Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
     let new = file.with_extension("new");
     let mut out = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o600)
+        .mode(mode)
         .open(&new)?;
     out.write_all(text.as_bytes())?;
     out.sync_all()?;

@@ -38,6 +38,7 @@ resolved-screensharing.conf)"
 
 # The CLI, and the file that holds the secret
 grep -qx no-cli "$running" || fail "no-cli is missing"
+grep -qx relay-threads=1 "$running" || fail "relay-threads=1 is missing"
 [[ -z $(ss -Hltn 'sport = :5766') ]] || fail "the CLI is listening"
 [[ $(stat -c '%a %U' "$running") == "600 turnserver" ]] || fail "mode or owner of $running"
 
@@ -46,6 +47,12 @@ verify=(-servername "$name" -verify_hostname "$name")
 [[ $name =~ ^[0-9.]+$ ]] && verify=(-verify_ip "$name")
 openssl s_client -connect "$private_ip:5349" "${verify[@]}" -verify_return_error </dev/null 2>/dev/null |
     grep 'Verify return code: 0 (ok)' || fail "the certificate on TCP 5349"
+
+# The relay's own firewall rules, and the count of what it sends
+nft list table inet screensharing_relay >/dev/null 2>&1 || fail "the firewall table screensharing_relay"
+sleep 6
+[[ -n $(find /run/screensharing-relay -name '*.json' -newermt '-10 seconds') ]] ||
+    fail "nobody counts the relay's traffic"
 
 # denied-peer-ip, with a TURN client. A credential of 2 minutes for each target: the allocations
 # outlive the client and would use up user-quota

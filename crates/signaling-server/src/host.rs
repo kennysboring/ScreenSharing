@@ -2,12 +2,12 @@
 
 use crate::guard::{Guard, Reading};
 use crate::keepalive::{Keepalive, KeepaliveTiming, Tick};
+use crate::relay::{Given, Relay};
 use crate::rooms::{
     MAX_MESSAGE_SIZE, SharedState, is_current_host, register_host, remove_viewer, unregister_host,
 };
 use crate::rooms::{close_message, message_size, say_ended};
 use crate::shutdown::{Shutdown, Stopping};
-use crate::turn::{self, SharedTurn};
 use axum::Extension;
 use axum::{
     extract::{
@@ -31,7 +31,7 @@ pub async fn ws_host(
     ConnectInfo(from): ConnectInfo<SocketAddr>,
     Path(room_id): Path<String>,
     State(state): State<SharedState>,
-    Extension(turn): Extension<SharedTurn>,
+    Extension(relay): Extension<Arc<Relay>>,
     Extension(guard): Extension<Arc<Guard>>,
     Extension(shutdown): Extension<Shutdown>,
     Extension(keepalive): Extension<KeepaliveTiming>,
@@ -39,7 +39,6 @@ pub async fn ws_host(
     ws: WebSocketUpgrade,
 ) -> Result<response::Response, StatusCode> {
     let token = extract_token(&header).ok_or(StatusCode::UNAUTHORIZED)?;
-    let ice_servers = turn::fresh(&turn);
 
     let (receiver, id) = {
         // .lock in
@@ -63,7 +62,7 @@ pub async fn ws_host(
             return Err(StatusCode::UNAUTHORIZED);
         }
 
-        register_host(room, from.ip(), ice_servers)
+        register_host(room, from.ip())
     }; // .lock out
 
     let stopping = shutdown.listener();
@@ -71,7 +70,7 @@ pub async fn ws_host(
         .max_message_size(MAX_MESSAGE_SIZE)
         .on_upgrade(move |socket| {
             web_socket_upgrade_host(
-                socket, receiver, id, state, room_id, stopping, keepalive, guard,
+                socket, receiver, id, state, room_id, stopping, keepalive, guard, relay,
             )
         }))
 }
@@ -86,6 +85,7 @@ async fn web_socket_upgrade_host(
     mut stopping: Stopping,
     keepalive: KeepaliveTiming,
     guard: Arc<Guard>,
+    relay: Arc<Relay>,
 ) {
     println!("WebSocket established");
 
@@ -124,7 +124,7 @@ async fn web_socket_upgrade_host(
                     reading.came(message_size(message));
                 }
                 match ws_stream {
-                    Some(Ok(Message::Text(msg))) => if !handle_host_message(&msg, &state, &room_id, id_host) { break; },
+                    Some(Ok(Message::Text(msg))) => if !handle_host_message(&msg, &state, &relay, &room_id, id_host) { break; },
                     Some(Ok(Message::Pong(_))) => keepalive.pong(),
                     Some(Ok(Message::Close(_))) => break,
                     Some(Err(_)) => break,
@@ -171,7 +171,13 @@ fn ice_ufrag(sdp: &str) -> Option<&str> {
     ufrag.split_whitespace().next().filter(|u| u.len() <= 256)
 }
 
-fn handle_host_message(msg: &str, state: &SharedState, room_id: &str, id_host: Uuid) -> bool {
+fn handle_host_message(
+    msg: &str,
+    state: &SharedState,
+    relay: &Relay,
+    room_id: &str,
+    id_host: Uuid,
+) -> bool {
     let (to, signal_message) = match serde_json::from_str::<HostToServer>(msg) {
         Ok(HostToServer::SignalToViewer { to, message }) => match message {
             SignalMessage::Offer { .. } | SignalMessage::Ice { .. } => (to, message),
@@ -201,6 +207,15 @@ fn handle_host_message(msg: &str, state: &SharedState, room_id: &str, id_host: U
             return true;
         };
 
+        // With each offer, TURN servers of its own: the page makes a new connection for it
+        if let SignalMessage::Offer { .. } = &signal_message
+            && let Some(Given { servers, over }) = relay.give(&room.relay, viewer.ip)
+        {
+            let _ = viewer.sender.try_send(ServerToViewer::IceServers {
+                servers,
+                relay_over: over,
+            });
+        }
         let server_message = ServerToViewer::SignalFromHost {
             message: signal_message,
         };
@@ -371,7 +386,13 @@ mod tests {
         let json = format!(
             r#"{{"type":"signalToViewer","to":0,"message":{{"type":"offer","sdp":"{sdp}"}}}}"#
         );
-        assert!(handle_host_message(&json, &state, "room", host_id));
+        assert!(handle_host_message(
+            &json,
+            &state,
+            &Relay::none(),
+            "room",
+            host_id
+        ));
         let rooms = state.lock().unwrap();
         let room = &rooms.0["room"];
         assert_eq!(room.viewers[&ViewerId(0)].call.as_deref(), Some("Ab+/"));
@@ -391,7 +412,7 @@ mod tests {
         let state = room_with_channels(host_id, host_tx, viewer_tx);
 
         let json = r#"{"type":"signalToViewer","to":0,"message":{"type":"offer","sdp":"x"}}"#;
-        let result = handle_host_message(json, &state, "room", host_id);
+        let result = handle_host_message(json, &state, &Relay::none(), "room", host_id);
 
         assert!(result);
         let received = viewer_rx.try_recv().expect("viewer should receive message");
@@ -430,7 +451,13 @@ mod tests {
             r#"{"type":"signalToViewer","to":1,"message":{"type":"ice","candidate":"","sdpMid":"0","sdpMLineIndex":0,"usernameFragment":"u"}}"#,
         ];
         for json in sent {
-            assert!(handle_host_message(json, &state, "room", host_id));
+            assert!(handle_host_message(
+                json,
+                &state,
+                &Relay::none(),
+                "room",
+                host_id
+            ));
         }
 
         let ice = |candidate: &str| ServerToViewer::SignalFromHost {
@@ -469,7 +496,7 @@ mod tests {
         let state = room_with_channels(host_id, host_tx, viewer_tx);
 
         let json = r#"{"type":"signalToViewer","to":0,"message":{"type":"answer","sdp":"x"}}"#;
-        let result = handle_host_message(json, &state, "room", host_id);
+        let result = handle_host_message(json, &state, &Relay::none(), "room", host_id);
 
         assert!(!result);
         assert!(viewer_rx.try_recv().is_err());
@@ -484,7 +511,7 @@ mod tests {
         let state = room_with_channels(host_id, host_tx, viewer_tx);
 
         let json = "invalid_json";
-        let result = handle_host_message(json, &state, "room", host_id);
+        let result = handle_host_message(json, &state, &Relay::none(), "room", host_id);
 
         assert!(!result);
         assert!(viewer_rx.try_recv().is_err());
@@ -499,7 +526,7 @@ mod tests {
         let state = room_with_channels(host_id, host_tx, viewer_tx);
 
         let json = r#"{"type":"signalToViewer","to":99,"message":{"type":"offer","sdp":"x"}}"#;
-        let result = handle_host_message(json, &state, "room", host_id);
+        let result = handle_host_message(json, &state, &Relay::none(), "room", host_id);
 
         assert!(result);
         assert!(viewer_rx.try_recv().is_err());
@@ -515,7 +542,7 @@ mod tests {
         let state = room_with_channels(host_id, host_tx, viewer_tx);
 
         let json = r#"{"type":"signalToViewer","to":0,"message":{"type":"offer","sdp":"x"}}"#;
-        let result = handle_host_message(json, &state, "room", different_host_id);
+        let result = handle_host_message(json, &state, &Relay::none(), "room", different_host_id);
 
         assert!(!result);
         assert!(viewer_rx.try_recv().is_err());
@@ -536,7 +563,7 @@ mod tests {
         let state = room_with_channels(host_id, host_tx, viewer_tx);
 
         let json = r#"{"type":"signalToViewer","to":0,"message":{"type":"offer","sdp":"x"}}"#;
-        let result = handle_host_message(json, &state, "room", host_id);
+        let result = handle_host_message(json, &state, &Relay::none(), "room", host_id);
 
         assert!(result);
 
@@ -575,7 +602,7 @@ mod tests {
         let state = room_with_channels(host_id, host_tx, viewer_tx);
 
         let json = r#"{"type":"signalToViewer","to":0,"message":{"type":"offer","sdp":"x"}}"#;
-        let result = handle_host_message(json, &state, "nonexistent_room", host_id);
+        let result = handle_host_message(json, &state, &Relay::none(), "nonexistent_room", host_id);
 
         assert!(result);
         assert!(viewer_rx.try_recv().is_err());

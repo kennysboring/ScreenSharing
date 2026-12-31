@@ -32,10 +32,15 @@ fn new_guard(limits: Limits) -> Arc<Guard> {
 }
 
 fn start(guard: Arc<Guard>) -> Server {
+    start_with(guard, Relay::none())
+}
+
+fn start_with(guard: Arc<Guard>, relay: Relay) -> Server {
+    let relay = Arc::new(relay);
     let state: SharedState = Arc::new(Mutex::new(AllRooms(HashMap::new())));
     let secret = Arc::new(Secret::new(SECRET.to_owned()).unwrap());
     let shutdown = Shutdown::new();
-    let app = routes(Arc::clone(&guard), secret, Arc::new(None), &shutdown);
+    let app = routes(Arc::clone(&guard), secret, Arc::clone(&relay), &shutdown);
     let app = app.with_state(Arc::clone(&state));
     let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -50,7 +55,11 @@ fn start(guard: Arc<Guard>) -> Server {
     tokio::spawn(server.serve(app.into_make_service_with_connect_info::<SocketAddr>()));
     Server {
         addr,
-        admin: Admin { state, guard },
+        admin: Admin {
+            state,
+            guard,
+            relay,
+        },
         handle,
         shutdown,
     }
@@ -484,7 +493,11 @@ async fn test_a_closed_room_is_over_for_everybody_and_does_not_come_back() {
         .find(|line| line.ends_with("127.0.0.2"))
         .unwrap();
     let columns: Vec<&str> = line.split_whitespace().collect();
-    assert_eq!(columns[1..], ["0m", "5", "127.0.0.2"], "{list}");
+    assert_eq!(
+        columns[1..],
+        ["0m", "5", "0.00", "GB", "127.0.0.2"],
+        "{list}"
+    );
     assert_eq!(list.lines().count(), 3);
 
     assert!(server.order("close 1").is_err(), "no such number");
@@ -621,4 +634,116 @@ async fn test_the_administrators_socket() {
     let listener = admin::listen(&path).unwrap();
     tokio::spawn(admin::serve_only(listener, server.admin.clone(), us + 1));
     assert_eq!(ask(r#"["rooms"]"#).await, "");
+}
+
+/// With TURN: the page gets servers of its own with every offer, and the host none. A quota that is
+/// over goes to every page of the room, and to who comes later.
+#[tokio::test]
+async fn test_the_relay_is_the_viewers_and_only_while_there_is_quota() {
+    use crate::{
+        guard::unix_now,
+        relay::{Files, Quotas},
+        relay_meter::{Session, Usage},
+    };
+    let dir = std::env::temp_dir().join(format!("relay-server-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&dir).unwrap();
+    let files = Files {
+        usage: Some(dir.clone()),
+        ..Files::default()
+    };
+    let count = |sessions: std::collections::BTreeMap<String, Session>| {
+        let usage = Usage {
+            beat: unix_now(),
+            sessions,
+            ..Usage::default()
+        };
+        let text = serde_json::to_string(&usage).unwrap();
+        guard::write_whole(&dir.join("one.json"), &text, 0o600).unwrap();
+    };
+    count(Default::default());
+    let secret = std::ffi::OsStr::new("turn-shared-secret-for-tests-0123456789");
+    let urls = std::ffi::OsStr::new("turn:203.0.113.7:3478");
+    let turn = turn::TurnConfig::load(Some(secret), None, Some(urls), None).unwrap();
+    let quotas = Quotas {
+        transmission: 1000,
+        ..Quotas::default()
+    };
+    let relay = Relay::new(turn, quotas, files, Record::new(None, 1));
+    let server = start_with(new_guard(Limits::default()), relay);
+    let admin = &server.admin;
+    let run = relay::run(Arc::clone(&admin.relay), Arc::clone(&admin.state));
+    let run = tokio::spawn(run);
+
+    async fn told(viewer: &mut Socket) -> serde_json::Value {
+        let next = async {
+            loop {
+                if let Some(Ok(Message::Text(text))) = viewer.next().await {
+                    return serde_json::from_str(&text).unwrap();
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(4), next)
+            .await
+            .expect("a message")
+    }
+
+    let room = server.make(client(1)).await.unwrap();
+    let mut host = server.host(client(1), &room).await.unwrap();
+    assert!(matches!(
+        heard(&mut host).await,
+        ServerToHost::ViewerList { .. }
+    ));
+    let mut viewer = server.viewer(client(2), &room, "").await.unwrap();
+    // `call_next` reads up to ViewerJoined; here it must be the very next message
+    let ServerToHost::ViewerJoined { viewer_id: to, .. } = heard(&mut host).await else {
+        panic!("something before ViewerJoined");
+    };
+    let offer = |to| {
+        let sdp = "v=0\r\na=ice-ufrag:abcd\r\n".to_owned();
+        let message = SignalMessage::Offer { sdp };
+        let offer = HostToServer::SignalToViewer { to, message };
+        Message::Text(serde_json::to_string(&offer).unwrap().into())
+    };
+    host.send(offer(to)).await.unwrap();
+    let servers = told(&mut viewer).await;
+    assert_eq!(servers["type"], "iceServers");
+    assert_eq!(servers["relayOver"], serde_json::Value::Null);
+    let user = servers["servers"][0]["username"].as_str().unwrap();
+    assert!(!user.contains(&room.room_id));
+    assert_eq!(told(&mut viewer).await["type"], "signalFromHost");
+
+    let session = Session {
+        user: user.to_owned(),
+        bytes: 1000,
+        ..Session::default()
+    };
+    count([("1".to_owned(), session)].into());
+    assert_eq!(told(&mut viewer).await["type"], "relayOver");
+    host.send(offer(to)).await.unwrap();
+    let servers = told(&mut viewer).await;
+    assert_eq!(servers["relayOver"], true);
+    assert_eq!(
+        servers["servers"],
+        serde_json::json!([{"urls": ["stun:203.0.113.7:3478"]}])
+    );
+    assert_eq!(told(&mut viewer).await["type"], "signalFromHost");
+
+    // The administrator frees it
+    let number = server.numbers()[0];
+    assert!(server.order(&format!("free {}", number + 1)).is_err());
+    server.order(&format!("free {number}")).unwrap();
+    host.send(offer(to)).await.unwrap();
+    assert_eq!(
+        told(&mut viewer).await["servers"][0]["urls"][0],
+        urls.to_str().unwrap()
+    );
+    assert!(server.order("rooms").unwrap().contains("0.00 GB free"));
+    assert!(
+        server
+            .order("usage")
+            .unwrap()
+            .contains("free of the quotas")
+    );
+    run.abort();
+    std::fs::remove_dir_all(dir).unwrap();
 }

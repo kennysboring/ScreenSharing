@@ -5,6 +5,9 @@ mod guard;
 mod host;
 mod keepalive;
 mod limits;
+mod record;
+mod relay;
+mod relay_meter;
 mod rooms;
 mod shutdown;
 mod tls;
@@ -22,6 +25,8 @@ use axum::{
 use common::{secret::Secret, stop::StopSignals};
 use config::Config;
 use guard::Guard;
+use record::Record;
+use relay::Relay;
 use rooms::{AllRooms, SharedState, sweep_expired_rooms};
 use shutdown::{DRAIN_TIMEOUT, Shutdown};
 use std::{
@@ -44,6 +49,19 @@ async fn main() -> std::process::ExitCode {
                 println!("{text}");
                 std::process::ExitCode::SUCCESS
             }
+            Err(why) => {
+                eprintln!("{why}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
+    // Part of coturn's service: it only reads that one's log
+    if let Some(("relay-meter", rest)) = args
+        .split_first()
+        .map(|(first, rest)| (first.as_str(), rest))
+    {
+        return match relay_meter::command(rest) {
+            Ok(()) => std::process::ExitCode::SUCCESS,
             Err(why) => {
                 eprintln!("{why}");
                 std::process::ExitCode::FAILURE
@@ -80,6 +98,10 @@ async fn main() -> std::process::ExitCode {
         limits,
         admin_socket,
         blocks_file,
+        quotas,
+        relay_files,
+        record_directory,
+        record_max_mb,
     } = config;
 
     let mutex: SharedState = Arc::new(Mutex::new(AllRooms(HashMap::new())));
@@ -92,6 +114,15 @@ async fn main() -> std::process::ExitCode {
         Arc::clone(&guard),
         room_max_lifetime,
     ));
+    let record = Record::new(record_directory, record_max_mb);
+    let relay = Arc::new(Relay::new(turn, quotas, relay_files, record));
+    if relay.has_turn() && !relay.counts() {
+        eprintln!(
+            "signaling-server: no {}: the relay has no quotas",
+            config::RELAY_USAGE_ENV
+        );
+    }
+    tokio::spawn(relay::run(Arc::clone(&relay), Arc::clone(&mutex)));
     if let Some(path) = admin_socket {
         let listener = match admin::listen(&path) {
             Ok(listener) => listener,
@@ -103,14 +134,15 @@ async fn main() -> std::process::ExitCode {
         let admin = Admin {
             state: Arc::clone(&mutex),
             guard: Arc::clone(&guard),
+            relay: Arc::clone(&relay),
         };
         tokio::spawn(admin::serve(listener, admin));
     }
 
-    let turn: turn::SharedTurn = Arc::new(turn);
     let shutdown = Shutdown::new();
     let handle = Handle::new();
-    let app = routes(Arc::clone(&guard), Arc::new(room_secret), turn, &shutdown).with_state(mutex);
+    let counting = Arc::clone(&relay);
+    let app = routes(Arc::clone(&guard), Arc::new(room_secret), relay, &shutdown).with_state(mutex);
 
     // One count shared by every listener: the limit is per client IP, whatever the port
     let limit = limits::IpLimit::new(max_connections_per_ip, max_connections, guard);
@@ -155,6 +187,7 @@ async fn main() -> std::process::ExitCode {
             DRAIN_TIMEOUT.as_secs()
         );
     }
+    counting.stop();
     eprintln!("signaling-server: stopped");
     std::process::ExitCode::SUCCESS
 }
@@ -163,7 +196,7 @@ async fn main() -> std::process::ExitCode {
 fn routes(
     guard: Arc<Guard>,
     room_secret: Arc<Secret>,
-    turn: turn::SharedTurn,
+    relay: Arc<Relay>,
     shutdown: &Shutdown,
 ) -> Router<SharedState> {
     Router::new()
@@ -174,7 +207,7 @@ fn routes(
         .route("/ws/host/{room_id}", get(host::ws_host))
         .route("/ws/viewer/{room_id}", get(viewer::ws_viewer))
         .layer(Extension(room_secret))
-        .layer(Extension(turn))
+        .layer(Extension(relay))
         .layer(Extension(shutdown.clone()))
         .layer(Extension(keepalive::KeepaliveTiming::default()))
         .layer(Extension(Arc::clone(&guard)))

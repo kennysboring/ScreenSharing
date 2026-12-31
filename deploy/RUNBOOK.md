@@ -746,3 +746,93 @@ systemctl is-active signaling-server traffic-cutoff.timer
 echo "BLOCK A.5 OK"
 )
 ```
+
+## Deploy B: the relay's credentials, quotas and record
+
+Once, over deploy A. The relay is the viewer's alone, does not reach ports below 1024, and is counted:
+so much for a transmission, an address and a day. It replaces the signaling server and its unit, adds to
+coturn's configuration and service, and adds a step to the traffic cutoff's; the 90 and 95 GB stay. It
+installs the package `nftables` if it is not there, and leaves that one's own service off. No port is
+opened. What each part does, and how to change it, is in the README, "The relay's quotas".
+
+**With nobody watching**: it restarts the signaling server and coturn. The streamer in use goes on
+working, without an update.
+
+First U.1, on the PC.
+
+### B.1 PC: send
+
+Into a directory of its own: nothing is replaced yet.
+
+```sh
+(
+set -euo pipefail
+D=SERVER_NAME
+[[ $D == *.* ]] || { echo "ERROR: put the domain in D="; exit 1; }
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+cp target/x86_64-unknown-linux-musl/release/signaling-server "$T/"
+cp deploy/systemd/signaling-server.service deploy/systemd/traffic-cutoff.service "$T/"
+cp deploy/coturn/{coturn-screensharing.conf,turnserver.conf.template,relay.nft} "$T/"
+cp deploy/scripts/{coturn-config,coturn-check,coturn-start,relay-stop,deploy-b}.sh "$T/"
+(cd "$T" && sha256sum -- * > SHA256SUMS)
+ssh -i ~/.ssh/screensharing admin@$D mkdir -p screensharing/deploy-b
+scp -i ~/.ssh/screensharing "$T"/* "admin@${D}:screensharing/deploy-b/"
+ssh -i ~/.ssh/screensharing admin@$D 'cd screensharing/deploy-b && sha256sum -c SHA256SUMS'
+echo "BLOCK B.1 OK"
+)
+```
+
+### B.2 Server: install, check, and back by itself if something fails
+
+`ssh -i ~/.ssh/screensharing admin@SERVER_NAME`, then one command, which takes about half a minute:
+
+```sh
+sudo bash screensharing/deploy-b/deploy-b.sh SERVER_NAME
+```
+
+It ends with `DEPLOY B OK`. At the first check that fails, or if the connection drops, it puts back
+what was there, kept in `/usr/local/lib/screensharing/before-b`, and ends with an `ERROR` that says
+why; if the connection dropped, `sudo journalctl -t deploy-b` says how it ended. Run again after it
+worked, it changes nothing.
+
+### B.3 Check
+
+On the PC, U.4, unchanged. Then on the server, the renewal of the certificate, which the new firewall
+rules must not touch (this one saves nothing):
+
+```sh
+sudo certbot renew --dry-run
+```
+
+Then stream as always (U.7) to a page of your own with `#relay` at the end of the link, some 2 minutes,
+and see it counted, a few seconds late:
+
+```sh
+sudo signaling-server admin usage
+sudo signaling-server admin rooms
+```
+
+The RELAY column goes up by some 45 MB a minute at 6 Mbit/s. A second page, without `#relay`, on the same
+network, leaves it as it is. Last, a viewer on mobile data: whether it needs the relay now is in its
+`#stats` ("path").
+
+### B.4 Server: a room without quotas, and the record
+
+```sh
+sudo signaling-server admin rooms          # its number
+sudo signaling-server admin free NUMBER    # no relay quota until it closes; the 90 GB still count
+sudo ls /var/lib/screensharing/signaling/record
+sudo cat /var/lib/screensharing/signaling/record/YYYY-MM-DD.log
+```
+
+### B.5 Server: back to before deploy B
+
+Only if needed, with nobody watching. **It deletes the 30-day record**, whose old days the version
+before would never remove: copy it first if you need it. The count of the relay is kept.
+
+```sh
+sudo bash screensharing/deploy-b/deploy-b.sh SERVER_NAME back
+```
+
+It ends with `DEPLOY B UNDONE`.

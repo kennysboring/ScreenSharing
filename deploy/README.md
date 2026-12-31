@@ -23,7 +23,8 @@ stages: the web server first, coturn later. This file has the reasons and the me
 | `systemd/resolved-screensharing.conf` | `/etc/systemd/resolved.conf.d/screensharing.conf` |
 | `coturn/turnserver.conf.template` | `/etc/coturn/turnserver.conf.template` (fill in the IPs) |
 | `coturn/coturn-screensharing.conf` | `/etc/systemd/system/coturn.service.d/screensharing.conf` |
-| `scripts/*.sh` | `/usr/local/lib/screensharing/` (mode 0755, owner root) |
+| `coturn/relay.nft` | `/etc/screensharing/relay.nft` |
+| `scripts/*.sh` | `/usr/local/lib/screensharing/` (mode 0755, owner root); `deploy-b.sh` is run from where it was sent |
 | `tests/*.sh` | nowhere: they test the scripts on any machine, without touching it |
 
 ## Network
@@ -187,7 +188,7 @@ In `/etc/letsencrypt/renewal/ELASTIC_IP.conf` set `renew_before_expiry = 4 days`
    (the package only removes masks it made itself).
    ```sh
    systemctl mask coturn
-   apt install coturn
+   apt install coturn nftables   # nftables only for its command: its service stays off
    turnserver --version          # 4.6.1 on Debian 13 and Ubuntu 24.04
    ```
 5. Copy the binary to `/usr/local/bin/signaling-server`, the scripts, the units and the coturn
@@ -240,7 +241,8 @@ In `/etc/letsencrypt/renewal/ELASTIC_IP.conf` set `renew_before_expiry = 4 days`
       relayed clients reach the machine's own private address (see "TURN: what coturn does"), so
       anything listening there would be reachable through the relay: stop it or bind it to
       loopback;
-    - the running configuration has `no-cli`, mode 0600 and owner turnserver;
+    - the running configuration has `no-cli` and `relay-threads=1`, mode 0600 and owner turnserver;
+    - the relay's firewall table is loaded, and its traffic is being counted;
     - the certificate on TCP 5349 is valid for SERVER_NAME;
     - a TURN client is refused (403) for peers in five of the `denied-peer-ip` ranges, and
       accepted for the machine's own address.
@@ -343,14 +345,15 @@ bitrate), and the worst case below with it.
 **Measured only on 4.18.0** (an earlier test): refreshing an allocation with a different, valid
 credential fails with 441 (Wrong Credentials): a session's credential cannot be swapped.
 
-So the 6-hour validity limits how long a credential can **start** allocations, not how long
-they last. Any viewer page receives a credential, so whoever copies one can keep a relay open.
+So a credential's 2 minutes limit how long it can **start** allocations, not how long they last. Any
+viewer page receives one, with each offer, so whoever copies one can keep a relay open: what ends it is
+the quota of its transmission, or the transmission's end ("The relay's quotas").
 
 **Decision: accept the limits rather than restart coturn every day.** A daily restart would
 drop legitimate sessions too. What bounds the traffic instead: `max-bps` (12 Mbit/s per
 allocation and direction), `total-quota` (40 allocations; `user-quota`, 8 per username),
 `denied-peer-ip` (no private targets but the machine's own address), and the 90 GB monthly
-traffic cutoff. Revisit if the traffic graphs show relaying that no room explains.
+traffic cutoff. Since deploy B the quotas come before all of these.
 
 **Decision: no `bps-capacity`,** since it refused viewers instead of slowing them. The price is
 a higher worst case: 40 x 12 Mbit/s = **480 Mbit/s, about 216 GB/h**, with every allocation full
@@ -366,18 +369,12 @@ limit, which leaves the 5 GB in between to the signaling server alone.
 Measured on 4.6.1 with this template, clients on UDP and TLS: 40 accepted, on 40 different ports,
 and the 41st refused (486); freed, the same again. With `total-quota=80` only 41 fit, and the rest
 get 508: the ports, not the quota, are the limit then. At the 2 allocations a browser opens, 40 are
-**20 browsers**; with the streamer's side opening one more for each, 13 viewers.
+**20 browsers**. The streamer opens none since deploy B.
 
-**How many viewers fit: the 5 a room admits.** Each viewer gets its own username, shared by the
-two ends of its connection: the browser and the streamer's side (`admit_viewer`, in the
-signaling server's `viewer.rs`). So `user-quota` bounds the pair, and 5 x 8 = 40 fits
-`total-quota` whatever each end opens (40 allocations, 8 per username, were accepted on 4.6.1).
-From webrtc-rs 0.21.1's code, the streamer opens one allocation per IPv4 interface of its PC but
-loopback and link-local (Docker bridges and VPNs count), only for the UDP URL: it skips
-`turns:`. With 5 such interfaces that leaves 3 for the browser, which is expected to open 2 (one
-per TURN URL) on a single network; over 8, the extra allocations are refused, not the viewer.
-Not covered: more than one full room at once with everybody on the relay, and allocations left by a
-browser that vanished, which hold their place until they expire (10 minutes by default).
+**How many viewers fit: the 5 a room admits, in 4 full rooms.** A browser gets a new username with each
+call and is expected to open 2 allocations (one per TURN URL) on a single network; `user-quota` stops one
+username at 8. Allocations left by a browser that vanished hold their place until they expire (10
+minutes by default).
 
 ## Limits
 
@@ -418,12 +415,61 @@ over the rate are not refused: that WebSocket is read more slowly.
 when it returns, even in a full room and before the server noticed: it says which call it had, which
 only it and the host know. Those returns have a rate of their own.
 
+## The relay's quotas
+
+What goes through coturn costs the machine's monthly 100 GB; what goes directly costs nothing, and none
+of this touches it: without a relay to give, the page still gets coturn's STUN, which tells it its public
+address where no other server can.
+
+| In GB of 10^9 bytes, days and months in UTC | Default | Variable (`SCREENSHARING_RELAY_...`) |
+|---|---|---|
+| A transmission | 4 | `GB_PER_ROOM` |
+| A day of an address that transmits (IPv6: its /64) | 6 | `GB_PER_IP` |
+| A day in all | 9 | `GB_PER_DAY` |
+| The month, by the whole machine: no new relay from there on, the open ones go on | 75 | `GB_PER_MONTH` |
+
+The first three end the relays that are open. The month's is the larger of the traffic cutoff's own count
+and the relay's. They are counted in `/var/lib/screensharing/signaling/relay`, over restarts of either
+service: a room that the same address makes in the 10 minutes after the server starts goes on with the
+count of the one it had. `admin free NUMBER` takes a room out of the quotas until it closes: what it
+relays leaves the others' alone, but counts in the month, and the cutoff at 90 GB stops it like any other.
+
+**Who relays.** Only the viewer gets a TURN credential, new with each offer and good for 2 minutes. The
+streamer needs none: the viewer's relay reaches it where STUN found it. That stops connecting, where it did
+before, when the viewer needs the relay **and** the streamer's network lets no UDP out to ports 49160-49200, or
+answers STUN with nothing, or leaves by another public address for the relay than for the STUN server.
+
+**How it is counted** (coturn 4.6.1 as in Debian 13; another version has to be measured again). coturn's
+verbose log says what each session has sent every 4096 packets, some 2.5 MB of video, 3 s at 6 Mbit/s, and
+when it ends. `coturn-start.sh` hands that log to `signaling-server relay-meter`, inside coturn's own
+service: it listens nowhere, writes the totals in `/run/screensharing-relay`, and lets only errors reach
+the journal, without addresses. A stranger can put lines in that log, through the username: coturn's own
+begin with a key made at each start. Headers count, 28 bytes a packet. If coturn is killed, up to 4096
+packets of each session are not counted.
+
+**How it ends.** The pages are told and hang up, a few seconds and MB after the quota. For one that does
+not, `relay-stop.sh`, every 15 s after the traffic cutoff, puts its port in the firewall: up to some 20 s
+in all, 1.5 MB/s at most in each direction. The same script restarts a coturn that nobody counts, and with
+no count for 20 s nobody gets a relay.
+
+**Below port 1024 the relay sends nothing** (`relay.nft`): a table of its own, about what coturn's user
+sends from ports 49160-49200, loaded by coturn's service at each start, so after a reboot too. If your
+firewall's rules begin with `flush ruleset`, loading them takes this table away until the next 15 s.
+
+**The record**, for abuse: `/var/lib/screensharing/signaling/record/`, a file for each UTC day, that only
+root and the service's user can read. Rooms made and ended, with the address and the bytes relayed; the
+addresses of who came in and what each relayed; quotas over and rooms freed. Never a link, a room's id, a
+credential or anything of the calls. Each file goes 30 days after its day, by the timer above even with the
+server stopped, and all of it takes 100 MB at most (`SCREENSHARING_RECORD_MAX_MB`): a day that fills
+its part says so and stops there.
+
 ## The admin command
 
 `signaling-server admin` (RUNBOOK, A.4) reaches the running server through
 `/run/screensharing/admin.sock`, never the network. Its directory is closed to all but root and the
 service's user, and the server asks the kernel who is calling and answers root alone. A room goes by
-a number, which a restart changes; neither its link nor its id is ever shown.
+a number, which a restart changes; neither its link nor its id is ever shown. `admin usage` shows the
+relay's day and month, and `admin free NUMBER` takes a room out of its quotas.
 
 A closed room is remembered (a hash of its id) for as long as a room can live, so its viewers are
 told that it is over and the streamer is answered 410 instead of 404: on a 404 it would make another
@@ -459,5 +505,8 @@ pages end it and so does the streamer's program, but altered ones would not.
   again by themselves when the month turns (UTC), or within 15 s of a higher limit in
   `traffic-cutoff.service`. What it did is in the journal (`journalctl -t traffic-cutoff`). It only
   starts what it stopped: to keep coturn off, `systemctl disable --now coturn`.
+- **Relay without a count:** `admin usage` says so, and nobody gets a relay until coturn runs with its
+  meter again, by itself in some 75 s (`journalctl -t relay-stop`). If the relay's count itself cannot be
+  read, the server starts from zero and sets it aside as `relay.broken`.
 - **Secrets:** to change one, write the new file in `/etc/credstore` and restart the service
   (credentials are read at start); a new room secret also goes to the streamer.

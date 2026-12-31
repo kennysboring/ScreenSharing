@@ -14,6 +14,21 @@
 //! | `SCREENSHARING_ROOM_MAX_LIFETIME_SECS` | longest life of a room, 60..=604800 | 43200 |
 //! | `SCREENSHARING_ADMIN_SOCKET` | Unix socket for `signaling-server admin` | none (no orders) |
 //! | `SCREENSHARING_BLOCKS_FILE` | where the blocked addresses are kept | none (until it stops) |
+//! | `SCREENSHARING_RELAY_USAGE_DIR` | where `relay-meter` says what the relay sent | none (no quotas) |
+//! | `SCREENSHARING_RELAY_FILE` | where the relay's count is kept | none (until it stops) |
+//! | `SCREENSHARING_RELAY_STOP_FILE` | the relay ports for the firewall to stop | none |
+//! | `SCREENSHARING_TRAFFIC_DIR` | traffic-cutoff.sh's count of the month | none (the relay's own) |
+//! | `SCREENSHARING_RECORD_DIR` | the 30-day record of who transmitted and watched | none (no record) |
+//! | `SCREENSHARING_RECORD_MAX_MB` | its size in all, 1..=1000 | 100 |
+//!
+//! The relay's quotas, in GB of 10^9 bytes, 0.001..=1000:
+//!
+//! | Variable | Limits | Default |
+//! |---|---|---|
+//! | `SCREENSHARING_RELAY_GB_PER_ROOM` | a transmission | 4 |
+//! | `SCREENSHARING_RELAY_GB_PER_IP` | the address of who transmits, in a day (UTC) | 6 |
+//! | `SCREENSHARING_RELAY_GB_PER_DAY` | all, in a day (UTC) | 9 |
+//! | `SCREENSHARING_RELAY_GB_PER_MONTH` | what the machine sent in the month, for new relay | 75 |
 //!
 //! The limits, all by client address (an IPv6 one counts by its /64) unless said otherwise. The
 //! first ones are how many at once, in 1..=[`MOST`]; the others `BURST:COUNT/PERIOD`, so many at once
@@ -41,6 +56,8 @@ use crate::{
     admin::ADMIN_SOCKET_ENV,
     guard::{Limits, Rate},
     limits::{DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP},
+    record,
+    relay::{Files, GB, Quotas},
     rooms::{ROOM_MAX_LIFETIME_ENV, room_max_lifetime},
     tls::{ACME_WEBROOT_ENV, TLS_CERT_ENV, TLS_KEY_ENV, TlsPaths, tls_paths},
     turn::{TURN_SECRET_ENV, TURN_SECRET_FILE_ENV, TURN_URLS_ENV, TurnConfig},
@@ -61,6 +78,7 @@ pub const ACME_ADDR_ENV: &str = "SCREENSHARING_ACME_ADDR";
 pub const MAX_CONNECTIONS_PER_IP_ENV: &str = "SCREENSHARING_MAX_CONNECTIONS_PER_IP";
 pub const MAX_CONNECTIONS_ENV: &str = "SCREENSHARING_MAX_CONNECTIONS";
 pub const BLOCKS_FILE_ENV: &str = "SCREENSHARING_BLOCKS_FILE";
+pub const RELAY_USAGE_ENV: &str = "SCREENSHARING_RELAY_USAGE_DIR";
 const DEFAULT_HTTP_ADDR: &str = "0.0.0.0:3000";
 const DEFAULT_HTTPS_ADDR: &str = "0.0.0.0:443";
 const DEFAULT_ACME_ADDR: &str = "0.0.0.0:80";
@@ -83,6 +101,10 @@ pub struct Config {
     pub limits: Limits,
     pub admin_socket: Option<PathBuf>,
     pub blocks_file: Option<PathBuf>,
+    pub quotas: Quotas,
+    pub relay_files: Files,
+    pub record_directory: Option<PathBuf>,
+    pub record_max_mb: u64,
 }
 
 impl Config {
@@ -146,6 +168,29 @@ impl Config {
                 format!("{name} must be like 5:20/h: at once, then in each s, m or h")
             }),
         };
+        let quota = |name: &str, default: u64| match get(name) {
+            None => Ok(default),
+            Some(value) => value
+                .to_str()
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|gb| (0.001..=1000.0).contains(gb))
+                .map(|gb| (gb * GB as f64) as u64)
+                .ok_or_else(|| format!("{name} must be a number of GB in 0.001..=1000")),
+        };
+        let default = Quotas::default();
+        let quotas = Quotas {
+            transmission: quota("SCREENSHARING_RELAY_GB_PER_ROOM", default.transmission)?,
+            address_day: quota("SCREENSHARING_RELAY_GB_PER_IP", default.address_day)?,
+            day: quota("SCREENSHARING_RELAY_GB_PER_DAY", default.day)?,
+            month: quota("SCREENSHARING_RELAY_GB_PER_MONTH", default.month)?,
+        };
+        let path = |name: &str| get(name).map(PathBuf::from);
+        let relay_files = Files {
+            usage: path(RELAY_USAGE_ENV),
+            ledger: path("SCREENSHARING_RELAY_FILE"),
+            stops: path("SCREENSHARING_RELAY_STOP_FILE"),
+            traffic: path("SCREENSHARING_TRAFFIC_DIR"),
+        };
         let default = Limits::default();
         let limits = Limits {
             rooms: count("SCREENSHARING_MAX_ROOMS", default.rooms)?,
@@ -185,6 +230,13 @@ impl Config {
             limits,
             admin_socket: get(ADMIN_SOCKET_ENV).map(PathBuf::from),
             blocks_file: get(BLOCKS_FILE_ENV).map(PathBuf::from),
+            quotas,
+            relay_files,
+            record_directory: path("SCREENSHARING_RECORD_DIR"),
+            record_max_mb: count(
+                "SCREENSHARING_RECORD_MAX_MB",
+                record::DEFAULT_MAX_MB as usize,
+            )? as u64,
         })
     }
 }
@@ -396,6 +448,34 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_quotas_in_decimal_gigabytes() {
+        let c = load(&[(ROOM_SECRET_ENV, SECRET)]).unwrap();
+        assert_eq!(c.quotas, Quotas::default());
+        assert_eq!(c.quotas.transmission, 4_000_000_000);
+        assert_eq!(c.record_max_mb, 100);
+        let c = load(&[
+            (ROOM_SECRET_ENV, SECRET),
+            ("SCREENSHARING_RELAY_GB_PER_ROOM", "0.5"),
+            ("SCREENSHARING_RELAY_GB_PER_IP", "7"),
+            ("SCREENSHARING_RELAY_GB_PER_DAY", "10"),
+            ("SCREENSHARING_RELAY_GB_PER_MONTH", "80"),
+        ])
+        .unwrap();
+        let expected = Quotas {
+            transmission: 500_000_000,
+            address_day: 7 * GB,
+            day: 10 * GB,
+            month: 80 * GB,
+        };
+        assert_eq!(c.quotas, expected);
+        for bad in ["", "0", "-1", "4GB", "nan", "inf", "1001"] {
+            let var = "SCREENSHARING_RELAY_GB_PER_DAY";
+            let e = load(&[(ROOM_SECRET_ENV, SECRET), (var, bad)]).unwrap_err();
+            assert!(e.contains(var), "{bad}: {e}");
+        }
     }
 
     #[test]

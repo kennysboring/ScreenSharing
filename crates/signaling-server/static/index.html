@@ -776,8 +776,16 @@
     let socketTimeout = null; // the time a WebSocket has to open behind a video
     let lastCall = null; // what the host knows us by if we come back: its offer's ice-ufrag
     let hasPicture = false; // the current connection's first picture came
-    // A relay option this server cannot serve: the page stops there, with the error showing
+    // Why there is nothing more to try, for this page alone: a relay option this server cannot
+    // serve, or a network that only gets here through the relay, whose quota is over. It stops
+    // there, with this showing
     let relayError = null;
+    const RELAY_OVER = 'limite do servidor atingido para esta rede';
+    let relayOver = false; // no relay to be had, the server says
+    let failures = 0; // calls in a row that did not connect, for want of it as far as one knows
+    const TRIES = 2; // and so many are enough
+    const TRIES_DIRECT = 5; // where a call did connect without it: more likely the network is bad
+    let wasDirect = false;
 
     // Take the room_id from the last segment of the pathname
     const pathSegments = window.location.pathname.replace(/\/+$/, '').split('/');
@@ -816,9 +824,51 @@
     }
 
     // Starts again unless noDeadline() comes within `ms`
-    function deadline(ms) {
+    function deadline(ms, then = restart) {
       noDeadline();
-      deadlineTimeout = setTimeout(restart, ms);
+      deadlineTimeout = setTimeout(then, ms);
+    }
+
+    // The place in the room is free for another, and nothing here comes back by itself
+    function stopFor(error) {
+      relayError = error;
+      noDeadline();
+      clearTimeout(reconnectTimeout);
+      reconnectTimeout = null;
+      dropWebSocket();
+      closePeerConnection();
+      resetVideo();
+      updateStatus(error, 'error');
+      updateFullscreenButton();
+      if (video.webkitDisplayingFullscreen) video.webkitExitFullscreen();
+    }
+
+    // A call that did not connect. Without the relay it may be that this network never will
+    function callFailed() {
+      if (relayOver && !roomGone && navigator.onLine !== false) {
+        failures += 1;
+        if (failures >= (wasDirect ? TRIES_DIRECT : TRIES)) {
+          stopFor(RELAY_OVER);
+          return;
+        }
+      }
+      restart();
+    }
+
+    // Whether the picture comes through the relay: then it ends, if there is no more relay. Who
+    // watches directly never notices.
+    async function checkPath() {
+      const peer = pc;
+      if (!peer || peer.connectionState !== 'connected') return;
+      let path = null;
+      try {
+        path = selectedPath(await peer.getStats());
+      } catch (e) {
+        // The server ends it, if it is one to end
+      }
+      if (peer !== pc || !path) return;
+      if (path.localCandidateType !== 'relay') wasDirect = true;
+      else if (relayOver) stopFor(RELAY_OVER);
     }
 
     function noDeadline() {
@@ -964,11 +1014,7 @@
 
       const { config, error } = peerConfig(iceServers, OPTIONS.relay);
       if (error) {
-        relayError = error;
-        noDeadline();
-        updateStatus(error, 'error');
-        // Frees the place in the room; onclose does not reconnect
-        if (ws) ws.close();
+        stopFor(relayOver ? RELAY_OVER : error);
         return null;
       }
 
@@ -1020,19 +1066,25 @@
         }
       };
 
+      let hadConnected = false;
       pc.onconnectionstatechange = () => {
         if (!pc) return;
         const state = pc.connectionState;
         if (state === 'connected') {
+          hadConnected = true;
           noDeadline();
           noticeHangUp(pc);
+          failures = 0;
+          checkPath();
           // Back from 'disconnected', with the picture it had
           if (hasPicture) updateStatus('ao vivo', 'live');
           else updateStatus('conectando...', 'connecting');
         } else if (state === 'connecting') {
           updateStatus('conectando...', 'connecting');
         } else if (state === 'failed') {
-          restart();
+          // One that had connected was cut: that is no sign of a network that cannot
+          if (hadConnected) restart();
+          else callFailed();
         } else if (state === 'disconnected') {
           updateStatus('conexão perdida, tentando voltar...', 'error');
           deadline(LOST_MS);
@@ -1194,7 +1246,13 @@
               const turn = data.servers.filter((s) =>
                 s && Array.isArray(s.urls) && s.urls.every((u) => typeof u === 'string'));
               iceServers = STUN_SERVERS.concat(turn);
+              relayOver = data.relayOver === true;
             }
+            break;
+
+          case 'relayOver':
+            relayOver = true;
+            checkPath();
             break;
 
           case 'hostUnavailable':
@@ -1218,7 +1276,7 @@
               if (signal.type === 'offer' && signal.sdp) {
                 // The host is there: the next reconnection, if any, starts fast again
                 reconnectDelay = 1000;
-                deadline(CALL_MS);
+                deadline(CALL_MS, callFailed);
                 handleOffer(signal.sdp);
               } else if (signal.type === 'ice') {
                 handleIceCandidate(signal);
@@ -1250,7 +1308,7 @@
           restart();
           return;
         }
-        if (keepsVideo() && !relayError) {
+        if (keepsVideo()) {
           dropWebSocket();
           if (!gone) {
             scheduleReconnect();
@@ -1266,10 +1324,6 @@
         noDeadline();
         closePeerConnection();
         resetVideo();
-        if (relayError) {
-          updateStatus(relayError, 'error');
-          return;
-        }
         if (gone) {
           finish();
           return;

@@ -21,8 +21,14 @@ if grep -q '^[[:space:]]*static-auth-secret' "$template"; then
     exit 1
 fi
 
+# coturn puts the usernames of strangers in its log, line breaks and all. Its own lines begin with this
+# key, which only the meter knows (as the format of their time: hexadecimal, nothing in it is a date)
+key=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+((${#key} == 32)) || exit 1
+
 {
     cat "$template"
     printf '\n# Added at start from the turn-secret credential\nstatic-auth-secret=%s\n' "$secret"
+    printf 'new-log-timestamp\nnew-log-timestamp-format=%s\n' "$key"
 } >"$out.tmp"
 mv "$out.tmp" "$out"

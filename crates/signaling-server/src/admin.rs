@@ -8,6 +8,7 @@
 
 use crate::{
     guard::{Block, Guard, Place, unix_now},
+    relay::{GB, Relay},
     rooms::{self, SharedState},
 };
 use std::{
@@ -39,6 +40,8 @@ usage: signaling-server admin COMMAND, as root
   block ADDRESS [--for 7d] [--reason TEXT]    puts an address out and keeps it out: 30m, 12h, 7d...
   unblock ADDRESS
   blocks                                      the addresses that are out
+  usage                                       what the relay sent, today and this month
+  free NUMBER                                 no relay quota for a room, until it closes
 An IPv6 address stands for its /64.";
 
 #[derive(Debug, PartialEq)]
@@ -52,6 +55,8 @@ enum Order {
     },
     Unblock(Place),
     Blocks,
+    Usage,
+    Free(u32),
 }
 
 fn parse(args: &[String]) -> Result<Order, String> {
@@ -59,13 +64,17 @@ fn parse(args: &[String]) -> Result<Order, String> {
     let address = |text: &str| {
         Place::parse(text).ok_or_else(|| format!("{text:?} is not an address like 192.0.2.1"))
     };
+    let room = |number: &str| {
+        number
+            .parse()
+            .map_err(|_| format!("{number:?} is not a room's number, as `rooms` shows it"))
+    };
     match args[..] {
+        ["usage"] => Ok(Order::Usage),
+        ["free", number] => room(number).map(Order::Free),
         ["rooms"] => Ok(Order::Rooms),
         ["blocks"] => Ok(Order::Blocks),
-        ["close", number] => number
-            .parse()
-            .map(Order::Close)
-            .map_err(|_| format!("{number:?} is not a room's number, as `rooms` shows it")),
+        ["close", number] => room(number).map(Order::Close),
         ["unblock", from] => Ok(Order::Unblock(address(from)?)),
         ["block", from, ref options @ ..] => {
             let place = address(from)?;
@@ -127,6 +136,7 @@ fn in_words(secs: u64) -> String {
 pub struct Admin {
     pub state: SharedState,
     pub guard: Arc<Guard>,
+    pub relay: Arc<Relay>,
 }
 
 impl Admin {
@@ -139,6 +149,21 @@ impl Admin {
         match order {
             Order::Rooms => Ok(self.rooms()),
             Order::Blocks => Ok(self.blocks()),
+            Order::Usage => Ok(self.relay.summary()),
+            Order::Free(number) => {
+                let key = {
+                    // .lock in
+                    let all = self.state.lock().unwrap();
+                    let mut rooms = all.0.values();
+                    let room = rooms.find(|room| room.number == number);
+                    room.map(|room| room.relay.clone())
+                }; // .lock out
+                let key = key.ok_or_else(|| format!("there is no room {number}"))?;
+                let text = format!(
+                    "room {number} has no relay quota until it closes; the month's cutoff still counts"
+                );
+                Ok(told(text, self.relay.exempt(&key)))
+            }
             Order::Close(number) => {
                 let (ended, kept) = self.end(|room| room.number == number);
                 if ended == 0 {
@@ -214,16 +239,25 @@ impl Admin {
         if rooms.is_empty() {
             return "no rooms".to_owned();
         }
-        let mut text = format!("{:<8}{:<10}{:<9}FROM", "NUMBER", "TIME", "VIEWERS");
+        let mut text = format!(
+            "{:<8}{:<10}{:<9}{:<15}FROM",
+            "NUMBER", "TIME", "VIEWERS", "RELAY"
+        );
         for room in rooms {
             let time = Instant::now().saturating_duration_since(room.created);
             let (from, away) = match &room.host {
                 Some(host) => (host.ip, ""),
                 None => (room.maker, "  (its host is away)"),
             };
+            let (bytes, free) = self.relay.of(&room.relay);
+            let relay = format!(
+                "{:.2} GB{}",
+                bytes as f64 / GB as f64,
+                if free { " free" } else { "" }
+            );
             let _ = write!(
                 text,
-                "\n{:<8}{:<10}{:<9}{}{away}",
+                "\n{:<8}{:<10}{:<9}{relay:<15}{}{away}",
                 room.number,
                 in_words(time.as_secs()),
                 room.viewers.len(),
@@ -377,6 +411,8 @@ mod tests {
         for (line, expected) in [
             ("rooms", Order::Rooms),
             ("blocks", Order::Blocks),
+            ("usage", Order::Usage),
+            ("free 41207", Order::Free(41_207)),
             ("close 41207", Order::Close(41_207)),
             ("unblock 192.0.2.1", Order::Unblock(place("192.0.2.1"))),
             ("block 192.0.2.1", block("192.0.2.1", 7 * 86_400, "")),
@@ -392,6 +428,8 @@ mod tests {
             "",
             "close",
             "close x",
+            "free",
+            "free x",
             "block",
             "block 192.0.2.0/24",
             "block 192.0.2.1 --for",

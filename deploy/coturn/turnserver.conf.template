@@ -11,7 +11,7 @@ external-ip=ELASTIC_IP/PRIVATE_IP
 realm=screensharing
 
 # Temporary credentials (TURN REST API): the signaling server computes them with the same
-# secret, valid 6 hours. No long-term users.
+# secret, valid 2 minutes, for viewers only. No long-term users.
 use-auth-secret
 fingerprint
 # static-auth-secret=...  (appended at start, never written here)
@@ -63,6 +63,12 @@ user-quota=8
 # other effect (measured: same listeners, same relaying with and without it).
 no-cli
 
-# Logs go to syslog; they show usernames, which carry no secret, and IPs. A successful
-# allocation logs nothing at the default verbosity; wrong credentials do.
-syslog
+# The log is how the relay's traffic is counted: it goes to `signaling-server relay-meter`, by
+# coturn-start.sh, and what sessions send is only in the verbose one. Nothing of it is kept but the
+# count: errors reach the journal, without addresses. With one thread for the relay, the line with a
+# session's port comes right before the session's own (that thread alone relays far more than the
+# instance's network takes).
+log-file=stdout
+verbose
+relay-threads=1
+# new-log-timestamp-format=...  (a key made at each start, appended by coturn-config.sh)

@@ -12,28 +12,14 @@ use common::{
     secret::{Secret, load_named},
 };
 use ring::hmac;
-use std::{
-    ffi::OsStr,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
-use uuid::Uuid;
+use std::ffi::OsStr;
 
 pub const TURN_SECRET_ENV: &str = "SCREENSHARING_TURN_SECRET";
 pub const TURN_SECRET_FILE_ENV: &str = "SCREENSHARING_TURN_SECRET_FILE";
 pub const TURN_URLS_ENV: &str = "SCREENSHARING_TURN_URLS";
-/// How long a credential works for a new allocation. Long enough for a session's allocation
-/// refreshes in practice; a new set goes out with every viewer.
-pub const CREDENTIAL_TTL: Duration = Duration::from_secs(6 * 3600);
-
-/// The TURN configuration as the handlers get it: `None` without TURN.
-pub type SharedTurn = std::sync::Arc<Option<TurnConfig>>;
-
-/// Fresh TURN servers for one peer connection, or `None` without TURN.
-pub fn fresh(turn: &SharedTurn) -> Option<Vec<IceServer>> {
-    turn.as_ref()
-        .as_ref()
-        .map(|t| t.ice_servers(SystemTime::now()))
-}
+/// How long a credential works for a new allocation: it goes to the viewer with the offer, which it
+/// answers at once. What was allocated goes on after it (coturn lets it be refreshed).
+pub const CREDENTIAL_TTL_SECS: u64 = 120;
 
 #[derive(Debug)]
 pub struct TurnConfig {
@@ -70,19 +56,34 @@ impl TurnConfig {
         }
     }
 
-    /// The TURN servers with a new credential valid for [`CREDENTIAL_TTL`] from `now`. The id
-    /// is random, never the room's.
-    pub fn ice_servers(&self, now: SystemTime) -> Vec<IceServer> {
-        let expiry = now
-            .checked_add(CREDENTIAL_TTL)
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
-        let id = Uuid::new_v4().simple().to_string();
-        let (username, password) = credential(self.secret.expose().as_bytes(), expiry, &id);
+    /// The TURN servers with a new credential for `id`, valid for [`CREDENTIAL_TTL_SECS`] from `now`
+    /// (unix seconds). The id is never the room's.
+    pub fn ice_servers(&self, now: u64, id: &str) -> Vec<IceServer> {
+        let expiry = now + CREDENTIAL_TTL_SECS;
+        let (username, password) = credential(self.secret.expose().as_bytes(), expiry, id);
         vec![IceServer {
             urls: self.urls.clone(),
             username: Some(username),
             credential: Some(password),
+        }]
+    }
+
+    /// What is left without a relay: the same servers also say to a page its public address (STUN),
+    /// which costs no relay and takes no credential. Some networks reach no other that does.
+    pub fn stun_only(&self) -> Vec<IceServer> {
+        let udp = |url: &String| {
+            let (host, options) = url.strip_prefix("turn:")?.split_once('?').unzip();
+            let host = host.or(url.strip_prefix("turn:"))?;
+            (options != Some("transport=tcp")).then(|| format!("stun:{host}"))
+        };
+        let urls: Vec<String> = self.urls.iter().filter_map(udp).collect();
+        if urls.is_empty() {
+            return Vec::new();
+        }
+        vec![IceServer {
+            urls,
+            username: None,
+            credential: None,
         }]
     }
 }
@@ -135,6 +136,23 @@ mod tests {
     }
 
     #[test]
+    fn test_without_a_relay_the_public_address_is_still_told() {
+        let of = |urls: &str| {
+            let secret = "turn-shared-secret-for-tests-0123456789";
+            let turn =
+                TurnConfig::load(Some(OsStr::new(secret)), None, Some(OsStr::new(urls)), None);
+            turn.unwrap().unwrap().stun_only()
+        };
+        let servers = of("turn:t.example:3478?transport=udp,turns:t.example:5349?transport=tcp");
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].urls, ["stun:t.example:3478"]);
+        assert!(servers[0].username.is_none() && servers[0].credential.is_none());
+        assert_eq!(of("turn:t.example:3478")[0].urls, ["stun:t.example:3478"]);
+        assert!(of("turn:t.example:3478?transport=tcp").is_empty());
+        assert!(of("turns:t.example:5349").is_empty());
+    }
+
+    #[test]
     fn test_hmac_sha1_rfc_2202_vectors() {
         assert_eq!(
             hmac_sha1_hex(&[0x0b; 20], b"Hi There"),
@@ -181,9 +199,8 @@ mod tests {
     }
 
     #[test]
-    fn test_ice_servers_expire_after_the_ttl_with_a_random_id() {
-        let now = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
-        let servers = config().ice_servers(now);
+    fn test_ice_servers_expire_after_the_ttl() {
+        let servers = config().ice_servers(1_700_000_000, "key.random");
         assert_eq!(servers.len(), 1);
         let s = &servers[0];
         assert_eq!(
@@ -195,15 +212,12 @@ mod tests {
         );
         let username = s.username.as_deref().unwrap();
         let (expiry, id) = username.split_once(':').unwrap();
-        assert_eq!(expiry, (1_700_000_000 + 6 * 3600).to_string());
-        assert_eq!(id.len(), 32);
+        assert_eq!(expiry, "1700000120");
+        assert_eq!(id, "key.random");
         assert_eq!(
             s.credential.as_deref(),
             Some(hmac_sha1_base64(SECRET.as_bytes(), username.as_bytes()).as_str())
         );
-        // Every call gets its own id
-        let again = config().ice_servers(now);
-        assert_ne!(again[0].username, s.username);
     }
 
     #[test]
