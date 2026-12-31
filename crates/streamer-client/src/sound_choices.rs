@@ -3,19 +3,15 @@
 //! at once, never half written. What it says is only ever a wish: `audio_capture::rules` still
 //! keeps out what no choice lets in.
 
+use crate::{kept_file, settings};
 use audio_capture::choices::{Choice, Saved, can_be_saved};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    env,
-    ffi::OsStr,
-    fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    io,
     path::{Path, PathBuf},
 };
 
-const APP_DIR: &str = "screensharing";
 const FILE_NAME: &str = "audio-programs.json";
 const VERSION: u32 = 1;
 const MAX_LEN: u64 = 256 * 1024;
@@ -36,14 +32,6 @@ struct Entry {
     in_call: Option<bool>,
 }
 
-/// `$XDG_CONFIG_HOME/screensharing/audio-programs.json`, or in `$HOME/.config`. Relative paths are
-/// ignored, as the XDG spec says.
-fn path_in(config: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    let absolute = |dir: Option<&OsStr>| dir.map(PathBuf::from).filter(|p| p.is_absolute());
-    let config = absolute(config).or_else(|| Some(absolute(home)?.join(".config")))?;
-    Some(config.join(APP_DIR).join(FILE_NAME))
-}
-
 #[derive(Debug, Clone)]
 pub struct Store {
     path: PathBuf,
@@ -51,10 +39,7 @@ pub struct Store {
 
 impl Store {
     pub fn from_env() -> Result<Self, String> {
-        let var = |name| env::var_os(name);
-        path_in(var("XDG_CONFIG_HOME").as_deref(), var("HOME").as_deref())
-            .map(Self::at)
-            .ok_or_else(|| "neither XDG_CONFIG_HOME nor HOME is an absolute path".to_owned())
+        settings::folder().map(|folder| Self::at(folder.join(FILE_NAME)))
     }
 
     pub fn at(path: PathBuf) -> Self {
@@ -67,52 +52,15 @@ impl Store {
 
     /// What is stored: nothing if there is no file. An error if it is not one of ours, whole.
     pub fn load(&self) -> Result<Saved, String> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&self.path);
-        let file = match file {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Saved::new()),
-            file => file.map_err(|e| e.to_string())?,
+        let Some(text) = kept_file::read(&self.path, MAX_LEN)? else {
+            return Ok(Saved::new());
         };
-        let metadata = file.metadata().map_err(|e| e.to_string())?;
-        if !metadata.is_file() {
-            return Err("not a regular file".to_owned());
-        }
-        if metadata.permissions().mode() & 0o077 != 0 {
-            file.set_permissions(fs::Permissions::from_mode(0o600))
-                .map_err(|e| format!("others can read it, and that cannot be changed: {e}"))?;
-        }
-        let mut text = String::new();
-        let mut file = file.take(MAX_LEN + 1);
-        file.read_to_string(&mut text).map_err(|e| e.to_string())?;
-        if text.len() as u64 > MAX_LEN {
-            return Err("too long".to_owned());
-        }
         parse(&text)
     }
 
     /// Replaces what is stored: a new file beside it, then renamed over it.
     pub fn save(&self, saved: &Saved) -> io::Result<()> {
-        let dir = self.path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-        DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        let temp = dir.join(format!(".{FILE_NAME}.{:016x}.tmp", rand::random::<u64>()));
-        let write = || -> io::Result<()> {
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&temp)?;
-            file.write_all(text(saved).as_bytes())?;
-            file.sync_all()?;
-            fs::rename(&temp, &self.path)
-        };
-        if let Err(e) = write() {
-            let _ = fs::remove_file(&temp);
-            return Err(e);
-        }
-        // The rename lasts only once the folder is written too
-        File::open(dir)?.sync_all()
+        kept_file::replace(&self.path, &text(saved))
     }
 }
 
@@ -152,7 +100,10 @@ fn text(saved: &Saved) -> String {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::os::unix::fs::symlink;
+    use std::{
+        env, fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
 
     /// A new folder, removed with it.
     pub struct Folder(pub PathBuf);
@@ -241,22 +192,5 @@ pub mod tests {
         store.save(&Saved::new()).unwrap();
         assert_eq!(store.load(), Ok(Saved::new()));
         assert_eq!(fs::read_to_string(&other).unwrap(), text(&some()));
-    }
-
-    #[test]
-    fn test_where_it_is() {
-        let path = |config: Option<&str>, home: Option<&str>| {
-            path_in(config.map(OsStr::new), home.map(OsStr::new))
-        };
-        let in_home = Some(PathBuf::from(
-            "/home/a/.config/screensharing/audio-programs.json",
-        ));
-        assert_eq!(path(None, Some("/home/a")), in_home);
-        assert_eq!(path(Some("relative"), Some("/home/a")), in_home);
-        assert_eq!(
-            path(Some("/c"), Some("/home/a")),
-            Some(PathBuf::from("/c/screensharing/audio-programs.json"))
-        );
-        assert_eq!(path(None, None), None);
     }
 }

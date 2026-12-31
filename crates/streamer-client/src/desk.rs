@@ -7,18 +7,28 @@
 //!
 //! No transmission starts while the encoder of the last one runs: if it does not end within the
 //! limit of its stop, the panel says so and refuses, until it does.
+//!
+//! Opened by its icon ([`Alone`]) there is no terminal to end it from, nor anybody who typed where
+//! the server is: that comes from the settings, looked at before each start, and the program closes
+//! by itself when nothing is transmitted and no page shows the panel for long enough.
 
 use crate::{
     Options, SourceKind, StartAudio,
     encoder_slot::{EncoderSlot, stuck},
+    log_file::Known,
     mode::Mode,
-    panel::{Panel, Phase, SharedPanel, Step, Switching},
+    panel::{Pages, Panel, Phase, SharedPanel, Step, Switching},
+    settings::Settings,
     signaling::ServerAddr,
     transmission::{ROOM_NOT_CLOSED, Transmission},
     trouble::{Kind, Trouble},
 };
 use common::secret::Secret;
-use std::{convert::Infallible, sync::MutexGuard};
+use std::{
+    convert::Infallible,
+    sync::MutexGuard,
+    time::{Duration, Instant},
+};
 use tokio::sync::{mpsc, oneshot};
 
 /// Orders that may wait: more than anyone clicks.
@@ -67,12 +77,48 @@ impl Remote {
     }
 }
 
+/// Where the server is, and what makes it take us.
+pub enum Access {
+    /// From the command line and the environment
+    Given(ServerAddr, Secret),
+    /// From the person's files, as they are at each start. What the log must not have goes to it
+    Settings(Settings, Known),
+}
+
+impl Access {
+    fn find(&self) -> Result<(ServerAddr, Secret), Trouble> {
+        match self {
+            Self::Given(server, secret) => Ok((server.clone(), secret.clone())),
+            Self::Settings(settings, known) => {
+                let (server, secret) = settings.find()?;
+                known.add(secret.expose());
+                known.add(server.host());
+                Ok((server, secret))
+            }
+        }
+    }
+}
+
+/// How long the program stays open for nothing.
+pub const USELESS: Duration = Duration::from_secs(600);
+
+/// Opened by its icon.
+pub struct Alone {
+    pub pages: Pages,
+    /// [`USELESS`], or less in a test
+    pub limit: Duration,
+    /// Takes the choices of each start, for the next time
+    pub keep: Box<dyn Fn(Choice) + Send + Sync>,
+}
+
 /// Who closed the program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Closed {
     /// A signal
     Signal,
     Panel,
+    /// Nobody: see [`Alone`]
+    Itself,
 }
 
 /// How a transmission ended.
@@ -88,8 +134,9 @@ pub struct Desk {
     pub options: Options,
     /// `None`: this build has no sound
     pub start_audio: Option<StartAudio>,
-    pub server: ServerAddr,
-    pub room_secret: Secret,
+    pub access: Access,
+    /// `None`: opened from a terminal, which can close it
+    pub alone: Option<Alone>,
     pub panel: SharedPanel,
     pub panel_url: String,
     pub slot: EncoderSlot,
@@ -105,8 +152,7 @@ impl Desk {
     pub fn new(
         options: Options,
         start_audio: Option<StartAudio>,
-        server: ServerAddr,
-        room_secret: Secret,
+        access: Access,
         panel: SharedPanel,
         panel_url: String,
     ) -> (Self, Remote) {
@@ -114,8 +160,8 @@ impl Desk {
         let desk = Self {
             options,
             start_audio,
-            server,
-            room_secret,
+            access,
+            alone: None,
             panel,
             panel_url,
             slot: EncoderSlot::new(),
@@ -134,6 +180,12 @@ impl Desk {
 
     /// Takes orders until the program is to close. A transmission may be going on then.
     pub async fn run(&mut self, signals: &mut mpsc::Receiver<&'static str>) -> Closed {
+        if let Err(why) = self.access.find() {
+            self.refuse(&why);
+        }
+        let mut since = Instant::now();
+        let mut look = tokio::time::interval(Duration::from_secs(1));
+        look.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             let stuck = !self.slot.is_free();
             let order = tokio::select! {
@@ -147,16 +199,43 @@ impl Desk {
                     self.show(Phase::Closing);
                     return Closed::Signal;
                 }
+                _ = look.tick(), if self.alone.is_some() && !stuck => {
+                    if self.useless_since(since) {
+                        println!("nothing to transmit and nobody on the panel: closing");
+                        self.show(Phase::Closing);
+                        return Closed::Itself;
+                    }
+                    continue;
+                }
                 Some(order) = self.orders.recv() => order,
             };
             let Order { turn, act, answer } = order;
             match act {
-                Act::Start(choice) if self.may_start(turn) => {
-                    self.begin(choice);
-                    let _ = answer.send(true);
-                    if let Some(closed) = self.transmit(choice, signals).await {
-                        return closed;
+                Act::Start(choice) if self.may_start(turn) => match self.access.find() {
+                    Ok((server, secret)) => {
+                        self.begin(choice);
+                        let _ = answer.send(true);
+                        if let Some(alone) = &self.alone {
+                            (alone.keep)(choice);
+                        }
+                        let transmitted = self.transmit(choice, &server, &secret, signals);
+                        if let Some(closed) = transmitted.await {
+                            return closed;
+                        }
+                        since = Instant::now();
                     }
+                    Err(why) => {
+                        self.now().turn += 1;
+                        self.refuse(&why);
+                        let _ = answer.send(true);
+                    }
+                },
+                Act::Home if self.wants_settings() => {
+                    match self.access.find() {
+                        Ok(_) => self.show(Phase::Idle { room_left: false }),
+                        Err(why) => self.refuse(&why),
+                    }
+                    let _ = answer.send(true);
                 }
                 Act::Home if !stuck && matches!(self.now().phase, Phase::Ended { .. }) => {
                     self.show(Phase::Idle { room_left: false });
@@ -183,6 +262,31 @@ impl Desk {
         self.now().phase = phase;
     }
 
+    /// The settings do not let anything start.
+    fn refuse(&self, why: &Trouble) {
+        eprintln!("{why}");
+        self.show(Phase::Ended {
+            kind: why.kind,
+            detail: why.for_panel(None),
+        });
+    }
+
+    fn wants_settings(&self) -> bool {
+        matches!(self.now().phase, Phase::Ended { kind, .. } if kind.is_of_settings())
+    }
+
+    /// Whether nothing was transmitted `since` then, nor any page open, for too long. The time the
+    /// computer sleeps does not count.
+    fn useless_since(&self, since: Instant) -> bool {
+        self.alone.as_ref().is_some_and(|alone| {
+            since.elapsed() >= alone.limit
+                && alone
+                    .pages
+                    .none_for()
+                    .is_some_and(|none| none >= alone.limit)
+        })
+    }
+
     fn may_start(&self, turn: u64) -> bool {
         self.now().turn == turn && self.slot.is_free()
     }
@@ -204,6 +308,8 @@ impl Desk {
     async fn transmit(
         &mut self,
         choice: Choice,
+        server: &ServerAddr,
+        room_secret: &Secret,
         signals: &mut mpsc::Receiver<&'static str>,
     ) -> Option<Closed> {
         println!(
@@ -225,8 +331,7 @@ impl Desk {
             let work = async {
                 transmission.start(&options, start_audio, panel).await?;
                 panel.lock().unwrap().sound_on = choice.sound;
-                let served =
-                    transmission.serve(&self.server, &self.room_secret, panel, &self.panel_url);
+                let served = transmission.serve(server, room_secret, panel, &self.panel_url);
                 served.await
             };
             tokio::pin!(work);
@@ -297,7 +402,7 @@ impl Desk {
         let phase = match ended {
             Some(trouble) => Phase::Ended {
                 kind: trouble.kind,
-                detail: trouble.for_panel(&self.room_secret),
+                detail: trouble.for_panel(Some(room_secret)),
             },
             None => Phase::Idle {
                 room_left: problems.iter().any(|p| p == ROOM_NOT_CLOSED),

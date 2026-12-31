@@ -1,3 +1,4 @@
+mod app;
 mod audio;
 #[cfg(all(feature = "audio", feature = "screen"))]
 mod captured_sound;
@@ -6,7 +7,10 @@ mod desk;
 mod encoder_slot;
 mod feedback;
 mod handshake;
+mod hidden;
+mod kept_file;
 mod keyframe;
+mod log_file;
 mod mode;
 mod nack_responder;
 mod panel;
@@ -16,6 +20,7 @@ mod rtp;
 #[cfg(feature = "screen")]
 mod screen;
 mod sender_report;
+mod settings;
 mod signaling;
 mod single_instance;
 #[cfg(all(feature = "audio", feature = "screen"))]
@@ -32,13 +37,16 @@ use audio::{AudioSource, SoundThreads};
 use common::ViewerId;
 use common::secret::Secret;
 use common::stop::StopSignals;
+use desk::Access;
 use encoder_slot::EncoderSlot;
+use log_file::{Known, Log};
 use mode::Mode;
-use panel::{PanelSound, SharedPanel, run_panel};
+use panel::{Pages, PanelSound, SharedPanel, run_panel};
 use peer::Session;
+use settings::Settings;
 use signaling::ServerAddr;
-use single_instance::Refused;
-use std::{collections::HashMap, env::args, process::ExitCode, sync::Arc};
+use single_instance::{Instance, Refused};
+use std::{collections::HashMap, env::args, io, process::ExitCode, sync::Arc};
 use transmission::{Transmission, stop_before_exit};
 use video::{CaptureClock, FrameSource, RateSetter};
 
@@ -53,7 +61,9 @@ const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port
                      [--audio [--audio-exclude PROGRAM]... [--audio-allow PROGRAM]... \
                      [--audio-allow-mic BROWSER]...]\n       \
                      streamer-client <address> --panel [--source screen|file]: the screen, or the \
-                     test file, is sent when asked on the local panel";
+                     test file, is sent when asked on the local panel\n       \
+                     streamer-client: the same with the screen, in the browser, for the server in \
+                     ~/.config/screensharing/server.conf";
 
 /// Rate control of the encoding sources, before the encoder crate's type (it only builds with
 /// the `vaapi` feature).
@@ -382,6 +392,107 @@ fn prepare_audio(_options: &Options, _panel_url: &str) -> Result<(StartAudio, Pa
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    let mut log = None;
+    let code = run(&mut log).await;
+    // There was no panel to say why
+    if by_icon() && log.is_none() && code != ExitCode::SUCCESS {
+        let why = "Não foi possível abrir. Execute o programa em um terminal para ver o motivo.";
+        aside("notify-send", &["--", app::name(), why]);
+    }
+    if let Some(log) = log {
+        log.finish();
+    }
+    code
+}
+
+/// Without a single argument: opened by its icon, or as if it were. The panel commands, in the
+/// browser, and what would be typed comes from [`settings`].
+fn by_icon() -> bool {
+    args().len() == 1
+}
+
+/// `--panel`, or the test video in its place if the settings ask for it. The address is theirs.
+fn options_by_icon(settings: &Settings) -> Result<Options, String> {
+    let test: &[&str] = if settings.test_video() {
+        &["--source", "file"]
+    } else {
+        &[]
+    };
+    let given = ["", "", "--panel"].iter().chain(test);
+    parse_args(given.map(|&argument| argument.to_owned()))
+}
+
+/// Opens the panel in the person's browser.
+fn open_browser(url: &str) {
+    aside("xdg-open", &[url]);
+}
+
+/// Runs one of the desktop's programs, without waiting for it: it can last as long as the browser.
+fn aside(program: &'static str, arguments: &[&str]) {
+    use std::{os::unix::process::CommandExt, process};
+    let running = process::Command::new(program)
+        .args(arguments)
+        .stdin(process::Stdio::null())
+        .stdout(process::Stdio::null())
+        .stderr(process::Stdio::null())
+        // A Ctrl+C is for this program
+        .process_group(0)
+        .spawn();
+    match running {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                if !child.wait().is_ok_and(|status| status.success()) {
+                    eprintln!("{program} did not work");
+                }
+            });
+        }
+        Err(e) => eprintln!("{program} could not run: {e}"),
+    }
+}
+
+/// How long a second click waits for the copy that is there to have a panel, or to end.
+const OTHER_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// By the icon: this is the only copy, or `None` once the panel of the one there was opened.
+async fn only_copy_or_its_panel() -> Result<Option<Instance>, Refused> {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+        .map_err(|e| Refused::Unknown(e.to_string()))?;
+    let since = std::time::Instant::now();
+    loop {
+        let refused = match single_instance::take() {
+            Ok(instance) => return Ok(Some(instance)),
+            Err(refused) => refused,
+        };
+        if let Refused::Running(Some(port)) = refused {
+            let url = panel::Address::new(port).url();
+            // One that is closing has nothing to show: its place is taken once it is gone
+            if panel_goes_on(&client, &url).await {
+                println!("the program is already open: its panel is at {url}");
+                open_browser(&url);
+                return Ok(None);
+            }
+        }
+        if !matches!(refused, Refused::Running(_)) || since.elapsed() >= OTHER_LIMIT {
+            return Err(refused);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+async fn panel_goes_on(client: &reqwest::Client, url: &str) -> bool {
+    let status = async {
+        let response = client.get(format!("{url}/api/status")).send().await?;
+        response.error_for_status()?.text().await
+    };
+    let status = status.await.ok();
+    let status = status.and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok());
+    status.is_some_and(|status| status["state"].as_str().is_some_and(|s| s != "closing"))
+}
+
+async fn run(log: &mut Option<Log>) -> ExitCode {
     // First: from here on SIGINT and SIGTERM stop the program in order, whatever its phase
     let mut stop = match StopSignals::install() {
         Ok(stop) => stop,
@@ -390,28 +501,60 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let options = match parse_args(args()) {
+    let settings = match by_icon().then(Settings::from_env).transpose() {
+        Ok(settings) => settings,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let options = match &settings {
+        Some(settings) => options_by_icon(settings),
+        None => parse_args(args()),
+    };
+    let options = match options {
         Ok(parsed) => parsed,
         Err(msg) => {
             eprintln!("{msg}");
             return ExitCode::FAILURE;
         }
     };
-    let server = match ServerAddr::parse(&options.addr) {
-        Ok(server) => server,
-        Err(msg) => {
-            eprintln!("{msg}");
-            return ExitCode::FAILURE;
-        }
+    let server = match settings {
+        Some(_) => None,
+        None => match ServerAddr::parse(&options.addr) {
+            Ok(server) => Some(server),
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::FAILURE;
+            }
+        },
     };
     // Before anything opens, the portal's dialog and the encoder above all
-    let mut instance = match single_instance::take() {
-        Ok(instance) => instance,
+    let instance = match settings {
+        Some(_) => only_copy_or_its_panel().await,
+        None => single_instance::take().map(Some),
+    };
+    let mut instance = match instance {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return ExitCode::SUCCESS,
         Err(refused) => {
             eprintln!("{}", why_not(&refused));
             return ExitCode::FAILURE;
         }
     };
+    let known = Known::default();
+    if settings.is_some() {
+        let folder = single_instance::folder();
+        let started = folder.ok_or_else(|| io::Error::other("no home folder"));
+        match started.and_then(|folder| {
+            println!("from here on in the log, in {}", folder.display());
+            Log::start(&folder, known.clone())
+        }) {
+            Ok(started) => *log = Some(started),
+            Err(e) => eprintln!("no log: {e}"),
+        }
+        println!("opened, version {}", env!("CARGO_PKG_VERSION"));
+    }
     let (listener, port) = match panel::listen().await {
         Ok(listening) => listening,
         Err(e) => {
@@ -438,6 +581,23 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let Some(server) = server else {
+        let Some(settings) = settings else {
+            unreachable!("without settings the server was parsed");
+        };
+        let access = Access::Settings(settings.clone(), known);
+        let (listening, sound) = ((listener, port), sound.flatten());
+        return on_panel(
+            options,
+            listening,
+            start_audio,
+            sound,
+            access,
+            Some(settings),
+            stop,
+        )
+        .await;
+    };
     // Checked before the source starts, so a missing secret does not open the portal dialog.
     // Never printed.
     let room_secret = match common::secret::from_env() {
@@ -449,16 +609,9 @@ async fn main() -> ExitCode {
     };
 
     if options.panel {
-        return on_panel(
-            options,
-            (listener, port),
-            start_audio,
-            sound.flatten(),
-            server,
-            room_secret,
-            stop,
-        )
-        .await;
+        let access = Access::Given(server, room_secret);
+        let (listening, sound) = ((listener, port), sound.flatten());
+        return on_panel(options, listening, start_audio, sound, access, None, stop).await;
     }
     let panel = panel::creating();
     tokio::spawn(run_panel(
@@ -467,6 +620,7 @@ async fn main() -> ExitCode {
         Arc::clone(&panel),
         sound.flatten(),
         None,
+        Pages::new(),
     ));
     let mut transmission = Transmission::new(EncoderSlot::new());
     let code = tokio::select! {
@@ -499,14 +653,15 @@ async fn again(signal: impl Future<Output = &'static str>) -> String {
 /// parts' own limits. Nobody may be looking at the terminal to press Ctrl+C again.
 const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(9);
 
-/// `--panel`: waits for what is asked there, until the program is closed.
+/// `--panel`: waits for what is asked there, until the program is closed. With `settings` it was
+/// opened by its icon.
 async fn on_panel(
     options: Options,
     (listener, port): (tokio::net::TcpListener, u16),
     start_audio: Option<StartAudio>,
     sound: PanelSound,
-    server: ServerAddr,
-    room_secret: Secret,
+    access: Access,
+    settings: Option<Settings>,
     mut stop: StopSignals,
 ) -> ExitCode {
     let panel_url = panel::Address::new(port).url();
@@ -514,13 +669,39 @@ async fn on_panel(
     let (mut desk, remote) = desk::Desk::new(
         options,
         start_audio,
-        server,
-        room_secret,
+        access,
         Arc::clone(&panel),
         panel_url.clone(),
     );
-    tokio::spawn(run_panel(listener, port, panel, sound, Some(remote)));
+    let pages = Pages::new();
+    let by_icon = settings.is_some();
+    if let Some(settings) = settings {
+        if let (Some(last), Some(desk)) = (settings.last_choice(), &mut panel.lock().unwrap().desk)
+        {
+            desk.choice = desk::Choice {
+                sound: last.sound && desk.has_sound,
+                ..last
+            };
+        }
+        desk.alone = Some(desk::Alone {
+            pages: pages.clone(),
+            limit: desk::USELESS,
+            keep: Box::new(move |choice| {
+                let settings = settings.clone();
+                // It waits for the disk
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = settings.keep(choice) {
+                        eprintln!("the choices were not kept for the next time: {e}");
+                    }
+                });
+            }),
+        });
+    }
+    tokio::spawn(run_panel(listener, port, panel, sound, Some(remote), pages));
     println!("ready: start transmitting on the local panel: {panel_url}");
+    if by_icon {
+        open_browser(&panel_url);
+    }
     let (heard, mut signals) = tokio::sync::mpsc::channel(4);
     tokio::spawn(async move { while heard.send(stop.recv().await).await.is_ok() {} });
     let closed = desk.run(&mut signals).await;
@@ -528,7 +709,7 @@ async fn on_panel(
         let signal = async { signals.recv().await.unwrap_or("the signal") };
         match closed {
             desk::Closed::Signal => again(signal).await,
-            desk::Closed::Panel => tokio::select! {
+            desk::Closed::Panel | desk::Closed::Itself => tokio::select! {
                 why = again(signal) => why,
                 () = tokio::time::sleep(CLOSE_LIMIT) => "it takes too long".to_owned(),
             },

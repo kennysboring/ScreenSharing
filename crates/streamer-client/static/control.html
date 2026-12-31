@@ -4,12 +4,13 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta name="panel-token" content="{{TOKEN}}">
-<title>Transmitir a tela</title>
+<title>{{NAME}}</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   [hidden] { display: none !important; }
   html { color-scheme: dark; }
   body {
+    overflow-wrap: anywhere;
     background: #0e0e10; color: #f1f1f1; min-height: 100vh; padding: 24px 16px;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
     font-size: 14px; line-height: 1.45;
@@ -27,6 +28,7 @@
   section { display: flex; flex-direction: column; gap: 20px; }
   h2, legend { font-size: 13px; font-weight: 600; color: #adadb8; margin-bottom: 8px; }
   p { color: #c8c8d0; }
+  pre { background: #0e0e10; border-radius: 8px; padding: 10px 12px; margin-top: 8px; font-size: 13px; white-space: pre-wrap; }
   .faint { color: #adadb8; font-size: 13px; }
 
   button {
@@ -184,7 +186,10 @@
 
     <section id="ended" hidden>
       <p id="endedWhat"></p>
-      <div class="do"><b>O que fazer</b><p id="endedDo"></p></div>
+      <div class="do"><b>O que fazer</b><p id="endedDo"></p>
+        <pre id="endedFile" hidden>server = https://endereço-do-servidor
+secret_file = ~/.config/screensharing/room-secret</pre>
+      </div>
       <details id="endedDetails"><summary>Detalhes técnicos</summary><p id="endedDetail"></p></details>
       <div class="actions">
         <button class="main" type="button" id="again">Transmitir de novo</button>
@@ -232,6 +237,12 @@
       'Clique em Transmitir de novo e escolha a tela. Se acontecer outra vez, feche o programa e abra de novo.'],
     newScreen: ['A transmissão parou', 'Não deu para mostrar a outra tela, e a anterior já tinha sido encerrada. Quem assistia parou de ver.',
       'Clique em Transmitir de novo e escolha a tela. O link vai ser outro.'],
+    settingsMissing: ['Falta dizer qual é o servidor', 'O programa precisa saber o endereço do servidor e onde está o arquivo do segredo.',
+      'Crie o arquivo ~/.config/screensharing/server.conf com estas duas linhas, trocando pelo seu endereço e pelo caminho do seu arquivo. O segredo fica só no arquivo dele, não neste.'],
+    settingsWrong: ['A configuração tem um erro', 'O programa leu o arquivo ~/.config/screensharing/server.conf, mas não entendeu o que está nele.',
+      'Corrija o arquivo. Ele tem estas duas linhas, com o seu endereço e o caminho do seu arquivo do segredo. Os detalhes técnicos dizem onde está o erro.'],
+    secretWrong: ['Não deu para ler o segredo', 'O arquivo do segredo, indicado em ~/.config/screensharing/server.conf, não existe ou não pode ser usado.',
+      'Confira se o caminho está certo e se o arquivo é seu e só você pode ler (chmod 600). Os detalhes técnicos dizem o que houve.'],
     portal: ['A janela de escolha não abriu', 'O sistema não conseguiu mostrar a janela para escolher a tela. Nada foi transmitido.',
       'Clique em Transmitir de novo. Se acontecer outra vez, saia da sua sessão do Linux e entre de novo.'],
     kernel: ['Este Linux ainda não foi testado', 'O programa só transmite nas versões do kernel em que foi testado, porque em outras a placa de vídeo pode travar o PC. Nada foi aberto nem transmitido.',
@@ -243,7 +254,8 @@
   };
 
   // Where trying again cannot help, or is refused
-  const NO_AGAIN = ['kernel', 'encoderStuck'];
+  const SETTINGS = ['settingsMissing', 'settingsWrong', 'secretWrong'];
+  const NO_AGAIN = ['kernel', 'encoderStuck', ...SETTINGS];
 
   let shown = null; // the last status
   let screen = null;
@@ -252,6 +264,7 @@
   let missed = 0; // requests in a row without an answer
   let ordering = false;
   let pollTimer = null;
+  const name = document.title;
   let closing = false; // the program is being closed: its silence is no surprise
   let ourLink = ''; // the link that shows
   let ourChanges = 0;
@@ -279,7 +292,7 @@
     $('dot').className = 'dot ' + dot;
     $('time').hidden = seconds === undefined || seconds === null;
     if (!$('time').hidden) setText($('time'), duration(seconds));
-    document.title = title + ' · Transmitir a tela';
+    document.title = `${title} · ${name}`;
     if (!changed) return;
     note($('problem'), '');
     const lost = had && had !== document.body && !had.getClientRects().length;
@@ -322,6 +335,8 @@
         setText($('endedDo'), todo);
         setText($('endedDetail'), status.detail);
         $('again').hidden = !desk || NO_AGAIN.includes(status.kind);
+        $('endedFile').hidden = !['settingsMissing', 'settingsWrong'].includes(status.kind);
+        setText($('home'), SETTINGS.includes(status.kind) ? 'Verificar de novo' : 'Voltar ao início');
         $('home').hidden = !desk || status.kind === 'encoderStuck';
         if (first) $('endedDetails').open = false;
         show('ended', title, 'error');
@@ -470,7 +485,11 @@
   $('another').addEventListener('click', () => {
     if (!$('another').getAttribute('aria-disabled')) order('screen');
   });
-  $('home').addEventListener('click', () => order('home'));
+  $('home').addEventListener('click', async () => {
+    if (await order('home') === 204 && shown.state === 'ended' && SETTINGS.includes(shown.kind)) {
+      note($('problem'), 'Ainda não está certo.');
+    }
+  });
 
   function ask() {
     if (!$('confirm').open) $('confirm').showModal();
@@ -646,6 +665,14 @@
     soundTimer = setTimeout(pollSound, 100);
   }
 
+  // Only for the program to know that this page is there, which the questions above do not tell: in
+  // the background the browser slows them down, or stops them
+  function beHere() {
+    const here = new WebSocket(`ws://${location.host}/api/here`);
+    here.addEventListener('close', () => setTimeout(beHere, 5000));
+  }
+
+  beHere();
   poll();
   pollSound();
 </script>

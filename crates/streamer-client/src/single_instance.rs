@@ -70,6 +70,11 @@ pub fn take() -> Result<Instance, Refused> {
     take_at(&home.join(FILE))
 }
 
+/// The folder of the lock, which is there once it was taken: the log goes in it too.
+pub fn folder() -> Option<PathBuf> {
+    home()?.join(FILE).parent().map(Path::to_owned)
+}
+
 fn take_at(path: &Path) -> Result<Instance, Refused> {
     let failed = |e: io::Error| Refused::Unknown(format!("{}: {e}", path.display()));
     if let Some(dir) = path.parent() {

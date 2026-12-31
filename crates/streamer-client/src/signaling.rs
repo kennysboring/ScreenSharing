@@ -26,6 +26,14 @@ pub struct ServerAddr {
 }
 
 impl ServerAddr {
+    /// Its name, without the port.
+    pub fn host(&self) -> &str {
+        match self.authority.rsplit_once(':') {
+            Some((host, port)) if port.parse::<u16>().is_ok() => host,
+            _ => &self.authority,
+        }
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let with_scheme = if text.contains("://") {
             text.to_owned()

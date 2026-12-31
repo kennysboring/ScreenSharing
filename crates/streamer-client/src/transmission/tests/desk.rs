@@ -2,10 +2,12 @@
 
 use super::*;
 use crate::{
-    desk::{Act, Choice, Closed, Desk, Remote},
+    desk::{Access, Act, Alone, Choice, Closed, Desk, Remote},
     encoder_slot::EncoderThread,
+    log_file::Known,
     mode::Mode,
-    panel::{Panel, Switching},
+    panel::{Pages, Panel, Switching},
+    settings::{Settings, tests::Folder},
 };
 use std::sync::atomic::AtomicBool;
 use tokio::sync::mpsc::Sender;
@@ -237,16 +239,21 @@ impl AtWork {
     }
 
     fn with_sound(server: &Server, start_audio: Option<StartAudio>) -> Self {
+        let access = Access::Given(server.address.clone(), secret());
+        Self::opened(access, None, start_audio)
+    }
+
+    fn opened(access: Access, alone: Option<Alone>, start_audio: Option<StartAudio>) -> Self {
         let panel = panel::at_desk(start_audio.is_some(), false);
         let studio = Arc::<Studio>::default();
         let (mut desk, remote) = Desk::new(
             options(&["--panel", "--source", "file"]),
             start_audio,
-            server.address.clone(),
-            secret(),
+            access,
             Arc::clone(&panel),
             "the panel".to_owned(),
         );
+        desk.alone = alone;
         let making = Arc::clone(&studio);
         desk.make = Box::new(move |slot| {
             let (studio, asking) = (Arc::clone(&making), Arc::clone(&making));
@@ -927,4 +934,91 @@ async fn test_an_end_in_the_middle_of_a_change_leaves_nothing() {
     assert_eq!(desk.close().await, Closed::Panel);
     studio.assert_clean("closed");
     assert_eq!(server.rooms(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_wrong_settings_are_told_until_they_are_right() {
+    let server = Server::new(Until::Watched);
+    let folder = Folder::new();
+    let access = Access::Settings(Settings::at(&folder.0), Known::default());
+    let desk = AtWork::opened(access, None, None);
+    assert_eq!(desk.ended().await.0, Kind::SettingsMissing);
+    // Neither a start nor another look goes past them
+    assert!(desk.order(Act::Start(CHOICE)).await);
+    assert!(desk.order(Act::Home).await);
+    assert_eq!(desk.ended().await.0, Kind::SettingsMissing);
+    assert_eq!(desk.studio.started.load(Ordering::Relaxed), 0);
+    folder.right(&server.address.authority);
+    assert!(desk.order(Act::Home).await);
+    desk.idle().await;
+    assert!(desk.order(Act::Start(CHOICE)).await);
+    desk.watched().await;
+    assert!(desk.order(Act::Stop).await);
+    desk.idle().await;
+    // Wrong again since
+    std::fs::remove_file(folder.0.join("the secret")).unwrap();
+    assert!(desk.order(Act::Start(CHOICE)).await);
+    assert_eq!(desk.ended().await.0, Kind::SecretWrong);
+    assert_eq!(desk.studio.started.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn test_it_closes_by_itself_only_when_it_is_of_no_use() {
+    let server = Server::new(Until::Watched);
+    let (pages, limit) = (Pages::new(), Duration::from_secs(1));
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    let keeping = Arc::clone(&kept);
+    let alone = Alone {
+        pages: pages.clone(),
+        limit,
+        keep: Box::new(move |choice| keeping.lock().unwrap().push(choice)),
+    };
+    let access = Access::Given(server.address.clone(), secret());
+    let desk = AtWork::opened(access, Some(alone), None);
+    let longer = || tokio::time::sleep(limit * 5 / 2);
+    // A page in the background, which asks for nothing
+    let page = pages.open();
+    longer().await;
+    assert!(!desk.desk.is_finished(), "with a page");
+    // It transmits, with nobody looking at the panel
+    assert!(desk.order(Act::Start(CHOICE)).await);
+    drop(page);
+    desk.watched().await;
+    longer().await;
+    assert!(is_live(&desk.panel.lock().unwrap()));
+    assert!(desk.order(Act::Stop).await);
+    desk.idle().await;
+    let stopped = Instant::now();
+    assert_eq!(desk.close().await, Closed::Itself);
+    assert!(
+        stopped.elapsed() >= limit * 9 / 10,
+        "{:?}",
+        stopped.elapsed()
+    );
+    assert_eq!(*kept.lock().unwrap(), [CHOICE]);
+}
+
+/// An encoder that hangs keeps the program there: the lock against a second one goes with it.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_it_does_not_close_by_itself_with_an_encoder_that_hangs() {
+    let server = Server::new(Until::Watched);
+    let alone = Alone {
+        pages: Pages::new(),
+        limit: Duration::from_millis(500),
+        keep: Box::new(|_| ()),
+    };
+    let access = Access::Given(server.address.clone(), secret());
+    // Within its first second: from then on it would close
+    let desk = AtWork::opened(access, Some(alone), None);
+    if !desk.order(Act::Start(CHOICE)).await {
+        panic!("closed already");
+    }
+    desk.watched().await;
+    desk.studio.hangs.store(true, Ordering::Relaxed);
+    assert!(desk.order(Act::Stop).await);
+    assert_eq!(desk.ended().await.0, Kind::EncoderStuck);
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    assert!(!desk.desk.is_finished());
+    desk.studio.hangs.store(false, Ordering::Relaxed);
+    assert_eq!(desk.close().await, Closed::Itself);
 }

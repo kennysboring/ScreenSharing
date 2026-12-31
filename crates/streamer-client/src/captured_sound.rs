@@ -604,6 +604,7 @@ mod tests {
             Arc::new(Mutex::new(panel)),
             sound,
             None,
+            crate::panel::Pages::new(),
         ));
         let end = tokio::time::Instant::now() + Duration::from_secs(seconds.parse().unwrap());
         while tokio::time::Instant::now() < end {

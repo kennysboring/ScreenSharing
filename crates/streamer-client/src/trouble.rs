@@ -1,6 +1,7 @@
 //! What ends a transmission, or keeps one from starting: its kind, for the panel to explain in
 //! plain words, and its detail, which is what the terminal has always shown.
 
+use crate::hidden::hide;
 use common::secret::Secret;
 use serde::Serialize;
 use std::fmt;
@@ -29,6 +30,11 @@ pub enum Kind {
     SharingEnded,
     /// The other screen could not be captured, and the one of before was gone by then
     NewScreen,
+    /// Opened by its icon: there is no file that says which server, or it is not right
+    SettingsMissing,
+    SettingsWrong,
+    /// Nor is the one with the room secret
+    SecretWrong,
     /// The capture did not start, or ended on its own
     Capture,
     Other,
@@ -40,6 +46,16 @@ pub struct Trouble {
     pub detail: String,
 }
 
+impl Kind {
+    /// Of what the person has to write, and can be looked at again.
+    pub fn is_of_settings(self) -> bool {
+        matches!(
+            self,
+            Self::SettingsMissing | Self::SettingsWrong | Self::SecretWrong
+        )
+    }
+}
+
 impl Trouble {
     pub fn new(kind: Kind, detail: impl Into<String>) -> Self {
         let detail = detail.into();
@@ -48,32 +64,14 @@ impl Trouble {
 
     /// The detail for the panel's page, which may end up in a picture sent to someone: without
     /// addresses, nor anything that looks like a key. The errors carry none that is known of.
-    pub fn for_panel(&self, secret: &Secret) -> String {
+    pub fn for_panel(&self, secret: Option<&Secret>) -> String {
         // The kernel's says how to go ahead all the same, on the command line: not from here
         let detail = match self.detail.split_once(" --allow-unsafe-kernel") {
             Some((detail, _)) => detail,
             None => &self.detail,
         };
-        let text = detail.replace(secret.expose(), HIDDEN);
-        let words: Vec<&str> = text.split(' ').map(without_secrets).collect();
-        words.join(" ")
+        hide(detail, &[secret.map_or("", Secret::expose)])
     }
-}
-
-const HIDDEN: &str = "(...)";
-
-fn without_secrets(word: &str) -> &str {
-    let bare = word.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-    let place = word.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '[' && c != ']');
-    let ip = place.trim_start_matches('[').trim_end_matches(']');
-    let is_address = word.contains("://")
-        || place.parse::<std::net::SocketAddr>().is_ok()
-        || ip.parse::<std::net::IpAddr>().is_ok();
-    let is_key = bare.len() >= 24
-        && bare.bytes().any(|b| b.is_ascii_digit())
-        && !bare.contains('.')
-        && !word.starts_with('/');
-    if is_address || is_key { HIDDEN } else { word }
 }
 
 impl fmt::Display for Trouble {
@@ -103,7 +101,7 @@ mod tests {
     fn test_the_kernels_refusal_does_not_say_how_to_ignore_it() {
         let secret = Secret::new("a-secret-of-this-test-and-nothing-else".to_owned()).unwrap();
         let refusal = vaapi_encoder::kernel::check_encode_kernel("7.2.11-arch1-1", false);
-        let shown = Trouble::new(Kind::Kernel, refusal.unwrap_err()).for_panel(&secret);
+        let shown = Trouble::new(Kind::Kernel, refusal.unwrap_err()).for_panel(Some(&secret));
         assert!(shown.starts_with("kernel 7.2.11-arch1-1: "), "{shown}");
         assert!(shown.ends_with("Nothing was opened."), "{shown}");
         assert!(!shown.contains("unsafe") && !shown.contains("override"));
@@ -113,7 +111,7 @@ mod tests {
     fn test_the_panel_gets_no_address_and_no_key() {
         let key = "a-secret-of-this-test-and-nothing-else";
         let secret = Secret::new(key.to_owned()).unwrap();
-        let shown = |detail: &str| Trouble::from(detail).for_panel(&secret);
+        let shown = |detail: &str| Trouble::from(detail).for_panel(Some(&secret));
         for (detail, expected) in [
             (
                 "Error: error sending request for url (https://stream.example/rooms)",

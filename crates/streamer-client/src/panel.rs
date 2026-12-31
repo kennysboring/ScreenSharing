@@ -17,7 +17,10 @@ use crate::{
 };
 use axum::{
     Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State},
+    extract::{
+        ConnectInfo, DefaultBodyLimit, FromRequest, Request, State,
+        ws::{WebSocket, WebSocketUpgrade},
+    },
     http::{
         HeaderMap, HeaderName, Method, StatusCode,
         header::{
@@ -35,7 +38,7 @@ use std::{
     io,
     net::Ipv4Addr,
     sync::{Arc, Mutex},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::net::TcpListener;
 
@@ -240,6 +243,50 @@ impl Panel {
 }
 
 pub type SharedPanel = Arc<Mutex<Panel>>;
+
+/// The pages that show the panel now. Each keeps a WebSocket open for as long as it is there: a
+/// browser slows down what a tab in the background asks for, or freezes it, but the connection
+/// stays, and ends with the tab. Not the questions alone, then, though they count too.
+#[derive(Clone)]
+pub struct Pages(Arc<Mutex<Seen>>);
+
+struct Seen {
+    open: usize,
+    last: Instant,
+}
+
+impl Pages {
+    pub fn new() -> Self {
+        let last = Instant::now();
+        Self(Arc::new(Mutex::new(Seen { open: 0, last })))
+    }
+
+    /// For how long there has been none; `None` with one open.
+    pub fn none_for(&self) -> Option<Duration> {
+        let seen = self.0.lock().unwrap();
+        (seen.open == 0).then(|| seen.last.elapsed())
+    }
+
+    fn asked(&self) {
+        self.0.lock().unwrap().last = Instant::now();
+    }
+
+    /// One more, for as long as what this gives is there.
+    pub fn open(&self) -> OpenPage {
+        self.0.lock().unwrap().open += 1;
+        OpenPage(self.clone())
+    }
+}
+
+pub struct OpenPage(Pages);
+
+impl Drop for OpenPage {
+    fn drop(&mut self) {
+        let mut seen = self.0.0.lock().unwrap();
+        seen.open -= 1;
+        seen.last = Instant::now();
+    }
+}
 
 /// The panel of a transmission started from the terminal, whose room is not there yet.
 pub fn creating() -> SharedPanel {
@@ -501,6 +548,9 @@ struct Controls {
     sound: PanelSound,
     /// `None`: the terminal commands
     remote: Option<Remote>,
+    pages: Pages,
+    /// Our own Host
+    host: Arc<str>,
     token: Arc<str>,
 }
 
@@ -533,6 +583,7 @@ fn panel_router(controls: Controls, address: Address) -> Router {
         .route("/api/sound", get(sound_view).post(sound_switch))
         .route("/api/order", post(order))
         .route("/api/copied", post(copied))
+        .route("/api/here", get(here))
         .with_state(controls)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(
@@ -610,22 +661,35 @@ pub async fn run_panel(
     panel: SharedPanel,
     sound: PanelSound,
     remote: Option<Remote>,
+    pages: Pages,
 ) {
+    let address = Address::new(port);
     let controls = Controls {
         panel,
         sound,
         remote,
+        pages,
+        host: address.host.as_str().into(),
         token: new_token().into(),
     };
-    let app =
-        panel_router(controls, Address::new(port)).into_make_service_with_connect_info::<Peer>();
+    let app = panel_router(controls, address).into_make_service_with_connect_info::<Peer>();
     if let Err(e) = axum::serve(OnlyThisUser::new(listener), app).await {
         eprintln!("Error in axum::serve: {e}");
     }
 }
 
 async fn panel_status(State(controls): State<Controls>) -> Json<Status> {
+    controls.pages.asked();
     Json(controls.panel.lock().unwrap().status())
+}
+
+/// A page is there until this ends (see [`Pages`]). Nothing is said on it.
+async fn here(State(controls): State<Controls>, upgrade: WebSocketUpgrade) -> Response {
+    let upgrade = upgrade.max_message_size(MAX_BODY).max_frame_size(MAX_BODY);
+    upgrade.on_upgrade(async move |mut socket: WebSocket| {
+        let _page = controls.pages.open();
+        while let Some(Ok(_)) = socket.recv().await {}
+    })
 }
 
 /// The page, with the token for its changes. It runs no script but its own, whatever a program
@@ -634,10 +698,12 @@ async fn panel_page(State(controls): State<Controls>) -> impl IntoResponse {
     let nonce = new_token();
     let page = include_str!("../static/control.html")
         .replace("{{TOKEN}}", &controls.token)
+        .replace("{{NAME}}", crate::app::name())
         .replace("{{NONCE}}", &nonce);
     let policy = format!(
         "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; \
-         connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+         connect-src 'self' ws://{}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        controls.host
     );
     let headers = [
         (CONTENT_SECURITY_POLICY, policy),
@@ -703,6 +769,8 @@ mod tests {
             panel: live_panel(),
             sound,
             remote: None,
+            pages: Pages::new(),
+            host: "127.0.0.1:8787".into(),
             token: TOKEN.into(),
         }
     }
@@ -1192,5 +1260,48 @@ mod tests {
         ] {
             assert_eq!(act(wrong), None, "{wrong}");
         }
+    }
+
+    /// The page's WebSocket, over a real connection: it counts from its opening to its end, and
+    /// another site's does not open.
+    #[tokio::test]
+    async fn test_a_page_counts_for_as_long_as_it_is_open() {
+        use tokio_tungstenite::{connect_async, tungstenite::client::IntoClientRequest};
+        let listener = listen_from(18_787).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pages = Pages::new();
+        let serving = run_panel(listener, port, live_panel(), None, None, pages.clone());
+        let serving = tokio::spawn(serving);
+        let open = async |origin: String| {
+            let url = format!("ws://127.0.0.1:{port}/api/here");
+            let mut request = url.into_client_request().unwrap();
+            let headers = request.headers_mut();
+            headers.insert(ORIGIN, origin.parse().unwrap());
+            connect_async(request).await.map(|(socket, _)| socket)
+        };
+        let evil = open("http://evil.example".to_owned()).await;
+        assert!(evil.is_err());
+        assert!(pages.none_for().is_some());
+        let ours = format!("http://127.0.0.1:{port}");
+        let first = open(ours.clone()).await.unwrap();
+        let second = open(ours).await.unwrap();
+        let settle = async |none: bool| {
+            for _ in 0..200 {
+                if pages.none_for().is_some() == none {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            panic!("none: not {none}");
+        };
+        settle(false).await;
+        // A tab that is gone without a word, as when the browser crashes
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(pages.none_for().is_none(), "the other is there");
+        drop(second);
+        settle(true).await;
+        assert!(pages.none_for().unwrap() < Duration::from_secs(1));
+        serving.abort();
     }
 }
