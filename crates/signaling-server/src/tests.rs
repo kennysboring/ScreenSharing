@@ -4,7 +4,10 @@
 use super::*;
 use admin::Admin;
 use axum::http::header::{AUTHORIZATION, ORIGIN};
-use common::{CreateRoomResponse, HostToServer, ServerToHost, SignalMessage, ViewerId};
+use common::{
+    CreateRoomResponse, HostToServer, Refusal, Refused, ServerToHost, SignalMessage, ViewerId,
+    secret::Secret,
+};
 use futures_util::{SinkExt, StreamExt};
 use guard::Limits;
 use std::net::IpAddr;
@@ -36,11 +39,19 @@ fn start(guard: Arc<Guard>) -> Server {
 }
 
 fn start_with(guard: Arc<Guard>, relay: Relay) -> Server {
+    let entry = Arc::new(Entry {
+        secret: Secret::new(SECRET.to_owned()).unwrap(),
+        open: false,
+        min_version: None,
+    });
+    start_for(entry, guard, relay)
+}
+
+fn start_for(entry: Arc<Entry>, guard: Arc<Guard>, relay: Relay) -> Server {
     let relay = Arc::new(relay);
     let state: SharedState = Arc::new(Mutex::new(AllRooms(HashMap::new())));
-    let secret = Arc::new(Secret::new(SECRET.to_owned()).unwrap());
     let shutdown = Shutdown::new();
-    let app = routes(Arc::clone(&guard), secret, Arc::clone(&relay), &shutdown);
+    let app = routes(Arc::clone(&guard), entry, Arc::clone(&relay), &shutdown);
     let app = app.with_state(Arc::clone(&state));
     let listener = listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let addr = listener.local_addr().unwrap();
@@ -297,7 +308,7 @@ async fn test_no_header_says_who_a_client_is() {
     assert!(server.make(client(100)).await.is_ok());
     server.order("block 127.0.0.2").unwrap();
     let forged = "X-Forwarded-For: 127.0.0.9\r\n";
-    assert_eq!(server.status(bad, "/health", forged).await, 0);
+    assert_eq!(server.status(bad, "/health", forged).await, 403);
     let forged = "X-Forwarded-For: 127.0.0.2\r\n";
     assert_eq!(server.status(client(9), "/health", forged).await, 200);
 }
@@ -556,15 +567,34 @@ async fn test_a_blocked_address_is_out_with_its_rooms_and_viewers_and_back_at_th
         said,
         "127.0.0.2 blocked for 2h 0m; rooms closed: 1; viewers put out: 1"
     );
-    for socket in [&mut their_host, &mut their_viewer, &mut watching] {
+    let (code, reason) = common::CLOSE_BLOCKED;
+    assert_eq!(
+        closed(&mut their_host).await,
+        Some((code, reason.to_owned()))
+    );
+    for socket in [&mut their_viewer, &mut watching] {
         assert_eq!(closed(socket).await, ended());
     }
     open.write_all(b"Host: x\r\n\r\n").await.unwrap();
     let mut answer = [0; 12];
     open.read_exact(&mut answer).await.unwrap();
     assert_eq!(&answer, b"HTTP/1.1 403");
-    assert_eq!(server.status(bad, "/health", "").await, 0);
-    assert_eq!(server.make(bad).await.err(), Some(0));
+    drop(open);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // A few are told, and then there is no answer at all
+    drop((their_host, watching));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(server.status(bad, "/health", "").await, 403);
+    assert_eq!(server.make(bad).await.err(), Some(403));
+    let mut held = server.connect(bad).await;
+    held.write_all(b"GET /health HTTP/1.1\r\n").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(server.status(bad, "/health", "").await, 0, "one at a time");
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    for _ in 0..5 {
+        assert_eq!(server.status(bad, "/health", "").await, 0);
+    }
 
     // Nobody else is touched, but the other host is told that one left
     loop {
@@ -746,4 +776,67 @@ async fn test_the_relay_is_the_viewers_and_only_while_there_is_quota() {
     );
     run.abort();
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The open mode, with programs of today (they send the secret and say no version) and new ones; and
+/// a least version.
+#[tokio::test]
+async fn test_old_and_new_programs_in_the_open_mode() {
+    let entry = |open, min_version| {
+        Arc::new(Entry {
+            secret: Secret::new(SECRET.to_owned()).unwrap(),
+            open,
+            min_version,
+        })
+    };
+    let refused = |answer: Option<String>| {
+        let body = answer.as_deref().and_then(|a| a.split_once("\r\n\r\n"));
+        let why: Refused = serde_json::from_str(body.unwrap().1).unwrap();
+        (status(answer), why.refused)
+    };
+    let new = "Screensharing-Version: 0.2.0\r\n";
+
+    let server = start_for(
+        entry(false, None),
+        new_guard(Limits::default()),
+        Relay::none(),
+    );
+    let answer = server.ask(client(2), "POST", "/rooms", new).await;
+    assert_eq!(refused(answer), (401, Refusal::PasswordNeeded));
+    let wrong = format!("{new}Authorization: Bearer x\r\n");
+    let answer = server.ask(client(2), "POST", "/rooms", &wrong).await;
+    assert_eq!(refused(answer), (401, Refusal::PasswordWrong));
+    assert!(server.make(client(2)).await.is_ok(), "as today");
+    assert!(server.make_with(client(2), new).await.is_ok());
+
+    let server = start_for(
+        entry(true, None),
+        new_guard(Limits::default()),
+        Relay::none(),
+    );
+    assert!(server.make(client(2)).await.is_ok(), "as today");
+    for _ in 0..2 {
+        let answer = server.ask(client(2), "POST", "/rooms", new).await;
+        assert_eq!(status(answer), 200);
+    }
+    // The same limits
+    let answer = server.ask(client(2), "POST", "/rooms", new).await;
+    assert_eq!(refused(answer), (429, Refusal::TooManyRooms));
+    assert_eq!(server.make(client(2)).await.err(), Some(503));
+    server.order("block 127.0.0.2").unwrap();
+    let answer = server.ask(client(2), "POST", "/rooms", new).await;
+    assert_eq!(refused(answer), (403, Refusal::Blocked));
+
+    let least = common::Version::parse("0.3.0");
+    let server = start_for(
+        entry(true, least),
+        new_guard(Limits::default()),
+        Relay::none(),
+    );
+    let answer = server.ask(client(2), "POST", "/rooms", new).await;
+    assert_eq!(refused(answer), (426, Refusal::OldVersion));
+    assert_eq!(server.make(client(2)).await.err(), Some(426));
+    let newer = "Screensharing-Version: 0.3.1\r\n";
+    let answer = server.ask(client(2), "POST", "/rooms", newer).await;
+    assert_eq!(status(answer), 200);
 }

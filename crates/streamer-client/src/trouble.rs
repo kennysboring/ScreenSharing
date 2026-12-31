@@ -14,8 +14,18 @@ pub enum Kind {
     ServerSilent,
     /// The server does not take our secret
     ServerRefused,
+    /// It wants one, and we have none
+    PasswordNeeded,
     /// Every room is taken
     ServerFull,
+    /// This address made too many rooms, or has too many open
+    TooManyRooms,
+    /// This address is blocked
+    Blocked,
+    /// The server takes only newer programs
+    OldVersion,
+    /// The server's administrator ended the transmission
+    RoomEnded,
     /// No server for long, and nobody watching
     ServerGone,
     /// The person closed the dialog that asks for the screen: nothing is wrong
@@ -51,6 +61,14 @@ pub struct Trouble {
 }
 
 impl Kind {
+    /// The server will say the same until something changes, there or here: nothing to insist on.
+    pub fn is_final(self) -> bool {
+        matches!(
+            self,
+            Self::ServerRefused | Self::PasswordNeeded | Self::Blocked | Self::OldVersion
+        )
+    }
+
     /// Of what the person has to write, and can be looked at again.
     pub fn is_of_settings(self) -> bool {
         matches!(

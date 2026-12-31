@@ -12,21 +12,82 @@ use axum::{
     http::{
         HeaderMap, StatusCode,
         header::{
-            ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, REFERRER_POLICY, VARY,
+            ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_ENCODING,
+            REFERRER_POLICY, VARY,
         },
     },
     middleware::Next,
     response::{Html, IntoResponse, Response},
 };
-use common::{CreateRoomResponse, secret::Secret};
+use common::{CreateRoomResponse, Refusal, Refused, VERSION_HEADER, Version, secret::Secret};
 use std::{
     net::SocketAddr,
     sync::{Arc, LazyLock},
 };
 use uuid::Uuid;
 
-/// Before every route: nothing for a blocked address (a connection from before the block may still be
-/// open), nor for one that asks too much.
+/// Who may make a room.
+#[derive(Debug)]
+pub struct Entry {
+    pub secret: Secret,
+    /// Anybody may, without the secret. Whoever sends one, right or wrong, is not asked for it
+    pub open: bool,
+    /// No program older than this one
+    pub min_version: Option<Version>,
+}
+
+impl Entry {
+    fn refuses(&self, headers: &HeaderMap) -> Option<Refusal> {
+        if let Some(least) = self.min_version
+            && version(headers).is_none_or(|version| version < least)
+        {
+            return Some(Refusal::OldVersion);
+        }
+        if self.open {
+            return None;
+        }
+        match headers.get(AUTHORIZATION) {
+            None => Some(Refusal::PasswordNeeded),
+            Some(_) if bearer(headers).is_some_and(|value| self.secret.matches(value)) => None,
+            Some(_) => Some(Refusal::PasswordWrong),
+        }
+    }
+}
+
+fn version(headers: &HeaderMap) -> Option<Version> {
+    Version::parse(headers.get(VERSION_HEADER)?.to_str().ok()?)
+}
+
+/// No room, and why.
+#[derive(Debug, PartialEq)]
+pub struct NoRoom {
+    why: Refusal,
+    /// The program says its version, so it knows every status
+    says_version: bool,
+}
+
+impl NoRoom {
+    fn status(&self) -> StatusCode {
+        match self.why {
+            Refusal::Full => StatusCode::SERVICE_UNAVAILABLE,
+            Refusal::TooManyRooms if self.says_version => StatusCode::TOO_MANY_REQUESTS,
+            // For the others a full server: they would call another status a silent one
+            Refusal::TooManyRooms => StatusCode::SERVICE_UNAVAILABLE,
+            Refusal::Blocked => StatusCode::FORBIDDEN,
+            Refusal::OldVersion => StatusCode::UPGRADE_REQUIRED,
+            Refusal::PasswordNeeded | Refusal::PasswordWrong => StatusCode::UNAUTHORIZED,
+        }
+    }
+}
+
+impl IntoResponse for NoRoom {
+    fn into_response(self) -> Response {
+        (self.status(), Json(Refused { refused: self.why })).into_response()
+    }
+}
+
+/// Before every route: nothing for a blocked address but being told so, nor for one that asks too
+/// much.
 pub async fn check_client(
     State(guard): State<Arc<Guard>>,
     ConnectInfo(from): ConnectInfo<SocketAddr>,
@@ -34,7 +95,16 @@ pub async fn check_client(
     next: Next,
 ) -> Response {
     if guard.is_blocked(from.ip()) {
-        return StatusCode::FORBIDDEN.into_response();
+        // One answer for each connection, of which it has few (see `limits`)
+        let close = [(CONNECTION, "close")];
+        return if request.uri().path() == "/rooms" {
+            let refused = Refused {
+                refused: Refusal::Blocked,
+            };
+            (StatusCode::FORBIDDEN, close, Json(refused)).into_response()
+        } else {
+            (StatusCode::FORBIDDEN, close, "este endereço está bloqueado").into_response()
+        };
     }
     if !guard.may_ask(from.ip()) {
         return StatusCode::TOO_MANY_REQUESTS.into_response();
@@ -55,18 +125,19 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
-/// Creates a room, only for a client that sends the room secret. Whatever the limit, the answer is the
-/// 503 of a full server: programs of today know no other.
+/// Creates a room, for a client that sends the room secret, or for any in the open mode.
 pub async fn create_room(
     ConnectInfo(from): ConnectInfo<SocketAddr>,
     State(state): State<SharedState>,
     Extension(guard): Extension<Arc<Guard>>,
     Extension(relay): Extension<Arc<Relay>>,
-    Extension(secret): Extension<Arc<Secret>>,
+    Extension(entry): Extension<Arc<Entry>>,
     headers: HeaderMap,
-) -> Result<Json<CreateRoomResponse>, StatusCode> {
-    if !bearer(&headers).is_some_and(|value| secret.matches(value)) {
-        return Err(StatusCode::UNAUTHORIZED);
+) -> Result<Json<CreateRoomResponse>, NoRoom> {
+    let says_version = version(&headers).is_some();
+    let no = |why| NoRoom { why, says_version };
+    if let Some(why) = entry.refuses(&headers) {
+        return Err(no(why));
     }
     let room_id: String = Uuid::new_v4().to_string();
     let host_token: Uuid = Uuid::new_v4();
@@ -81,15 +152,19 @@ pub async fn create_room(
         let mut rooms = state.lock().unwrap();
         // Asked with the rooms held, as the administrator's orders are: none comes in between
         if guard.is_blocked(from.ip()) {
-            return Err(StatusCode::FORBIDDEN);
+            return Err(no(Refusal::Blocked));
         }
         let limits = &guard.limits;
-        if rooms.0.len() >= limits.rooms
-            || rooms.made_from(Place::of(from.ip())) >= limits.rooms_per_ip
-            // Last: what is refused above takes nothing from it
-            || !guard.may_make_room(from.ip())
-        {
-            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        // The address first: a full server will have room, and it may not
+        if rooms.made_from(Place::of(from.ip())) >= limits.rooms_per_ip {
+            return Err(no(Refusal::TooManyRooms));
+        }
+        if rooms.0.len() >= limits.rooms {
+            return Err(no(Refusal::Full));
+        }
+        // Last: what is refused above takes nothing from it
+        if !guard.may_make_room(from.ip()) {
+            return Err(no(Refusal::TooManyRooms));
         }
         let mut room = Room::new(guard.next_number(), from.ip(), host_token);
         room.relay = relay.made(room.number, from.ip());
@@ -197,10 +272,18 @@ mod tests {
         Arc::new(Guard::new(Limits::default(), Duration::from_secs(3600)))
     }
 
-    fn setup() -> (SharedState, Arc<Secret>) {
+    fn setup() -> (SharedState, Arc<Entry>) {
         let state: SharedState = Arc::new(Mutex::new(AllRooms(HashMap::new())));
-        let secret = Arc::new(Secret::new(SECRET.to_owned()).unwrap());
-        (state, secret)
+        (state, entry(false, None))
+    }
+
+    fn entry(open: bool, min_version: Option<Version>) -> Arc<Entry> {
+        let secret = Secret::new(SECRET.to_owned()).unwrap();
+        Arc::new(Entry {
+            secret,
+            open,
+            min_version,
+        })
     }
 
     fn headers(authorization: Option<&str>) -> HeaderMap {
@@ -211,7 +294,7 @@ mod tests {
         headers
     }
 
-    async fn create(state: &SharedState, secret: &Arc<Secret>, auth: Option<&str>) -> StatusCode {
+    async fn create(state: &SharedState, secret: &Arc<Entry>, auth: Option<&str>) -> StatusCode {
         create_from(1, &guard(), state, secret, auth).await
     }
 
@@ -219,7 +302,7 @@ mod tests {
         n: u32,
         guard: &Arc<Guard>,
         state: &SharedState,
-        secret: &Arc<Secret>,
+        secret: &Arc<Entry>,
         auth: Option<&str>,
     ) -> StatusCode {
         match create_room(
@@ -233,7 +316,7 @@ mod tests {
         .await
         {
             Ok(_) => StatusCode::OK,
-            Err(status) => status,
+            Err(no) => no.status(),
         }
     }
 
@@ -251,7 +334,7 @@ mod tests {
     }
 
     /// A room made as the streamer makes it: its id, and its host's Authorization.
-    async fn made(state: &SharedState, secret: &Arc<Secret>) -> (String, String) {
+    async fn made(state: &SharedState, secret: &Arc<Entry>) -> (String, String) {
         let auth = headers(Some(&format!("Bearer {SECRET}")));
         let made = create_room(
             client(1),
@@ -459,5 +542,64 @@ mod tests {
             );
         }
         assert_eq!(rooms(&state), 0, "a refused request creates nothing");
+    }
+
+    /// Every kind of program that asks, with every kind of server.
+    #[tokio::test]
+    async fn test_who_may_make_a_room() {
+        use Refusal::{OldVersion, PasswordNeeded, PasswordWrong};
+        let right = format!("Bearer {SECRET}");
+        let wrong = format!("Bearer {SECRET}x");
+        let least = Some(Version(0, 3, 0));
+        // (open, the least version), (its version, what it sends): what it gets
+        for (open, min_version, version, auth, expected) in [
+            // As it was
+            (false, None, None, Some(&right), None),
+            (false, None, None, Some(&wrong), Some(PasswordWrong)),
+            (false, None, None, None, Some(PasswordNeeded)),
+            (false, None, Some("0.2.0"), Some(&right), None),
+            (false, None, Some("0.2.0"), None, Some(PasswordNeeded)),
+            (
+                false,
+                None,
+                Some("0.2.0"),
+                Some(&wrong),
+                Some(PasswordWrong),
+            ),
+            // Open: with a password or without, whatever it is
+            (true, None, None, Some(&right), None),
+            (true, None, None, Some(&wrong), None),
+            (true, None, Some("0.2.0"), None, None),
+            // One that says no version is older than any
+            (false, least, None, Some(&right), Some(OldVersion)),
+            (true, least, None, None, Some(OldVersion)),
+            (true, least, Some("0.2.9"), None, Some(OldVersion)),
+            (true, least, Some("nonsense"), None, Some(OldVersion)),
+            (true, least, Some("0.3.0"), None, None),
+            (false, least, Some("1.0.0"), Some(&right), None),
+            (false, least, Some("1.0.0"), None, Some(PasswordNeeded)),
+        ] {
+            let mut headers = headers(auth.map(String::as_str));
+            if let Some(version) = version {
+                headers.insert(VERSION_HEADER, version.parse().unwrap());
+            }
+            let refused = entry(open, min_version).refuses(&headers);
+            assert_eq!(refused, expected, "{open} {min_version:?} {version:?}");
+        }
+    }
+
+    #[test]
+    fn test_who_says_no_version_gets_only_the_statuses_it_knows() {
+        for (why, old, new) in [
+            (Refusal::Full, 503, 503),
+            (Refusal::TooManyRooms, 503, 429),
+            (Refusal::PasswordNeeded, 401, 401),
+            (Refusal::PasswordWrong, 401, 401),
+            (Refusal::OldVersion, 426, 426),
+        ] {
+            for (says_version, status) in [(false, old), (true, new)] {
+                assert_eq!(NoRoom { why, says_version }.status(), status, "{why:?}");
+            }
+        }
     }
 }

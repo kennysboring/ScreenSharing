@@ -170,9 +170,60 @@ pub const CLOSE_NO_ROOM: (u16, &str) = (4002, "no such room");
 /// The same code again: the server's administrator closed the room, or put this one out. The viewer
 /// page ends at once, whatever it was showing; the streamer gets it too.
 pub const CLOSE_ENDED: (u16, &str) = (4002, "ended by the administrator");
+/// The same for a streamer whose address the administrator blocked.
+pub const CLOSE_BLOCKED: (u16, &str) = (4002, "this address is blocked");
 /// WebSocket close code and reason when the signaling server stops (1001 "going away"): the
 /// viewer page and the streamer reconnect with their backoff.
 pub const CLOSE_SERVER_SHUTTING_DOWN: (u16, &str) = (1001, "server shutting down");
+
+/// What a program says its version is in, when it asks for a room. Those before 0.2.0 say nothing.
+pub const VERSION_HEADER: &str = "screensharing-version";
+
+/// A program's version. It tells an old program from a new one, and nothing about who sends it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version(pub u16, pub u16, pub u16);
+
+impl Version {
+    /// `1.2.3`, and nothing more.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut parts = text.split('.').map(|part| {
+            let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+            part.parse::<u16>().ok().filter(|_| digits)
+        });
+        let version = Self(parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(version)
+    }
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+
+/// Why the server made no room, for a program that says its version. The others know only the status,
+/// and of them only 401 and 503.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum Refusal {
+    /// Every room of the server is taken
+    Full,
+    /// This address made too many in a short time, or has too many open
+    TooManyRooms,
+    /// This address is blocked
+    Blocked,
+    /// The program is older than the server takes
+    OldVersion,
+    /// No password came, and one is needed
+    PasswordNeeded,
+    PasswordWrong,
+}
+
+/// The body of a refusal: `{"refused":"full"}`.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Refused {
+    pub refused: Refusal,
+}
 
 /// `host_token` is a secret: Debug shows it as `<redacted>`.
 #[derive(Serialize, Deserialize, PartialEq, Eq, Clone)]
@@ -194,6 +245,37 @@ impl std::fmt::Debug for CreateRoomResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_versions_are_numbers_in_order() {
+        assert_eq!(Version::parse("0.2.10"), Some(Version(0, 2, 10)));
+        assert!(Version(0, 2, 10) > Version(0, 2, 9) && Version(1, 0, 0) > Version(0, 9, 9));
+        assert_eq!(Version(0, 2, 10).to_string(), "0.2.10");
+        for bad in [
+            "",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "1.2.x",
+            "+1.2.3",
+            "1..3",
+            " 1.2.3",
+            "1.2.70000",
+            "v1.2.3",
+        ] {
+            assert_eq!(Version::parse(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn test_a_refusal_on_the_wire() {
+        let refused = Refused {
+            refused: Refusal::TooManyRooms,
+        };
+        let text = r#"{"refused":"tooManyRooms"}"#;
+        assert_eq!(serde_json::to_string(&refused).unwrap(), text);
+        assert_eq!(serde_json::from_str::<Refused>(text).unwrap(), refused);
+    }
 
     #[test]
     fn test_offer_serialization_and_deserialization() {

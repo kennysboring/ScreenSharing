@@ -262,8 +262,9 @@ pub fn close_message((code, reason): (u16, &str)) -> Message {
 pub async fn say_ended(
     sink: &mut SplitSink<WebSocket, Message>,
     stream: &mut SplitStream<WebSocket>,
+    why: (u16, &str),
 ) {
-    let _ = sink.send(close_message(common::CLOSE_ENDED)).await;
+    let _ = sink.send(close_message(why)).await;
     let rest = async { while let Some(Ok(_)) = stream.next().await {} };
     let _ = time::timeout(Duration::from_secs(1), rest).await;
 }

@@ -63,7 +63,8 @@ const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port
                      streamer-client <address> --panel [--source screen|file]: the screen, or the \
                      test file, is sent when asked on the local panel\n       \
                      streamer-client: the same with the screen, in the browser, for the server in \
-                     ~/.config/screensharing/server.conf";
+                     ~/.config/screensharing/server.conf, or the one it was compiled for\n\
+                     the room secret is in SCREENSHARING_ROOM_SECRET_FILE, for a server that wants it";
 
 /// Rate control of the encoding sources, before the encoder crate's type (it only builds with
 /// the `vaapi` feature).
@@ -553,7 +554,7 @@ async fn run(log: &mut Option<Log>) -> ExitCode {
             Ok(started) => *log = Some(started),
             Err(e) => eprintln!("no log: {e}"),
         }
-        println!("opened, version {}", env!("CARGO_PKG_VERSION"));
+        println!("opened, version {}", signaling::VERSION);
     }
     let (listener, port) = match panel::listen().await {
         Ok(listening) => listening,
@@ -598,10 +599,15 @@ async fn run(log: &mut Option<Log>) -> ExitCode {
         )
         .await;
     };
-    // Checked before the source starts, so a missing secret does not open the portal dialog.
-    // Never printed.
-    let room_secret = match common::secret::from_env() {
-        Ok(secret) => secret,
+    // Checked before the source starts, so a wrong one does not open the portal dialog. Never
+    // printed.
+    let room_secret = match common::secret::from_env_if_any() {
+        Ok(secret) => {
+            if secret.is_none() {
+                println!("no room secret: only a server in the open mode makes a room without it");
+            }
+            secret
+        }
         Err(msg) => {
             eprintln!("{msg}");
             return ExitCode::FAILURE;
@@ -624,7 +630,7 @@ async fn run(log: &mut Option<Log>) -> ExitCode {
     ));
     let mut transmission = Transmission::new(EncoderSlot::new());
     let code = tokio::select! {
-        code = transmit(&mut transmission, &options, start_audio, &server, &room_secret, &panel, &panel_url) => code,
+        code = transmit(&mut transmission, &options, start_audio, &server, room_secret.as_ref(), &panel, &panel_url) => code,
         name = stop.recv() => {
             // Without a source: the mode's menu and the portal's dialog may wait for the user
             // indefinitely
@@ -743,7 +749,7 @@ async fn transmit(
     options: &Options,
     start_audio: Option<StartAudio>,
     server: &ServerAddr,
-    room_secret: &Secret,
+    room_secret: Option<&Secret>,
     panel: &SharedPanel,
     panel_url: &str,
 ) -> ExitCode {

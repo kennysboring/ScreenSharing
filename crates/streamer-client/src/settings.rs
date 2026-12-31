@@ -2,6 +2,10 @@
 //! `~/.config/screensharing/`: `server.conf`, written by the person, with the server's address and
 //! where the file with the room secret is, and `panel.json`, with the last choices on the panel.
 //!
+//! Without the first, the server is the one that the program was compiled for: the value that
+//! `SCREENSHARING_BUILD_SERVER` had then, which is in no file of the repository. Without a secret,
+//! only a server in the open mode makes a room.
+//!
 //! ```text
 //! # A comment
 //! server = https://stream.example
@@ -28,6 +32,8 @@ use std::{
     path::PathBuf,
 };
 
+/// The server of who has not written another. `None`: compiled without one.
+const BUILT_IN: Option<&str> = option_env!("SCREENSHARING_BUILD_SERVER");
 const APP_DIR: &str = "screensharing";
 const SERVER_FILE: &str = "server.conf";
 const CHOICE_FILE: &str = "panel.json";
@@ -52,6 +58,8 @@ pub fn folder() -> Result<PathBuf, String> {
 pub struct Settings {
     folder: PathBuf,
     home: Option<PathBuf>,
+    /// [`BUILT_IN`], or another in a test
+    built_in: Option<&'static str>,
 }
 
 /// The lines of `server.conf`.
@@ -67,6 +75,7 @@ impl Settings {
         Ok(Self {
             folder: folder()?,
             home: env::var_os("HOME").map(PathBuf::from),
+            built_in: BUILT_IN.map(str::trim).filter(|server| !server.is_empty()),
         })
     }
 
@@ -75,6 +84,9 @@ impl Settings {
         let wrong =
             |why: &str| Trouble::new(Kind::SettingsWrong, format!("{}: {why}", path.display()));
         let file = match File::open(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound && self.built_in.is_some() => {
+                return Ok(Lines::default());
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 let why = format!("{}: there is no such file", path.display());
                 return Err(Trouble::new(Kind::SettingsMissing, why));
@@ -99,8 +111,8 @@ impl Settings {
         self.lines().is_ok_and(|lines| lines.test_video)
     }
 
-    /// The server and the room secret, as the files say now.
-    pub fn find(&self) -> Result<(ServerAddr, Secret), Trouble> {
+    /// The server, and the room secret if there is one, as the files say now.
+    pub fn find(&self) -> Result<(ServerAddr, Option<Secret>), Trouble> {
         let path = self.folder.join(SERVER_FILE);
         let wrong =
             |why: &str| Trouble::new(Kind::SettingsWrong, format!("{}: {why}", path.display()));
@@ -109,7 +121,13 @@ impl Settings {
             secret_file,
             ..
         } = self.lines()?;
-        let server = server.ok_or_else(|| wrong("it has no line `server = ...`"))?;
+        let server = match server {
+            Some(server) => server,
+            None => {
+                let server = self.built_in.map(str::to_owned);
+                server.ok_or_else(|| wrong("it has no line `server = ...`"))?
+            }
+        };
         // Not the parser's own message: it repeats the text
         let server = ServerAddr::parse(&server).map_err(|_| {
             wrong(
@@ -117,13 +135,15 @@ impl Settings {
                  with a private IP), without a path",
             )
         })?;
-        let secret_file = secret_file.ok_or_else(|| wrong("it has no line `secret_file = ...`"))?;
+        let Some(secret_file) = secret_file else {
+            return Ok((server, None));
+        };
         let secret_file = self
             .absolute(&secret_file)
             .ok_or_else(|| wrong("`secret_file` is not a path from / or ~/"))?;
         let secret = secret::load(None, Some(secret_file.as_os_str()), None)
             .map_err(|why| Trouble::new(Kind::SecretWrong, why))?;
-        Ok((server, secret))
+        Ok((server, Some(secret)))
     }
 
     fn absolute(&self, path: &str) -> Option<PathBuf> {
@@ -163,6 +183,7 @@ impl Settings {
         Self {
             folder: folder.to_owned(),
             home: Some(folder.to_owned()),
+            built_in: None,
         }
     }
 }
@@ -259,7 +280,7 @@ pub mod tests {
         folder.right("https://stream.example");
         let (server, secret) = settings.find().unwrap();
         assert_eq!(server.rooms_url(), "https://stream.example/rooms");
-        assert_eq!(secret.expose(), SECRET);
+        assert_eq!(secret.unwrap().expose(), SECRET);
         assert!(!settings.test_video());
         // A link to a file kept elsewhere is as good
         let name = folder.0.join(SERVER_FILE);
@@ -281,7 +302,6 @@ pub mod tests {
         let good = "server = https://stream.example\n";
         for (text, kind) in [
             (String::new(), Kind::SettingsWrong),
-            (good.to_owned(), Kind::SettingsWrong),
             (SECRET.to_owned(), Kind::SettingsWrong),
             (format!("{SECRET} = 1"), Kind::SettingsWrong),
             (format!("server = {SECRET}/x"), Kind::SettingsWrong),
@@ -299,6 +319,33 @@ pub mod tests {
             assert_eq!(trouble.kind, kind, "{text}: {trouble}");
             assert!(!trouble.detail.contains(SECRET), "{trouble}");
         }
+    }
+
+    #[test]
+    fn test_the_server_it_was_compiled_for_gives_way_to_the_files() {
+        let folder = Folder::new();
+        let mut settings = Settings::at(&folder.0);
+        settings.built_in = Some("https://built.example");
+        let found = |text: &str| {
+            folder.write(SERVER_FILE, text);
+            let found = settings.find().map_err(|trouble| trouble.kind);
+            found.map(|(server, secret)| (server.authority, secret.is_some()))
+        };
+        let built_in = |secret| Ok(("built.example".to_owned(), secret));
+        let mine = |secret| Ok(("mine.example".to_owned(), secret));
+        assert_eq!(found("# nothing"), built_in(false));
+        folder.right("https://mine.example");
+        let both = fs::read_to_string(folder.0.join(SERVER_FILE)).unwrap();
+        assert_eq!(found(&both), mine(true));
+        assert_eq!(found("server = https://mine.example"), mine(false));
+        assert_eq!(found("secret_file = ~/the secret"), built_in(true));
+        // Never the other in the place of one that is wrong
+        assert_eq!(found("server = mine"), Err(Kind::SettingsWrong));
+        assert_eq!(found("nonsense"), Err(Kind::SettingsWrong));
+        fs::remove_file(folder.0.join(SERVER_FILE)).unwrap();
+        let (server, secret) = settings.find().unwrap();
+        assert_eq!(server.host(), "built.example");
+        assert!(secret.is_none());
     }
 
     #[test]

@@ -52,10 +52,11 @@ max-bps=1500000
 # allocations at once on the whole server (the 4th: "486 Allocation Bandwidth Quota Reached",
 # measured on 4.6.1 and 4.18.0), and one viewer can open several.
 #bps-capacity=3000000
-# Allocations at once: 8 per username (each viewer gets its own), 40 in all. With max-bps, this
-# is what bounds the traffic (see "Decision" in the README)
+# Allocations at once: 3 per username, what a browser opens (each viewer gets its own), 40 in all.
+# With max-bps, this is what bounds the traffic (see "Decision" in the README). The signaling server
+# counts on the 3: SCREENSHARING_RELAY_CONNECTIONS_PER_VIEWER is the same number
 total-quota=40
-user-quota=8
+user-quota=3
 
 # No admin interface, whatever the version. coturn 4.6.1 (Debian 13, Ubuntu 24.04) has the CLI
 # on by default (127.0.0.1:5766) and only refuses it for an empty cli-password; 4.18.0 leaves it

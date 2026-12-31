@@ -2,7 +2,7 @@
 //! (https and wss) unless the server is on this machine or the local network.
 
 use crate::trouble::{Kind, Trouble};
-use common::{CreateRoomResponse, secret::Secret};
+use common::{CreateRoomResponse, Refusal, Refused, VERSION_HEADER, secret::Secret};
 use reqwest::{
     Client, StatusCode, Url,
     header::{AUTHORIZATION, HeaderValue},
@@ -162,19 +162,28 @@ pub fn build_ws_request(server: &ServerAddr, room: &CreateRoomResponse) -> Resul
     Ok(request)
 }
 
-/// Creates a room, authenticated with the room secret (reqwest marks the header sensitive). The
-/// future holds all it needs: it can be a task of its own.
+/// Of this program, as the server is told.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Creates a room, authenticated with the room secret if there is one (reqwest marks the header
+/// sensitive). The future holds all it needs: it can be a task of its own.
 pub fn create_room(
     client: &Client,
     url: &str,
-    room_secret: &Secret,
+    room_secret: Option<&Secret>,
 ) -> impl Future<Output = Result<CreateRoomResponse, Trouble>> + Send + use<> {
-    let request = client.post(url).bearer_auth(room_secret.expose());
-    async move { created(request.send().await).await }
+    let request = client.post(url).header(VERSION_HEADER, VERSION);
+    let request = match room_secret {
+        Some(secret) => request.bearer_auth(secret.expose()),
+        None => request,
+    };
+    let with_secret = room_secret.is_some();
+    async move { created(request.send().await, with_secret).await }
 }
 
 async fn created(
     answer: reqwest::Result<reqwest::Response>,
+    with_secret: bool,
 ) -> Result<CreateRoomResponse, Trouble> {
     let silent = |why| Trouble::new(Kind::ServerSilent, why);
     let response = match answer {
@@ -182,21 +191,51 @@ async fn created(
         Err(e) => return Err(silent(format!("Server is not responding. Error: {e}"))),
     };
 
-    match response.status() {
-        StatusCode::OK => response
-            .json::<CreateRoomResponse>()
-            .await
-            .map_err(|e| silent(format!("Error: {e}"))),
-        StatusCode::SERVICE_UNAVAILABLE => Err(Trouble::new(
-            Kind::ServerFull,
-            "all rooms are full, try again later",
-        )),
-        StatusCode::UNAUTHORIZED => Err(Trouble::new(
+    let status = response.status();
+    if status == StatusCode::OK {
+        let room = response.json::<CreateRoomResponse>().await;
+        return room.map_err(|e| silent(format!("Error: {e}")));
+    }
+    let said = response.json::<Refused>().await.ok();
+    let why = said.map(|said| said.refused).or(match status {
+        // Servers of before say no more than this
+        StatusCode::SERVICE_UNAVAILABLE => Some(Refusal::Full),
+        StatusCode::UNAUTHORIZED if with_secret => Some(Refusal::PasswordWrong),
+        StatusCode::UNAUTHORIZED => Some(Refusal::PasswordNeeded),
+        StatusCode::FORBIDDEN => Some(Refusal::Blocked),
+        // Too many requests of any kind
+        StatusCode::TOO_MANY_REQUESTS => Some(Refusal::TooManyRooms),
+        StatusCode::UPGRADE_REQUIRED => Some(Refusal::OldVersion),
+        _ => None,
+    });
+    Err(match why {
+        Some(why) => refused(why),
+        None => silent(format!("Error: unexpected status: {status}")),
+    })
+}
+
+fn refused(why: Refusal) -> Trouble {
+    match why {
+        Refusal::Full => Trouble::new(Kind::ServerFull, "all rooms are full, try again later"),
+        Refusal::TooManyRooms => Trouble::new(
+            Kind::TooManyRooms,
+            "this address made too many rooms in a short time, or has too many open: try again in \
+             some minutes",
+        ),
+        Refusal::Blocked => Trouble::new(Kind::Blocked, "the server blocked this address"),
+        Refusal::OldVersion => Trouble::new(
+            Kind::OldVersion,
+            format!("this program is version {VERSION}, and the server takes only newer ones"),
+        ),
+        Refusal::PasswordNeeded => Trouble::new(
+            Kind::PasswordNeeded,
+            "the server wants the room secret, and none was given (401)",
+        ),
+        Refusal::PasswordWrong => Trouble::new(
             Kind::ServerRefused,
             "the server refused the room secret (401): check SCREENSHARING_ROOM_SECRET or \
              SCREENSHARING_ROOM_SECRET_FILE",
-        )),
-        other_status => Err(silent(format!("Error: unexpected status: {other_status}"))),
+        ),
     }
 }
 
@@ -229,7 +268,7 @@ impl Access {
     /// Makes a room. The future holds all it needs, as [`create_room`]'s.
     pub fn new_room(
         &self,
-        room_secret: &Secret,
+        room_secret: Option<&Secret>,
     ) -> impl Future<Output = Result<OpenRoom, Trouble>> + Send + use<> {
         let creating = create_room(&self.client, &self.server.rooms_url(), room_secret);
         let access = self.clone();
@@ -246,6 +285,8 @@ pub enum NoLine {
     /// The server does not know the room, or not as ours: it started again, or the room's time ran
     /// out
     Gone,
+    /// It is over: the administrator closed the room, or blocked this address
+    Over(Kind),
     /// Anything else, for the terminal: it may work later
     Failed(String),
 }
@@ -268,16 +309,17 @@ impl OpenRoom {
         let request = build_ws_request(&self.access.server, &self.room).map_err(NoLine::Failed)?;
         connect_host(request, self.access.tls.as_ref())
             .await
-            .map_err(|e| match &e {
-                tungstenite::Error::Http(answer)
-                    if matches!(
-                        answer.status(),
-                        StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED
-                    ) =>
-                {
-                    NoLine::Gone
+            .map_err(|e| {
+                let status = match &e {
+                    tungstenite::Error::Http(answer) => Some(answer.status()),
+                    _ => None,
+                };
+                match status {
+                    Some(StatusCode::NOT_FOUND | StatusCode::UNAUTHORIZED) => NoLine::Gone,
+                    Some(StatusCode::GONE) => NoLine::Over(Kind::RoomEnded),
+                    Some(StatusCode::FORBIDDEN) => NoLine::Over(Kind::Blocked),
+                    _ => NoLine::Failed(connect_error(&e)),
                 }
-                _ => NoLine::Failed(connect_error(&e)),
             })
     }
 
@@ -488,7 +530,7 @@ mod tests {
         )
         .await;
         let client = Client::new();
-        assert!(create_room(&client, &url, &secret()).await.is_ok());
+        assert!(create_room(&client, &url, Some(&secret())).await.is_ok());
         let request = handle.await.unwrap().to_ascii_lowercase();
         assert!(request.starts_with("post /rooms "), "{request}");
         assert!(
@@ -501,11 +543,69 @@ mod tests {
     async fn test_create_room_refused_secret_401() {
         let (url, _handle) = spawn_mock_http_server("401 Unauthorized", "text/plain", "").await;
         let client = Client::new();
-        let e = create_room(&client, &url, &secret()).await.unwrap_err();
+        let e = create_room(&client, &url, Some(&secret()))
+            .await
+            .unwrap_err();
         assert_eq!(e.kind, Kind::ServerRefused);
         let e = e.detail;
         assert!(e.contains("refused the room secret"), "{e}");
         assert!(!e.contains(SECRET));
+    }
+
+    /// What each server says, today's and the ones of before, which say nothing but the status.
+    #[tokio::test]
+    async fn test_each_refusal_has_its_reason() {
+        use Kind::*;
+        for (status, body, with, without) in [
+            ("503 X", r#"{"refused":"full"}"#, ServerFull, ServerFull),
+            ("503 X", "", ServerFull, ServerFull),
+            (
+                "429 X",
+                r#"{"refused":"tooManyRooms"}"#,
+                TooManyRooms,
+                TooManyRooms,
+            ),
+            ("429 X", "", TooManyRooms, TooManyRooms),
+            ("403 X", r#"{"refused":"blocked"}"#, Blocked, Blocked),
+            ("403 X", "", Blocked, Blocked),
+            (
+                "426 X",
+                r#"{"refused":"oldVersion"}"#,
+                OldVersion,
+                OldVersion,
+            ),
+            (
+                "401 X",
+                r#"{"refused":"passwordWrong"}"#,
+                ServerRefused,
+                ServerRefused,
+            ),
+            (
+                "401 X",
+                r#"{"refused":"passwordNeeded"}"#,
+                PasswordNeeded,
+                PasswordNeeded,
+            ),
+            ("401 X", "", ServerRefused, PasswordNeeded),
+            // One that this program does not know
+            ("503 X", r#"{"refused":"tomorrow"}"#, ServerFull, ServerFull),
+            (
+                "418 X",
+                r#"{"refused":"tomorrow"}"#,
+                ServerSilent,
+                ServerSilent,
+            ),
+        ] {
+            for (secret, kind) in [(Some(secret()), with), (None, without)] {
+                let (url, handle) = spawn_mock_http_server(status, "application/json", body).await;
+                let made = create_room(&Client::new(), &url, secret.as_ref()).await;
+                assert_eq!(made.unwrap_err().kind, kind, "{status} {body}");
+                let request = handle.await.unwrap().to_ascii_lowercase();
+                assert!(request.contains(&format!("screensharing-version: {VERSION}")));
+                assert_eq!(request.contains("authorization"), secret.is_some());
+            }
+        }
+        assert!(common::Version::parse(VERSION) >= Some(common::Version(0, 2, 0)));
     }
 
     #[tokio::test]
@@ -518,7 +618,7 @@ mod tests {
         .await;
 
         let client = Client::new();
-        let result = create_room(&client, &url, &secret()).await;
+        let result = create_room(&client, &url, Some(&secret())).await;
 
         assert_eq!(
             result.unwrap(),
@@ -535,7 +635,7 @@ mod tests {
             spawn_mock_http_server("503 Service Unavailable", "text/plain", "").await;
 
         let client = Client::new();
-        let result = create_room(&client, &url, &secret()).await;
+        let result = create_room(&client, &url, Some(&secret())).await;
 
         let full = Trouble::new(Kind::ServerFull, "all rooms are full, try again later");
         assert_eq!(result.unwrap_err(), full);
@@ -546,7 +646,7 @@ mod tests {
         let (url, _handle) = spawn_mock_http_server("404 Not Found", "text/plain", "").await;
 
         let client = Client::new();
-        let result = create_room(&client, &url, &secret()).await;
+        let result = create_room(&client, &url, Some(&secret())).await;
 
         assert_eq!(
             result.unwrap_err().detail,
@@ -560,7 +660,7 @@ mod tests {
             spawn_mock_http_server("200 OK", "application/json", "not-valid-json").await;
 
         let client = Client::new();
-        let result = create_room(&client, &url, &secret()).await;
+        let result = create_room(&client, &url, Some(&secret())).await;
 
         assert!(result.is_err());
         assert!(result.unwrap_err().detail.starts_with("Error: "));
@@ -570,7 +670,7 @@ mod tests {
     async fn test_create_room_connection_failure() {
         let client = Client::new();
         // Connect to a port that nothing is listening on
-        let result = create_room(&client, "http://127.0.0.1:1/rooms", &secret()).await;
+        let result = create_room(&client, "http://127.0.0.1:1/rooms", Some(&secret())).await;
 
         assert!(result.is_err());
         assert!(
@@ -697,7 +797,7 @@ mod tests {
         let config = crate::tls::client_config(std::slice::from_ref(&pki.ca)).unwrap();
         let client = http_client(Some(&config)).unwrap();
         let url = addr(&format!("https://127.0.0.1:{port}")).rooms_url();
-        let room = create_room(&client, &url, &secret()).await.unwrap();
+        let room = create_room(&client, &url, Some(&secret())).await.unwrap();
         assert_eq!(room.room_id, "room-1");
         let request = server.await.unwrap().to_ascii_lowercase();
         assert!(

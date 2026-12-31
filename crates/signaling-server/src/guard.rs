@@ -214,6 +214,9 @@ impl Default for Limits {
     }
 }
 
+/// How often a blocked address gets a connection, only to be told so.
+const TOLD: Rate = Rate::new(3, 3, 60);
+
 /// What a [`Rate`] is counted for.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Use {
@@ -224,6 +227,7 @@ enum Use {
     Connection(Place),
     Request(Place),
     Page(Place),
+    Told(Place),
 }
 
 /// An address that may not come in.
@@ -378,6 +382,11 @@ impl Guard {
         self.take(&[(what, self.limits.connection_rate)], 1.0)
     }
 
+    /// A connection for a blocked address.
+    pub fn may_be_told(&self, from: IpAddr) -> bool {
+        self.take(&[(Use::Told(Place::of(from)), TOLD)], 1.0)
+    }
+
     pub fn may_ask(&self, from: IpAddr) -> bool {
         let what = Use::Request(Place::of(from));
         self.take(&[(what, self.limits.request_rate)], 1.0)
@@ -457,6 +466,7 @@ impl Guard {
                 Use::Connection(_) => limits.connection_rate,
                 Use::Request(_) => limits.request_rate,
                 Use::Page(_) => limits.page_rate,
+                Use::Told(_) => TOLD,
             };
             bucket.fill(rate, clock);
             bucket.left < rate.burst

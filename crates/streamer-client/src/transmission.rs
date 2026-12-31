@@ -284,7 +284,7 @@ impl Transmission {
     pub async fn serve(
         &mut self,
         server: &ServerAddr,
-        room_secret: &Secret,
+        room_secret: Option<&Secret>,
         panel: &SharedPanel,
         panel_url: &str,
     ) -> Result<Infallible, Trouble> {
@@ -319,6 +319,7 @@ impl Transmission {
         let line = tokio::time::timeout_at(by, room.connect());
         let line = line.await.map_err(late)?.map_err(|e| match e {
             NoLine::Failed(why) => silent(why),
+            NoLine::Over(kind) => over(kind),
             NoLine::Gone => silent("the server does not know the room it just made".to_owned()),
         })?;
         panel.lock().unwrap().phase = Phase::Live {
@@ -356,6 +357,8 @@ impl Transmission {
         pulse.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         // Since when there is neither a server nor anybody watching
         let mut useless_since = None;
+        // Why it makes no other room for us, if it will not later either: who watches goes on
+        let mut refused: Option<Trouble> = None;
         loop {
             // The sessions do not depend on the server, and neither does what follows from them
             if let Some(adaptation) = &mut adaptation {
@@ -369,6 +372,8 @@ impl Transmission {
             }
             if watching > 0 || matches!(link, Link::Up(_)) {
                 useless_since = None;
+            } else if let Some(why) = refused {
+                return Err(why);
             } else if useless_since.get_or_insert_with(Instant::now).elapsed()
                 >= self.patience.useless
             {
@@ -421,6 +426,7 @@ impl Transmission {
                                 in_time(creating).await.unwrap_or_else(|late| Err(late.into()))
                             });
                         }
+                        Err(NoLine::Over(kind)) => return Err(over(kind)),
                         Err(NoLine::Failed(why)) => link.failed(why),
                     }
                     continue;
@@ -428,6 +434,7 @@ impl Transmission {
                 Some(asked) = asking.join_next(), if !asking.is_empty() => {
                     match asked.unwrap_or_else(|e| Err(e.to_string().into())) {
                         Ok(new) => {
+                            refused = None;
                             {
                                 let mut panel = panel.lock().unwrap();
                                 if let Phase::Live { viewer_link, .. } = &mut panel.phase {
@@ -443,7 +450,11 @@ impl Transmission {
                             names.forget_all();
                             joining.spawn(connect_in_time(held_room.insert(new).clone()));
                         }
-                        Err(why) => link.failed(why.detail),
+                        Err(why) if why.kind == Kind::Blocked => return Err(why),
+                        Err(why) => {
+                            link.failed(why.detail.clone());
+                            refused = why.kind.is_final().then_some(why);
+                        }
                     }
                     continue;
                 }
@@ -533,6 +544,8 @@ impl Transmission {
             let text = match message {
                 Ok(Message::Text(text)) => text,
                 Ok(_) => continue,
+                Err(why) if why == common::CLOSE_ENDED.1 => return Err(over(Kind::RoomEnded)),
+                Err(why) if why == common::CLOSE_BLOCKED.1 => return Err(over(Kind::Blocked)),
                 Err(why) => {
                     lost(&why, &mut link, to_server, sessions, changing).await;
                     continue;
@@ -611,6 +624,15 @@ impl Transmission {
             }
         }
     }
+}
+
+/// The server's last word on a room.
+fn over(kind: Kind) -> Trouble {
+    let why = match kind {
+        Kind::Blocked => "the server blocked this address",
+        _ => "the server's administrator ended the transmission",
+    };
+    Trouble::new(kind, why)
 }
 
 /// The host's connection to the server.

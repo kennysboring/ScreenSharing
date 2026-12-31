@@ -225,10 +225,20 @@ secret_file = ~/.config/screensharing/room-secret</pre>
   const TROUBLES = {
     serverSilent: ['Sem resposta do servidor', 'O programa não conseguiu criar o link, porque o servidor não respondeu. Nada foi transmitido.',
       'Veja se a sua internet está funcionando e clique em Transmitir de novo. Se ela estiver, o problema é no servidor: tente mais tarde.'],
-    serverRefused: ['O servidor não aceitou este programa', 'O segredo guardado neste PC não é o que o servidor espera. Nada foi transmitido.',
-      'Confira se o arquivo do segredo deste PC é o mesmo do servidor. Depois feche o programa e abra de novo.'],
+    serverRefused: ['A senha está errada', 'A senha guardada neste PC não é a que o servidor espera. Nada foi transmitido.',
+      'Confira se o arquivo da senha deste PC é igual ao do servidor e clique em Transmitir de novo.'],
+    passwordNeeded: ['Este servidor exige senha', 'O servidor só deixa transmitir quem tem a senha dele, e este PC não tem nenhuma configurada. Nada foi transmitido.',
+      'Peça a senha para quem cuida do servidor e guarde em um arquivo que só você possa ler (chmod 600). No arquivo ~/.config/screensharing/server.conf (crie, se não existir), acrescente a linha secret_file = com o caminho dele. Depois clique em Transmitir de novo.'],
     serverFull: ['O servidor está cheio', 'Todas as salas do servidor estão ocupadas. Nada foi transmitido.',
       'Espere alguns minutos e clique em Transmitir de novo.'],
+    tooManyRooms: ['Muitas transmissões seguidas', 'A sua internet criou muitas salas em pouco tempo, ou já tem outras abertas. O servidor limita isso para sobrar lugar para todos. Nada foi transmitido.',
+      'Encerre as outras transmissões da sua casa, se houver. Depois espere alguns minutos e clique em Transmitir de novo.'],
+    blocked: ['O seu endereço foi bloqueado', 'Quem cuida do servidor bloqueou o endereço de internet (IP) que você está usando.',
+      'O bloqueio pode ter prazo para acabar. Se você acha que foi engano, fale com quem cuida do servidor.'],
+    oldVersion: ['Atualize o programa', 'Esta versão é antiga demais para o servidor. Nada foi transmitido.',
+      'Baixe a versão nova, feche este programa e abra o novo.'],
+    roomEnded: ['O administrador encerrou a transmissão', 'Quem cuida do servidor encerrou esta sala. Quem assistia parou de ver e o link não funciona mais.',
+      'Se você não sabe o motivo, fale com quem cuida do servidor antes de transmitir de novo.'],
     serverGone: ['A transmissão parou', 'O programa ficou 10 minutos sem conexão com o servidor e ninguém estava assistindo.',
       'Quando a internet e o servidor voltarem, clique em Transmitir de novo. O link vai ser outro.'],
     sharingEnded: ['A transmissão parou', 'O compartilhamento da tela foi encerrado pelo sistema, fora deste painel. É o que acontece ao clicar em parar no aviso do KDE.',
@@ -237,11 +247,11 @@ secret_file = ~/.config/screensharing/room-secret</pre>
       'Clique em Transmitir de novo e escolha a tela. Se acontecer outra vez, feche o programa e abra de novo.'],
     newScreen: ['A transmissão parou', 'Não deu para mostrar a outra tela, e a anterior já tinha sido encerrada. Quem assistia parou de ver.',
       'Clique em Transmitir de novo e escolha a tela. O link vai ser outro.'],
-    settingsMissing: ['Falta dizer qual é o servidor', 'O programa precisa saber o endereço do servidor e onde está o arquivo do segredo.',
-      'Crie o arquivo ~/.config/screensharing/server.conf com estas duas linhas, trocando pelo seu endereço e pelo caminho do seu arquivo. O segredo fica só no arquivo dele, não neste.'],
+    settingsMissing: ['Falta dizer qual é o servidor', 'O programa precisa saber o endereço do servidor.',
+      'Crie o arquivo ~/.config/screensharing/server.conf com a primeira linha, trocando pelo endereço certo. A segunda só é necessária se o servidor exigir senha: ela diz em que arquivo a senha está.'],
     settingsWrong: ['A configuração tem um erro', 'O programa leu o arquivo ~/.config/screensharing/server.conf, mas não entendeu o que está nele.',
-      'Corrija o arquivo. Ele tem estas duas linhas, com o seu endereço e o caminho do seu arquivo do segredo. Os detalhes técnicos dizem onde está o erro.'],
-    secretWrong: ['Não deu para ler o segredo', 'O arquivo do segredo, indicado em ~/.config/screensharing/server.conf, não existe ou não pode ser usado.',
+      'Corrija o arquivo. Ele tem a linha do endereço e, se o servidor exigir senha, a do arquivo da senha. Os detalhes técnicos dizem onde está o erro.'],
+    secretWrong: ['Não deu para ler a senha', 'O arquivo da senha, indicado em ~/.config/screensharing/server.conf, não existe ou não pode ser usado.',
       'Confira se o caminho está certo e se o arquivo é seu e só você pode ler (chmod 600). Os detalhes técnicos dizem o que houve.'],
     portal: ['A janela de escolha não abriu', 'O sistema não conseguiu mostrar a janela para escolher a tela. Nada foi transmitido.',
       'Clique em Transmitir de novo. Se acontecer outra vez, saia da sua sessão do Linux e entre de novo.'],
@@ -259,7 +269,7 @@ secret_file = ~/.config/screensharing/room-secret</pre>
 
   // Where trying again cannot help, or is refused
   const SETTINGS = ['settingsMissing', 'settingsWrong', 'secretWrong'];
-  const NO_AGAIN = ['kernel', 'noEncoder', 'cardUnclear', 'encoderStuck', ...SETTINGS];
+  const NO_AGAIN = ['oldVersion', 'kernel', 'noEncoder', 'cardUnclear', 'encoderStuck', ...SETTINGS];
 
   let shown = null; // the last status
   let screen = null;

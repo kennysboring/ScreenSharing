@@ -19,7 +19,11 @@ struct Scene {
     /// Rooms made; only the last is known, unless forgotten
     made: AtomicUsize,
     forgotten: AtomicBool,
-    /// The host's WebSocket: what to send there. None: gone
+    /// What the request for a room is answered, if none is made, and then the host's
+    no_room: Mutex<Option<StatusCode>>,
+    no_host: Mutex<Option<StatusCode>>,
+    /// The host's WebSocket: what to send there. None: gone. `RoomExpired`, which is never sent, is
+    /// the administrator's end
     host: Mutex<Option<UnboundedSender<ServerToHost>>>,
     /// Hosts let in, in all
     came: AtomicUsize,
@@ -137,13 +141,18 @@ impl Drop for Town {
     }
 }
 
-async fn make(State(state): State<Arc<Scene>>) -> Json<common::CreateRoomResponse> {
+async fn make(
+    State(state): State<Arc<Scene>>,
+) -> Result<Json<common::CreateRoomResponse>, StatusCode> {
+    if let Some(refused) = *state.no_room.lock().unwrap() {
+        return Err(refused);
+    }
     state.forgotten.store(false, Ordering::Relaxed);
     let number = state.made.fetch_add(1, Ordering::Relaxed) + 1;
-    Json(common::CreateRoomResponse {
+    Ok(Json(common::CreateRoomResponse {
         room_id: number.to_string(),
         host_token: "token".to_owned(),
-    })
+    }))
 }
 
 async fn come(
@@ -153,6 +162,9 @@ async fn come(
 ) -> Result<Response, StatusCode> {
     if state.closed.load(Ordering::Relaxed) {
         return Err(StatusCode::BAD_GATEWAY);
+    }
+    if let Some(refused) = *state.no_host.lock().unwrap() {
+        return Err(refused);
     }
     if state.forgotten.load(Ordering::Relaxed) || room != state.made.load(Ordering::Relaxed) {
         return Err(StatusCode::NOT_FOUND);
@@ -168,6 +180,13 @@ async fn come(
         loop {
             let text = tokio::select! {
                 order = to_do.recv() => match order {
+                    Some(ServerToHost::RoomExpired) => {
+                        let (code, reason) = common::CLOSE_ENDED;
+                        let reason = reason.into();
+                        let frame = axum::extract::ws::CloseFrame { code, reason };
+                        let _ = socket.send(Frame::Close(Some(frame))).await;
+                        return;
+                    }
                     Some(message) => {
                         say(&mut socket, message).await;
                         continue;
@@ -210,12 +229,12 @@ async fn during(
     town: &Town,
     panel: &SharedPanel,
     test: impl Future<Output = ()>,
-) -> Option<String> {
+) -> Option<Trouble> {
     let secret = secret();
     let feeding = feed_keyframes(transmission);
     let ended = tokio::select! {
-        ended = transmission.serve(&town.address, &secret, panel, "the panel") => {
-            Some(ended.map(|never| match never {}).unwrap_err().detail)
+        ended = transmission.serve(&town.address, Some(&secret), panel, "the panel") => {
+            Some(ended.map(|never| match never {}).unwrap_err())
         }
         () = async {
             town.host(1).await;
@@ -411,7 +430,7 @@ async fn test_without_a_server_it_ends_only_if_nobody_watches() {
     let ended = during(&mut transmission, &town, &panel, test).await;
     let took = left.lock().unwrap().unwrap().elapsed();
     assert_eq!(
-        ended.as_deref(),
+        ended.as_ref().map(|why| why.detail.as_str()),
         Some(
             "no connection to the server for 2 s, and nobody watching: the capture stopped. Start \
              again when the server is back"
@@ -496,4 +515,80 @@ async fn test_the_rate_does_not_notice_the_server() {
     println!("rates set: {set:?}");
     assert!(set.is_sorted(), "it went down: {set:?}");
     assert!(*set.last().unwrap() > before, "nor did it stop climbing");
+}
+
+/// The administrator closes the room: it stops, whoever watches, and makes no other.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_a_room_that_the_administrator_closed_is_the_end() {
+    let (town, panel) = (Town::new(), panel::creating());
+    let mut transmission = with_frames(&EncoderSlot::new());
+    let test = async {
+        town.joins(0, None);
+        town.page(0).await;
+        town.say(ServerToHost::RoomExpired);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    };
+    let ended = during(&mut transmission, &town, &panel, test).await;
+    assert_eq!(ended.expect("it ended").kind, Kind::RoomEnded);
+    assert_eq!(town.state.made.load(Ordering::Relaxed), 1);
+    assert_eq!(transmission.stop().await, Vec::<String>::new());
+
+    // Or while it was away, and it hears of it when it comes back
+    for (status, kind) in [
+        (StatusCode::GONE, Kind::RoomEnded),
+        (StatusCode::FORBIDDEN, Kind::Blocked),
+    ] {
+        let (town, panel) = (Town::new(), panel::creating());
+        let mut transmission = with_frames(&EncoderSlot::new());
+        let test = async {
+            town.joins(0, None);
+            town.page(0).await;
+            *town.state.no_host.lock().unwrap() = Some(status);
+            *town.state.host.lock().unwrap() = None;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        };
+        let ended = during(&mut transmission, &town, &panel, test).await;
+        assert_eq!(ended.expect("it ended").kind, kind);
+        assert_eq!(town.state.made.load(Ordering::Relaxed), 1);
+        assert_eq!(transmission.stop().await, Vec::<String>::new());
+    }
+}
+
+/// The server started again and wants what this program does not have: who watches goes on, and
+/// when nobody does it ends at once, with the reason.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_no_other_room_for_this_program() {
+    let (town, panel) = (Town::new(), panel::creating());
+    let mut transmission = with_frames(&EncoderSlot::new());
+    let test = async {
+        town.joins(0, None);
+        let page = town.page(0).await;
+        *town.state.no_room.lock().unwrap() = Some(StatusCode::UPGRADE_REQUIRED);
+        town.state.forgotten.store(true, Ordering::Relaxed);
+        *town.state.host.lock().unwrap() = None;
+        shows(&panel, (1, true, 0)).await;
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(page.watches().await);
+        page.peer.close().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(20)).await;
+    };
+    let ended = during(&mut transmission, &town, &panel, test).await;
+    assert_eq!(ended.expect("it ended").kind, Kind::OldVersion);
+    assert_eq!(transmission.stop().await, Vec::<String>::new());
+
+    // A full one may have a place later
+    let (town, panel) = (Town::new(), panel::creating());
+    let mut transmission = with_frames(&EncoderSlot::new());
+    let test = async {
+        *town.state.no_room.lock().unwrap() = Some(StatusCode::TOO_MANY_REQUESTS);
+        town.state.forgotten.store(true, Ordering::Relaxed);
+        *town.state.host.lock().unwrap() = None;
+        shows(&panel, (0, true, 0)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        *town.state.no_room.lock().unwrap() = None;
+        shows(&panel, (0, false, 1)).await;
+    };
+    let ended = during(&mut transmission, &town, &panel, test).await;
+    assert_eq!(ended, None);
+    assert_eq!(transmission.stop().await, Vec::<String>::new());
 }

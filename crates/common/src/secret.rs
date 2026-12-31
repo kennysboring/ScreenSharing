@@ -5,7 +5,8 @@
 //! either the value itself in [`ROOM_SECRET_ENV`], or the path of a file holding it in
 //! [`ROOM_SECRET_FILE_ENV`]. The file must be a regular file (not a symlink) owned by the user,
 //! with no permission for group or others (0600 or 0400). There is no default: without a
-//! secret the server and the streamer refuse to start.
+//! secret the server refuses to start, and the streamer only gets a room from a server in the
+//! open mode.
 //!
 //! Under systemd, a secret given with LoadCredential= sits in the service's credentials
 //! directory ([`CREDENTIALS_DIRECTORY_ENV`]): read-only, readable only by the service's user and
@@ -90,6 +91,13 @@ pub fn from_env() -> Result<Secret, String> {
         std::env::var_os(ROOM_SECRET_FILE_ENV).as_deref(),
         std::env::var_os(CREDENTIALS_DIRECTORY_ENV).as_deref(),
     )
+}
+
+/// The same, or `None` if neither variable is set.
+pub fn from_env_if_any() -> Result<Option<Secret>, String> {
+    let set = |name| std::env::var_os(name).is_some();
+    let any = set(ROOM_SECRET_ENV) || set(ROOM_SECRET_FILE_ENV);
+    any.then(from_env).transpose()
 }
 
 /// The room secret from the two variables' values: exactly one must be set. `credentials`:

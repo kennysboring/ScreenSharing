@@ -304,8 +304,8 @@ them.
 - **`bps-capacity`, left out of the template, is an admission limit:** each allocation reserves
   `max-bps` from it, whatever it sends. With 3000000 / 1000000, 3 allocations at once on the
   whole server: the 4th got "486 Allocation Bandwidth Quota Reached".
-- **Quotas:** the 9th allocation of one username and the 41st in all get "486 Allocation Quota
-  Reached". On 4.6.1, 5 viewers with 6 allocations each were all accepted.
+- **Quotas** (with `user-quota=8`, 3 since deploy C): the 9th allocation of one username and the 41st in
+  all get "486 Allocation Quota Reached".
 - **Credentials refused** (401, no allocation): none, a wrong password, one expired a minute
   ago, a username without `:`, with a non-numeric or with an empty timestamp. 4.18.0 logs the
   reason ("have expired", "are wrong", "Cannot find credentials"); 4.6.1 logged only two
@@ -351,7 +351,7 @@ the quota of its transmission, or the transmission's end ("The relay's quotas").
 
 **Decision: accept the limits rather than restart coturn every day.** A daily restart would
 drop legitimate sessions too. What bounds the traffic instead: `max-bps` (12 Mbit/s per
-allocation and direction), `total-quota` (40 allocations; `user-quota`, 8 per username),
+allocation and direction), `total-quota` (40 allocations; `user-quota`, 3 per username),
 `denied-peer-ip` (no private targets but the machine's own address), and the 90 GB monthly
 traffic cutoff. Since deploy B the quotas come before all of these.
 
@@ -368,13 +368,13 @@ limit, which leaves the 5 GB in between to the signaling server alone.
 **Why 40 and not more: the relay has 41 ports,** 49160-49200, and each allocation takes one.
 Measured on 4.6.1 with this template, clients on UDP and TLS: 40 accepted, on 40 different ports,
 and the 41st refused (486); freed, the same again. With `total-quota=80` only 41 fit, and the rest
-get 508: the ports, not the quota, are the limit then. At the 2 allocations a browser opens, 40 are
-**20 browsers**. The streamer opens none since deploy B.
+get 508: the ports, not the quota, are the limit then. The streamer opens none since deploy B.
 
-**How many viewers fit: the 5 a room admits, in 4 full rooms.** A browser gets a new username with each
-call and is expected to open 2 allocations (one per TURN URL) on a single network; `user-quota` stops one
-username at 8. Allocations left by a browser that vanished hold their place until they expire (10
-minutes by default).
+**How many viewers fit: 13 at once on Chromium, in all.** Measured on 2026-12-31 against 4.6.1, with the
+real page: Chromium opens **3** allocations (one UDP, two TLS) and Firefox **2** (one of each), with one
+network interface or two, whether or not the video ends up on the relay's path; once a direct path is
+chosen, most of them close. A full room on the relay takes 15 of the 40, and still 15 after everybody
+reconnects. `user-quota` stops one username at 3.
 
 ## Limits
 
@@ -408,7 +408,9 @@ They go in `/etc/screensharing/signaling.env`, and a restart applies them. A val
 read keeps the server from starting, and the journal says which.
 
 What they answer: a connection too many is closed before TLS; requests and pages get 429; a room gets
-503, which the streamer shows as a full server; a viewer gets 503, and its page tries again. Messages
+503 if the server is full and 429 if it is the address that has or made too many (503 for a streamer from
+before 0.2.0, which knows no other), and the panel says which; a viewer gets 503, and its page tries again.
+A blocked address gets 403, 3 times and then 3 a minute, and otherwise no connection at all. Messages
 over the rate are not refused: that WebSocket is read more slowly.
 
 **Coming back is not coming in.** A viewer whose network went away without a word takes its own place
@@ -462,6 +464,64 @@ addresses of who came in and what each relayed; quotas over and rooms freed. Nev
 credential or anything of the calls. Each file goes 30 days after its day, by the timer above even with the
 server stopped, and all of it takes 100 MB at most (`SCREENSHARING_RECORD_MAX_MB`): a day that fills
 its part says so and stops there.
+
+## The relay's connections
+
+The quotas count bytes, and a connection that sends nothing spends none: without another limit one room
+could hold the 40 of the whole server. So the signaling server gives no more credentials when these would
+be passed:
+
+| At once | Default | Variable (`SCREENSHARING_RELAY_...`) |
+|---|---|---|
+| Relay connections of a transmission | 30 | `CONNECTIONS_PER_ROOM` |
+| Of an address that transmits, in all its rooms (IPv6: its /64) | 30 | `CONNECTIONS_PER_IP` |
+| Of a credential; the same number as coturn's `user-quota` | 3 | `CONNECTIONS_PER_VIEWER` |
+
+A credential counts as 3 from the moment it is given until it can no longer be used, 2 minutes later, and
+from then on as what coturn's log says is open with it, also after its room ended. A viewer that comes
+back with everything closed gets the credential it had while that one is good, and counts once. Over the
+limit the viewer still gets STUN and the direct path; if it needs the relay, its page stops after a few
+tries, says that there is none now, and only tries again if the person reloads it.
+
+**Why 30:** a full room takes 15. When its 5 viewers change networks at once (Wi-Fi to mobile data), what
+they had stays in coturn until it expires, up to 10 minutes, and they need 15 more. **What it costs:** one
+address can hold 30 of the 40, which leaves 3 viewers for everybody else, and two addresses can hold
+them all. With 20 and 20 one address would leave 20, but a full room could be without the relay for some
+minutes after such a change.
+
+**How an idle connection ends** (measured on 4.6.1). Closing or reloading the page ends its connections at
+once. If the browser vanishes, the TLS ones end with it and the UDP one when it expires, at most 10 minutes
+later (`max-allocate-lifetime` does not go below that). **A program written to keep one open, refreshing it
+without sending anything, holds it for as long as coturn runs:** coturn does not ask for a good
+credential again, has no order to end a session in this configuration, and does not say in its log where
+an open session is from; `relay-stop.sh` stops what is sent, not the session. It holds at most what the limits above allow.
+What the administrator can do: `admin block` the address that transmits, and `systemctl restart coturn`,
+which ends every relay (who is watching reconnects by itself).
+
+## The open mode
+
+With `SCREENSHARING_OPEN=yes` anybody makes a room, without the secret; a streamer that sends one goes on
+working, right or wrong. Off by default, and any value but `yes` and `no` keeps the server from starting.
+The journal says `OPEN` at each start. The secret is still needed for the server to start, so that turning
+it off again is one line. Every other limit is the same in both modes.
+
+`SCREENSHARING_MIN_VERSION=0.2.0` refuses older streamers with 426, which the panel shows as "update".
+Unset, all are accepted, also those that say no version. It is what the program says of itself: it
+helps people to update, and stops nobody who wants to lie.
+
+What a stranger can do with the open mode on, at worst, with the default limits:
+
+| What | What holds it | The worst case |
+|---|---|---|
+| Fill the server with rooms | 3 rooms at once and 20 an hour for an address, 30 in all | **Not protected against many addresses:** 10 hold every room, and nobody else transmits until they are blocked. An IPv6 /48 has 65536 /64s, so one connection is enough where the server has IPv6 |
+| Spend the traffic | 4 GB a room, 6 an address, 9 a day in all, 75 a month, the cutoff at 90 | **2 addresses spend the day's 9 GB**, in a few minutes with tampered programs, and there is no relay until 0:00 UTC; repeated, the month's 75 in 9 days. The bill has its ceiling, the service does not. Those on a direct path go on |
+| Hold the relay without sending | 30 connections an address | **2 addresses hold all 40**, for as long as they like (above) |
+| Use the relay for something else (a tunnel) | No TCP, no private address, no port below 1024, the quotas | A tampered page gets a credential from its own room and relays UDP to any public address, with this machine's address as the source, up to the quotas. The record has who transmitted and who came in |
+| Load the server | Limits of connections, requests, pages and messages, by address; 1000 connections in all | 34 addresses hold the 1000 connections. A flood of packets is up to the provider: nothing here holds it |
+| Transmit something illegal or abusive | Nothing sees it: the video is encrypted from end to end. `admin rooms`, `close`, `block`, and the 30-day record | It goes on until somebody complains, and there is no way to complain yet. Closing a room does not cut who already watches on a direct path with a tampered program |
+| Come back after a block | A block is by address (IPv6: /64) | A new address takes a restart of the router. The neighbours behind the same address (CGNAT) are blocked, and share its limits, too |
+| Enter, find or list other rooms | The id is random and is not listed; the host's token is another; the limits of joins | Nothing known. Who has a link can pass it on, and take the room's 5 places |
+| Take over the administrator's command, or the secrets | A local socket, that asks the kernel for root | Nothing known: the open mode adds no way there |
 
 ## The admin command
 

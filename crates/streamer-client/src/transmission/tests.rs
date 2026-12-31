@@ -372,7 +372,7 @@ async fn assert_clean(what: &str, before: usize, slot: &EncoderSlot, server: &Se
 async fn serve_until(transmission: &mut Transmission, server: &Server, more: Duration) {
     let (panel, secret) = (panel::creating(), secret());
     tokio::select! {
-        ended = transmission.serve(&server.address, &secret, &panel, "the panel") => panic!("{ended:?}"),
+        ended = transmission.serve(&server.address, Some(&secret), &panel, "the panel") => panic!("{ended:?}"),
         () = async {
             wait_until("the phase", Duration::from_secs(20), || server.reached()).await;
             tokio::time::sleep(more).await;
@@ -429,7 +429,7 @@ async fn test_a_stop_at_any_moment_leaves_nothing() {
         let mut transmission = with_frames(&slot);
         transmission.held.encoder = Some(fake_encoder(&slot, false).await.unwrap().0);
         tokio::select! {
-            ended = transmission.serve(&server.address, &secret, &panel, "the panel") => panic!("{ended:?}"),
+            ended = transmission.serve(&server.address, Some(&secret), &panel, "the panel") => panic!("{ended:?}"),
             () = tokio::time::sleep(Duration::from_millis(ms)) => {}
         }
         assert_eq!(transmission.stop().await, Vec::<String>::new(), "{ms} ms");

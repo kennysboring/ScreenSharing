@@ -460,13 +460,21 @@ if [ -e $F ]; then
   cmp $F $K
   echo "backup: $K"
 fi
-cargo build --release -p streamer-client --features screen,audio
+# Before the =: optional, the server of who has no server.conf, or none in it. It stays in the program,
+# where anybody who has it can read it, and in no file of the repository
+SCREENSHARING_BUILD_SERVER= \
+  cargo build --release -p streamer-client --features screen,audio
 ls -l $F
 echo "BLOCK U.6 OK"
 )
 ```
 
 To go back, copy the backup over `target/release/streamer-client`.
+
+To give the program an address, put it after the `=`: `SCREENSHARING_BUILD_SERVER=https://SERVER_NAME`. The
+`server = ` line of `~/.config/screensharing/server.conf` always wins, so whoever has one goes on as
+before, and anybody can point the program at another server. A `server.conf` without `secret_file` is a server
+without a password.
 
 ### U.7 PC: stream the screen with sound
 
@@ -836,3 +844,84 @@ sudo bash screensharing/deploy-b/deploy-b.sh SERVER_NAME back
 ```
 
 It ends with `DEPLOY B UNDONE`.
+
+## Deploy C: the relay's connections, the versions and the open mode
+
+Once, over deploy B. It replaces the signaling server, and in coturn's configuration the line `user-quota`,
+which goes from 8 to 3; units, scripts, firewall, quotas and the 90 and 95 GB stay. No port is opened and no
+package installed. **The open mode stays off:** a room still takes the secret, and the streamer in use goes
+on working without an update. What each part does is in the README, "The relay's connections" and "The
+open mode".
+
+**With nobody watching**: it restarts the signaling server and coturn.
+
+First U.1, on the PC.
+
+### C.1 PC: send
+
+Into a directory of its own: nothing is replaced yet.
+
+```sh
+(
+set -euo pipefail
+D=SERVER_NAME
+[[ $D == *.* ]] || { echo "ERROR: put the domain in D="; exit 1; }
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+cp target/x86_64-unknown-linux-musl/release/signaling-server deploy/scripts/deploy-c.sh "$T/"
+(cd "$T" && sha256sum -- * > SHA256SUMS)
+ssh -i ~/.ssh/screensharing admin@$D mkdir -p screensharing/deploy-c
+scp -i ~/.ssh/screensharing "$T"/* "admin@${D}:screensharing/deploy-c/"
+ssh -i ~/.ssh/screensharing admin@$D 'cd screensharing/deploy-c && sha256sum -c SHA256SUMS'
+echo "BLOCK C.1 OK"
+)
+```
+
+### C.2 Server: install, check, and back by itself if something fails
+
+`ssh -i ~/.ssh/screensharing admin@SERVER_NAME`, then one command, which takes about half a minute:
+
+```sh
+sudo bash screensharing/deploy-c/deploy-c.sh SERVER_NAME
+```
+
+It ends with `DEPLOY C OK`. If something it needs is not there, it says what, with `nothing changed`: it
+only asks for what the two services use. At the first check that fails after that, or if the connection
+drops, it puts back what was there, kept in `/usr/local/lib/screensharing/before-c`, and ends with an
+`ERROR` that says why; if the connection dropped, `sudo journalctl -t deploy-c` says how it ended (nothing
+there: it had not begun to change, or it finished). Run again after it worked, it changes nothing.
+
+### C.3 Check
+
+On the PC, U.4, unchanged. Then stream with the program in use now (U.7), to a page of your own with `#relay`
+at the end of the link, and on the server:
+
+```sh
+sudo signaling-server admin usage
+```
+
+`connections` says 3 open with Chrome (2 with Firefox) after a few seconds, and 0 some seconds after the page
+is closed. Then close the room with the new program (U.6): the panel must say that the administrator ended
+the transmission, and not try again.
+
+```sh
+sudo signaling-server admin rooms          # its number
+sudo signaling-server admin close NUMBER
+```
+
+### C.4 Server: the new settings
+
+Nothing to do now. They are in `/etc/screensharing/signaling.env`, take a `sudo systemctl restart
+signaling-server`, and are off without a line there: `SCREENSHARING_OPEN` and `SCREENSHARING_MIN_VERSION`.
+Set the second only when everybody has the new program: it refuses all the ones from before 0.2.0.
+
+### C.5 Server: back to before deploy C
+
+Only if needed, with nobody watching. The count of the relay, the record and the blocks are kept. The version
+before knows no open mode: with it a room always takes the secret, whatever `signaling.env` says.
+
+```sh
+sudo bash screensharing/deploy-c/deploy-c.sh SERVER_NAME back
+```
+
+It ends with `DEPLOY C UNDONE`. The new program works with that version too.

@@ -18,11 +18,15 @@ use axum::{
     response,
 };
 use common::{
-    CLOSE_ROOM_EXPIRED, CLOSE_SERVER_SHUTTING_DOWN, HostToServer, ServerToHost, ServerToViewer,
-    SignalMessage,
+    CLOSE_BLOCKED, CLOSE_ENDED, CLOSE_ROOM_EXPIRED, CLOSE_SERVER_SHUTTING_DOWN, HostToServer,
+    ServerToHost, ServerToViewer, SignalMessage,
 };
 use futures_util::{SinkExt, StreamExt};
-use std::{net::SocketAddr, sync::Arc, time::Instant};
+use std::{
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+    time::Instant,
+};
 use tokio::sync::mpsc::{Receiver, error::TrySendError};
 use uuid::Uuid;
 
@@ -70,7 +74,16 @@ pub async fn ws_host(
         .max_message_size(MAX_MESSAGE_SIZE)
         .on_upgrade(move |socket| {
             web_socket_upgrade_host(
-                socket, receiver, id, state, room_id, stopping, keepalive, guard, relay,
+                socket,
+                from.ip(),
+                receiver,
+                id,
+                state,
+                room_id,
+                stopping,
+                keepalive,
+                guard,
+                relay,
             )
         }))
 }
@@ -78,6 +91,7 @@ pub async fn ws_host(
 #[allow(clippy::too_many_arguments)] // all it lives with
 async fn web_socket_upgrade_host(
     socket: WebSocket,
+    ip: IpAddr,
     mut receiver: Receiver<ServerToHost>,
     id_host: Uuid,
     state: SharedState,
@@ -112,7 +126,9 @@ async fn web_socket_upgrade_host(
                     None => {
                         // The room is gone, or another WebSocket is its host's
                         if guard.has_ended(&room_id) {
-                            say_ended(&mut sink, &mut stream).await;
+                            let blocked = guard.is_blocked(ip);
+                            let why = if blocked { CLOSE_BLOCKED } else { CLOSE_ENDED };
+                            say_ended(&mut sink, &mut stream, why).await;
                         }
                         break;
                     }
@@ -209,7 +225,9 @@ fn handle_host_message(
 
         // With each offer, TURN servers of its own: the page makes a new connection for it
         if let SignalMessage::Offer { .. } = &signal_message
-            && let Some(Given { servers, over }) = relay.give(&room.relay, viewer.ip)
+            && let Some(Given { servers, over }) = relay.give(&room.relay, (to, viewer.ip), |id| {
+                room.viewers.contains_key(&id)
+            })
         {
             let _ = viewer.sender.try_send(ServerToViewer::IceServers {
                 servers,

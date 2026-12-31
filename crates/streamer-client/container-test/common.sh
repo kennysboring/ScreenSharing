@@ -17,9 +17,11 @@ check() { # WHAT GOT EXPECTED
     if [ "$2" = "$3" ]; then echo "  ok   $1"; else echo "  FAIL $1: got '$2', not '$3'"; failures=$((failures + 1)); fi
 }
 as() { runuser -u "$1" -- "${@:2}"; }
-# Runs in the background, its output in /tmp/NAME.txt; its PID in $streamer
+# With NO_SECRET=1, without the room secret. Runs in the background, its output in /tmp/NAME.txt; its PID in $streamer
 start() { # WHO NAME [OPTION...]
-    as "$1" env HOME="/home/$1" SCREENSHARING_ROOM_SECRET_FILE="/home/$1/secret" \
+    local secret=(SCREENSHARING_ROOM_SECRET_FILE="/home/$1/secret")
+    [ -z "${NO_SECRET:-}" ] || secret=(-u SCREENSHARING_ROOM_SECRET_FILE)
+    as "$1" env "${secret[@]}" HOME="/home/$1" \
         sh -c 'echo $$ >"/tmp/$0.pid"; exec ./streamer-client 127.0.0.1:${PORT:-3000} "$@"' "$2" "${@:3}" >"/tmp/$2.txt" 2>&1 &
     for _ in $(seq 50); do [ -s "/tmp/$2.pid" ] && break; sleep 0.02; done
     streamer=$(cat "/tmp/$2.pid"); rm "/tmp/$2.pid"

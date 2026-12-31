@@ -80,18 +80,20 @@ impl Remote {
 /// Where the server is, and what makes it take us.
 pub enum Access {
     /// From the command line and the environment
-    Given(ServerAddr, Secret),
+    Given(ServerAddr, Option<Secret>),
     /// From the person's files, as they are at each start. What the log must not have goes to it
     Settings(Settings, Known),
 }
 
 impl Access {
-    fn find(&self) -> Result<(ServerAddr, Secret), Trouble> {
+    fn find(&self) -> Result<(ServerAddr, Option<Secret>), Trouble> {
         match self {
             Self::Given(server, secret) => Ok((server.clone(), secret.clone())),
             Self::Settings(settings, known) => {
                 let (server, secret) = settings.find()?;
-                known.add(secret.expose());
+                if let Some(secret) = &secret {
+                    known.add(secret.expose());
+                }
                 known.add(server.host());
                 Ok((server, secret))
             }
@@ -218,7 +220,7 @@ impl Desk {
                         if let Some(alone) = &self.alone {
                             (alone.keep)(choice);
                         }
-                        let transmitted = self.transmit(choice, &server, &secret, signals);
+                        let transmitted = self.transmit(choice, &server, secret.as_ref(), signals);
                         if let Some(closed) = transmitted.await {
                             return closed;
                         }
@@ -309,7 +311,7 @@ impl Desk {
         &mut self,
         choice: Choice,
         server: &ServerAddr,
-        room_secret: &Secret,
+        room_secret: Option<&Secret>,
         signals: &mut mpsc::Receiver<&'static str>,
     ) -> Option<Closed> {
         println!(
@@ -402,7 +404,7 @@ impl Desk {
         let phase = match ended {
             Some(trouble) => Phase::Ended {
                 kind: trouble.kind,
-                detail: trouble.for_panel(Some(room_secret)),
+                detail: trouble.for_panel(room_secret),
             },
             None => Phase::Idle {
                 room_left: problems.iter().any(|p| p == ROOM_NOT_CLOSED),

@@ -10,15 +10,21 @@
 //! When a quota is over, the pages that use the relay are told, and end; the host's program then stops
 //! sending to them. For who does not obey, the ports still in use go into a file that the firewall
 //! reads every 15 s (relay-stop.sh): coturn ends a session whose packets are refused.
+//!
+//! One that sends nothing uses no quota, and yet takes one of the few there are: so how many each
+//! transmission and each address have open is limited too, before a credential is given. A credential
+//! opens up to `user-quota` of them for as long as it is valid, and counts as all of those until then.
+//! Nothing here ends one that is open and silent: its page does, or coturn 10 minutes after the page
+//! is gone. A client made for it can keep it for as long as coturn runs, and it goes on counting.
 
 use crate::{
     guard::{Place, unix_now, write_whole},
     record::{Record, date, day_of},
     relay_meter::Usage,
     rooms::SharedState,
-    turn::TurnConfig,
+    turn::{CREDENTIAL_TTL_SECS, TurnConfig},
 };
-use common::{IceServer, ServerToViewer};
+use common::{IceServer, ServerToViewer, ViewerId};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -42,6 +48,10 @@ const END_SECS: u64 = 60;
 const KEEP_SECS: u64 = 5;
 /// The firewall forgets the ports a minute after the last time it was told.
 const STOPS_SECS: u64 = 20;
+/// How late a new session may be seen here: the meter writes once a second, and is read as often.
+const LATE_SECS: u64 = 5;
+/// A credential is given again only with this much left: a page gives up a call after 20 s.
+const AGAIN_SECS: u64 = 30;
 /// The least that is worth a line of the record: more than an allocation that was never used.
 const WORTH_TELLING: u64 = 20_000;
 
@@ -53,6 +63,14 @@ pub struct Quotas {
     pub day: u64,
     /// From this much sent in the month by the whole machine, no new relay
     pub month: u64,
+    /// Open at once, by transmission and by address of who transmits. Twice what a full room of
+    /// Chromium takes (5 viewers, 3 each), as when all of them come back by another network and
+    /// what they had is still open
+    pub room_connections: usize,
+    pub address_connections: usize,
+    /// What one credential may open: coturn's `user-quota`. Measured: 3 by Chromium (one over UDP
+    /// and two over TLS), 2 by Firefox
+    pub viewer_connections: usize,
 }
 
 impl Default for Quotas {
@@ -62,6 +80,9 @@ impl Default for Quotas {
             address_day: 6 * GB,
             day: 9 * GB,
             month: 75 * GB,
+            room_connections: 30,
+            address_connections: 30,
+            viewer_connections: 3,
         }
     }
 }
@@ -155,6 +176,26 @@ impl Ledger {
     }
 }
 
+/// A credential that was given.
+struct Credential {
+    key: String,
+    viewer: IpAddr,
+    /// The last one of the room that it was given to
+    to: ViewerId,
+    /// Unix seconds: when it was made, and last given
+    made: u64,
+    given: u64,
+}
+
+/// What a credential has open, as coturn says.
+#[derive(Clone)]
+struct Open {
+    key: String,
+    /// Until when it opens more, in unix seconds
+    until: u64,
+    connections: usize,
+}
+
 #[derive(Default)]
 struct Inner {
     ledger: Ledger,
@@ -167,8 +208,12 @@ struct Inner {
     machine: Option<u64>,
     /// Until when the transmissions of before a restart are waited for
     waits: u64,
-    /// Whose credential it was, by its random part, until its session is seen
-    viewers: HashMap<String, (IpAddr, u64)>,
+    /// By the random part of their usernames, for [`RETURN_SECS`]
+    credentials: HashMap<String, Credential>,
+    /// The same, for the sessions that are open
+    open: HashMap<String, Open>,
+    /// The transmissions refused for want of connections, told once in the record
+    full: HashSet<String>,
     /// The transmissions of rooms made since the server started
     mine: HashSet<String>,
     /// Those whose pages were told that it is over
@@ -276,33 +321,134 @@ impl Relay {
         key
     }
 
-    /// For a viewer that is about to be called. None without TURN.
-    pub fn give(&self, key: &str, viewer: IpAddr) -> Option<Given> {
-        self.give_at(key, viewer, unix_now())
+    /// For a viewer that is about to be called. `is_there`: whether the room has another. None
+    /// without TURN.
+    pub fn give(
+        &self,
+        key: &str,
+        (to, viewer): (ViewerId, IpAddr),
+        is_there: impl Fn(ViewerId) -> bool,
+    ) -> Option<Given> {
+        self.give_at(key, (to, viewer), is_there, unix_now())
     }
 
-    fn give_at(&self, key: &str, viewer: IpAddr, now: u64) -> Option<Given> {
+    fn give_at(
+        &self,
+        key: &str,
+        (to, viewer): (ViewerId, IpAddr),
+        is_there: impl Fn(ViewerId) -> bool,
+        now: u64,
+    ) -> Option<Given> {
         let turn = self.turn.as_ref()?;
+        let viewer = viewer.to_canonical();
         let mut inner = self.inner();
+        let inner = &mut *inner;
+        let none = || {
+            Some(Given {
+                servers: turn.stun_only(),
+                over: true,
+            })
+        };
         if self.files.usage.is_some() {
             let ledger = &inner.ledger;
             let free = ledger.transmissions.get(key).is_some_and(|t| t.exempt);
             let counted = now <= inner.beat + STALE_SECS;
-            let none_new = !free && self.month_sent(&inner) >= self.quotas.month;
+            let none_new = !free && self.month_sent(inner) >= self.quotas.month;
             if !counted || none_new || ledger.over(key, &self.quotas).is_some() {
-                return Some(Given {
-                    servers: turn.stun_only(),
-                    over: true,
-                });
+                return none();
             }
         }
-        let random = random();
-        let servers = turn.ice_servers(now, &format!("{key}.{random}"));
-        inner.viewers.insert(random, (viewer.to_canonical(), now));
+        // One that comes back, with all it had closed, goes on with the credential it had
+        let its = |c: &Credential| {
+            c.key == key
+                && c.viewer == viewer
+                && (c.to == to || !is_there(c.to))
+                && c.given + LATE_SECS < now
+                && now + AGAIN_SECS <= c.made + CREDENTIAL_TTL_SECS
+        };
+        let had: Vec<String> = inner
+            .credentials
+            .iter()
+            .filter(|(_, c)| its(c))
+            .map(|(random, _)| random.clone())
+            .collect();
+        let closed = |inner: &Inner| {
+            had.iter()
+                .find(|random| !inner.open.contains_key(*random))
+                .cloned()
+        };
+        let mut again = closed(inner);
+        if again.is_none() && !had.is_empty() {
+            // It closed them just now: the last look may be from before
+            if let Some(usage) = self.read(now).usage {
+                see_open(inner, &usage, now);
+            }
+            again = closed(inner);
+        }
+        let again = again.and_then(|random| Some((inner.credentials.get_mut(&random)?, random)));
+        let (random, made) = if let Some((credential, random)) = again {
+            (credential.to, credential.given) = (to, now);
+            (random, credential.made)
+        } else {
+            if self.files.usage.is_some() && !self.has_connections(inner, key, now) {
+                if inner.full.insert(key.to_owned()) {
+                    let number = inner.ledger.transmissions.get(key).map_or(0, |t| t.number);
+                    let text = format!("room={number} relay refused: too many connections");
+                    self.record.write(&text, false);
+                }
+                return none();
+            }
+            inner.full.remove(key);
+            let credential = Credential {
+                key: key.to_owned(),
+                viewer,
+                to,
+                made: now,
+                given: now,
+            };
+            let random = random();
+            inner.credentials.insert(random.clone(), credential);
+            (random, now)
+        };
         Some(Given {
-            servers,
+            servers: turn.ice_servers(made, &format!("{key}.{random}")),
             over: false,
         })
+    }
+
+    /// Whether another credential fits in what the transmission and its address may have open. A
+    /// transmission free of the quotas is not free of this: what it takes, the others go without.
+    fn has_connections(&self, inner: &Inner, key: &str, now: u64) -> bool {
+        let (one, quotas) = (inner.ledger.transmissions.get(key), &self.quotas);
+        let place = |key: &str| Some(&inner.ledger.transmissions.get(key)?.place);
+        let more = quotas.viewer_connections;
+        let room = self.connections(inner, |of| of == key, now);
+        let address = self.connections(
+            inner,
+            |of| of == key || place(of) == one.map(|t| &t.place),
+            now,
+        );
+        room + more <= quotas.room_connections && address + more <= quotas.address_connections
+    }
+
+    /// How many connections the transmissions `of` have open, or can open with what they were given.
+    fn connections(&self, inner: &Inner, of: impl Fn(&str) -> bool, now: u64) -> usize {
+        let each = self.quotas.viewer_connections;
+        let open = inner.open.values().filter(|open| of(&open.key));
+        let open = open.map(|open| {
+            let may_open = open.until + LATE_SECS >= now;
+            if may_open {
+                open.connections.max(each)
+            } else {
+                open.connections
+            }
+        });
+        let unused = inner.credentials.iter().filter(|(random, c)| {
+            c.made + CREDENTIAL_TTL_SECS + LATE_SECS >= now
+                && of(&c.key)
+                && !inner.open.contains_key(*random)
+        });
+        open.sum::<usize>() + unused.count() * each
     }
 
     /// No quota for it until it ends.
@@ -374,9 +520,25 @@ impl Relay {
         if now > inner.beat + STALE_SECS {
             text.push_str("\nWARNING: coturn is stopped, or not counted: nobody gets a relay");
         }
+        let of_ended = |open: &&Open| {
+            let one = ledger.transmissions.get(&open.key);
+            one.is_none_or(|t| t.ended.is_some())
+        };
+        let count = |open: &mut dyn Iterator<Item = &Open>| -> usize {
+            open.map(|open| open.connections).sum()
+        };
+        let _ = write!(
+            text,
+            "\nconnections: {} open now, {} of them of rooms that ended",
+            count(&mut inner.open.values()),
+            count(&mut inner.open.values().filter(of_ended))
+        );
         let open = ledger.transmissions.iter();
         let mut open: Vec<_> = open
-            .filter(|(_, t)| t.ended.is_none() && t.bytes > 0)
+            .filter(|(key, t)| {
+                let connected = || inner.open.values().any(|open| open.key == **key);
+                t.ended.is_none() && t.bytes > 0 || connected()
+            })
             .collect();
         open.sort_by_key(|(_, t)| std::cmp::Reverse(t.bytes));
         for (key, t) in open {
@@ -387,10 +549,12 @@ impl Relay {
             };
             let _ = write!(
                 text,
-                "\nroom {:<8} {} of {} GB{over}",
+                "\nroom {:<8} {} of {} GB, {} connections{}{over}",
                 t.number,
                 gb(t.bytes),
-                gb(quotas.transmission)
+                gb(quotas.transmission),
+                count(&mut inner.open.values().filter(|open| open.key == *key)),
+                if t.ended.is_some() { ", ended" } else { "" }
             );
         }
         let mut places: Vec<_> = ledger.places.iter().collect();
@@ -455,6 +619,7 @@ impl Relay {
         let none_new = self.month_sent(inner) >= self.quotas.month;
         let mut open = Vec::new();
         if let Some(usage) = &news.usage {
+            see_open(inner, usage, now);
             inner
                 .ledger
                 .counted
@@ -470,10 +635,9 @@ impl Relay {
                 let before = inner.ledger.counted.remove(name).unwrap_or_default();
                 let mut counted = BTreeMap::new();
                 for (id, session) in &usage.sessions {
-                    let user = session.user.split_once(':').map_or("", |(_, id)| id);
-                    let (key, random) = user.split_once('.').unwrap_or((user, ""));
+                    let (_, key, random) = parts(&session.user);
                     let mut one = before.get(id).cloned().unwrap_or_else(|| Counted {
-                        viewer: inner.viewers.get(random).map(|(ip, _)| *ip),
+                        viewer: inner.credentials.get(random).map(|c| c.viewer),
                         refused: none_new
                             && !(inner.ledger.transmissions.get(key)).is_some_and(|t| t.exempt),
                         ..Counted::default()
@@ -493,7 +657,8 @@ impl Relay {
                 inner.ledger.counted.insert(name.clone(), counted);
             }
         }
-        inner.viewers.retain(|_, (_, at)| *at + RETURN_SECS > now);
+        inner.credentials.retain(|_, c| c.made + RETURN_SECS > now);
+        self.forget(inner, now);
         inner.stops = open
             .into_iter()
             .filter(|(_, whose)| match whose {
@@ -548,15 +713,24 @@ impl Relay {
                 self.record.write(&text, false);
             }
         }
+    }
+
+    /// The transmissions that ended a day ago, once what is open is known: one that left connections
+    /// open goes on, for its address to answer for them.
+    fn forget(&self, inner: &mut Inner, now: u64) {
         let ledger = &mut inner.ledger;
+        let has_open = |key: &str| inner.open.values().any(|open| open.key == key);
         ledger
             .transmissions
-            .retain(|_, t| t.ended.is_none_or(|at| at + 86_400 > now));
+            .retain(|key, t| t.ended.is_none_or(|at| at + 86_400 > now) || has_open(key));
         inner
             .mine
             .retain(|key| ledger.transmissions.contains_key(key));
         inner
             .told
+            .retain(|key| ledger.transmissions.contains_key(key));
+        inner
+            .full
             .retain(|key| ledger.transmissions.contains_key(key));
     }
 
@@ -666,6 +840,34 @@ struct News {
     usage: Option<BTreeMap<String, Option<Usage>>>,
 }
 
+/// Until when a username is good, and the two parts of its id: the transmission's key and its own.
+fn parts(user: &str) -> (u64, &str, &str) {
+    let (until, id) = user.split_once(':').unwrap_or_default();
+    let (key, random) = id.split_once('.').unwrap_or((id, ""));
+    (until.parse().unwrap_or(0), key, random)
+}
+
+/// Which sessions are open, in the coturn that is running.
+fn see_open(inner: &mut Inner, usage: &BTreeMap<String, Option<Usage>>, now: u64) {
+    inner.open.clear();
+    let running = usage
+        .values()
+        .flatten()
+        .filter(|usage| now <= usage.beat + STALE_SECS);
+    for session in running.flat_map(|usage| usage.sessions.values()) {
+        if session.port.is_none() {
+            continue;
+        }
+        let (until, key, random) = parts(&session.user);
+        let of = inner.open.entry(random.to_owned()).or_insert_with(|| Open {
+            key: key.to_owned(),
+            until,
+            connections: 0,
+        });
+        of.connections += 1;
+    }
+}
+
 fn add(ledger: &mut Ledger, key: &str, bytes: u64) {
     if bytes == 0 {
         return;
@@ -755,6 +957,8 @@ mod tests {
         live: Vec<Live>,
         now: u64,
         next: u32,
+        /// The viewers that are there, for [`Bench::page`]
+        pages: HashSet<u32>,
     }
 
     impl Drop for Bench {
@@ -795,6 +999,7 @@ mod tests {
                 live: Vec::new(),
                 now: NOON,
                 next: 0,
+                pages: HashSet::new(),
             };
             bench.tick();
             bench
@@ -807,9 +1012,14 @@ mod tests {
             self.look()
         }
 
-        fn look(&mut self) -> Vec<String> {
+        /// The meter writes what it knows.
+        fn meter(&self) {
             let file = self.dir.join(format!("usage/{}.json", self.coturn));
             std::fs::write(file, serde_json::to_string(&self.usage).unwrap()).unwrap();
+        }
+
+        fn look(&mut self) -> Vec<String> {
+            self.meter();
             let over = self
                 .relay
                 .count(&self.live, &self.relay.read(self.now), self.now);
@@ -832,13 +1042,21 @@ mod tests {
             self.live.retain(|live| live.key != key);
         }
 
+        /// To the viewer `to` of a room where everybody stays.
+        fn give(&self, key: &str, to: u32) -> Given {
+            let given = self
+                .relay
+                .give_at(key, (ViewerId(to), VIEWER), |_| true, self.now);
+            given.unwrap()
+        }
+
         fn may(&self, key: &str) -> bool {
-            !self.relay.give_at(key, VIEWER, self.now).unwrap().over
+            !self.give(key, 0).over
         }
 
         /// A session with a new credential, or None if there is none to be had.
         fn session(&mut self, key: &str) -> Option<String> {
-            let given = self.relay.give_at(key, VIEWER, self.now).unwrap();
+            let given = self.give(key, self.usage.sessions.len() as u32);
             let user = given.servers.first()?.username.clone()?;
             let id = format!("{:018}", self.usage.sessions.len() + 1);
             let session = Session {
@@ -1147,7 +1365,7 @@ mod tests {
     fn test_the_record_has_addresses_and_bytes_and_no_key_nor_credential() {
         let mut b = Bench::new();
         let key = b.room(HOME);
-        let given = b.relay.give_at(&key, VIEWER, b.now).unwrap();
+        let given = b.give(&key, 0);
         let id = b.session(&key).unwrap();
         b.tick();
         b.sends(&id, 4 * GB);
@@ -1175,12 +1393,198 @@ mod tests {
 
     #[test]
     fn test_without_quotas_or_turn() {
-        assert_eq!(Relay::none().give("x", HOME), None);
+        assert_eq!(Relay::none().give("x", (ViewerId(0), HOME), |_| true), None);
         let b = Bench::new();
         let mut relay = relay_in(&b.dir, b.now);
         relay.files.usage = None;
         let key = relay.made(1, HOME);
-        assert!(!relay.give(&key, VIEWER).unwrap().over);
+        assert!(
+            !relay
+                .give(&key, (ViewerId(0), VIEWER), |_| true)
+                .unwrap()
+                .over
+        );
         assert!(relay.summary().contains("not counted"));
+    }
+
+    impl Bench {
+        /// What a page does with its credential: 3 connections, silent until it sends.
+        fn page(&mut self, key: &str, to: u32) -> Option<Page> {
+            let given = self.relay.give_at(
+                key,
+                (ViewerId(to), VIEWER),
+                |id| self.pages.contains(&id.0),
+                self.now,
+            );
+            let given = given.unwrap();
+            if given.over {
+                return None;
+            }
+            self.pages.insert(to);
+            let user = given.servers[0].username.clone().unwrap();
+            let ids = (0..3).map(|_| {
+                let id = format!("{:018}", self.usage.sessions.len() + 1);
+                let session = Session {
+                    user: user.clone(),
+                    port: Some(49_160),
+                    ..Session::default()
+                };
+                self.usage.sessions.insert(id.clone(), session);
+                id
+            });
+            let ids = ids.collect();
+            Some(Page { user, ids })
+        }
+
+        fn all_end(&mut self, page: &Page) {
+            for id in &page.ids {
+                self.ends(id);
+            }
+        }
+
+        fn pass(&mut self, seconds: u64) {
+            self.now += seconds - 1;
+            self.tick();
+        }
+
+        fn taken(&self, key: &str) -> usize {
+            let inner = self.relay.inner();
+            self.relay.connections(&inner, |of| of == key, self.now)
+        }
+    }
+
+    struct Page {
+        user: String,
+        ids: Vec<String>,
+    }
+
+    /// 5 viewers on the relay change networks at once: what each had stays open for 10 minutes.
+    #[test]
+    fn test_a_full_room_comes_back_with_all_it_had_still_open() {
+        let mut b = Bench::new();
+        let room = b.room(HOME);
+        let first: Vec<Page> = (0..5).map(|n| b.page(&room, n).unwrap()).collect();
+        assert_eq!(b.taken(&room), 15, "before coturn says anything");
+        b.pass(300);
+        assert_eq!(b.taken(&room), 15);
+        b.pages.clear();
+        for n in 5..10 {
+            assert!(b.page(&room, n).is_some(), "{n}");
+        }
+        assert_eq!(b.taken(&room), 30);
+        // Whatever is open by then, no more; and once in the record
+        assert!(b.page(&room, 10).is_none() && b.page(&room, 11).is_none());
+        b.pass(300);
+        assert!(b.page(&room, 10).is_none());
+        let refused = "relay refused: too many connections";
+        assert_eq!(b.record().matches(refused).count(), 1);
+        // Another room from elsewhere has its own
+        let other = b.room(AWAY);
+        assert!(b.page(&other, 0).is_some());
+        for page in &first {
+            b.all_end(page);
+        }
+        b.tick();
+        assert_eq!(b.taken(&room), 15);
+        assert!(b.page(&room, 10).is_some());
+    }
+
+    /// Their Wi-Fi goes and comes back, again and again, with time to close what they had.
+    #[test]
+    fn test_who_comes_back_goes_on_with_the_credential_it_had() {
+        let mut b = Bench::new();
+        let room = b.room(HOME);
+        let mut pages: Vec<Page> = (0..5).map(|n| b.page(&room, n).unwrap()).collect();
+        let mut to = 5;
+        for time in 0..40 {
+            b.pass(8);
+            for page in &pages {
+                b.all_end(page);
+            }
+            b.pages.clear();
+            // The meter knows by the time that they are back
+            b.meter();
+            let back = (0..5).map(|n| b.page(&room, to + n));
+            let back: Option<Vec<Page>> = back.collect();
+            let back = back.unwrap_or_else(|| panic!("time {time}: {}", b.taken(&room)));
+            if time == 0 {
+                assert!(
+                    back.iter()
+                        .all(|new| pages.iter().any(|p| p.user == new.user))
+                );
+            }
+            assert!(b.taken(&room) <= 30);
+            pages = back;
+            to += 5;
+        }
+        // Never the one of somebody who is there, nor one that is almost over
+        let there = b.room(AWAY);
+        let one = b.page(&there, 0).unwrap();
+        b.all_end(&one);
+        b.pass(10);
+        let user = b.page(&there, 1).unwrap().user;
+        assert_ne!(user, one.user);
+        b.pages.clear();
+        b.pass(100);
+        assert_ne!(b.page(&there, 2).unwrap().user, one.user);
+    }
+
+    #[test]
+    fn test_a_credential_counts_until_it_opens_no_more() {
+        let mut b = Bench::new();
+        let room = b.room(HOME);
+        for n in 0..10 {
+            assert!(!b.give(&room, n).over, "{n}");
+        }
+        assert!(b.give(&room, 10).over);
+        b.pass(100);
+        assert!(b.give(&room, 10).over, "still good to open some");
+        // One that opened a single connection may open the others until then
+        let only = b.usage.sessions.len();
+        assert_eq!(only, 0);
+        b.pass(30);
+        assert_eq!(b.taken(&room), 0);
+        let one = b.session(&room).unwrap();
+        b.tick();
+        assert_eq!(b.taken(&room), 3);
+        b.pass(130);
+        assert_eq!(b.taken(&room), 1);
+        b.ends(&one);
+        b.tick();
+        assert_eq!(b.taken(&room), 0);
+    }
+
+    /// Rooms made one after the other, each left with its connections open and silent.
+    #[test]
+    fn test_an_address_answers_for_the_rooms_it_left() {
+        let mut b = Bench::new();
+        for n in 0..4 {
+            let room = b.room(HOME);
+            let given = (0..5).filter(|n| b.page(&room, *n).is_some()).count();
+            assert_eq!(given, if n < 2 { 5 } else { 0 }, "room {n}");
+            b.pages.clear();
+            b.close(&room);
+            b.pass(200);
+        }
+        // Two days later, as long as they are open; and after a restart of this server
+        for _ in 0..20 {
+            b.pass(DAY / 10);
+        }
+        b.restart();
+        b.tick();
+        let room = b.room(HOME);
+        assert!(b.page(&room, 0).is_none());
+        // Not even free of the quotas
+        b.relay.exempt(&room).unwrap();
+        assert!(b.page(&room, 0).is_none());
+        let other = b.room(AWAY);
+        assert!(b.page(&other, 0).is_some());
+        let summary = b.relay.summary();
+        let says = "connections: 30 open now, 30 of them of rooms that ended";
+        assert!(summary.contains(says), "{summary}");
+        // coturn started again: none of those is left
+        b.usage = Usage::default();
+        b.tick();
+        assert!(b.page(&room, 0).is_some());
     }
 }

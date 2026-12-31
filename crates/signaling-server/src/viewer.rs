@@ -264,7 +264,7 @@ async fn web_socket_upgrade_viewer(
                     None => {
                         // The room is gone, this one was put out, or it is back on another WebSocket
                         if guard.has_ended(&room_id) || guard.is_blocked(ip) {
-                            say_ended(&mut sink, &mut stream).await;
+                            say_ended(&mut sink, &mut stream, CLOSE_ENDED).await;
                         }
                         break;
                     }

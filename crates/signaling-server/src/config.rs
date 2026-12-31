@@ -4,6 +4,8 @@
 //! | Variable | Meaning | Default |
 //! |---|---|---|
 //! | `SCREENSHARING_ROOM_SECRET` / `_FILE` | secret for POST /rooms (value, or a 0600 file) | required |
+//! | `SCREENSHARING_OPEN` | `yes`: anybody makes a room, without the secret | no |
+//! | `SCREENSHARING_MIN_VERSION` | the oldest program that makes one, like `0.2.0` | none (all) |
 //! | `SCREENSHARING_TURN_SECRET` / `_FILE` | TURN REST secret, shared with coturn | none (STUN only) |
 //! | `SCREENSHARING_TURN_URLS` | comma-separated `turn:` / `turns:` URLs | none |
 //! | `SCREENSHARING_TLS_CERT`, `SCREENSHARING_TLS_KEY` | PEM certificate chain and key | none (plain HTTP) |
@@ -30,6 +32,15 @@
 //! | `SCREENSHARING_RELAY_GB_PER_DAY` | all, in a day (UTC) | 9 |
 //! | `SCREENSHARING_RELAY_GB_PER_MONTH` | what the machine sent in the month, for new relay | 75 |
 //!
+//! And how many connections it has open at once, in 1..=[`MOST`]. Those that a credential may still
+//! open count as open:
+//!
+//! | Variable | Limits | Default |
+//! |---|---|---|
+//! | `SCREENSHARING_RELAY_CONNECTIONS_PER_ROOM` | a transmission | 30 |
+//! | `SCREENSHARING_RELAY_CONNECTIONS_PER_IP` | the address of who transmits | 30 |
+//! | `SCREENSHARING_RELAY_CONNECTIONS_PER_VIEWER` | a credential: coturn's `user-quota` | 3 |
+//!
 //! The limits, all by client address (an IPv6 one counts by its /64) unless said otherwise. The
 //! first ones are how many at once, in 1..=[`MOST`]; the others `BURST:COUNT/PERIOD`, so many at once
 //! and then so many in each second (`s`), minute (`m`) or hour (`h`):
@@ -54,6 +65,7 @@
 
 use crate::{
     admin::ADMIN_SOCKET_ENV,
+    api::Entry,
     guard::{Limits, Rate},
     limits::{DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP},
     record,
@@ -62,8 +74,9 @@ use crate::{
     tls::{ACME_WEBROOT_ENV, TLS_CERT_ENV, TLS_KEY_ENV, TlsPaths, tls_paths},
     turn::{TURN_SECRET_ENV, TURN_SECRET_FILE_ENV, TURN_URLS_ENV, TurnConfig},
 };
-use common::secret::{
-    self, CREDENTIALS_DIRECTORY_ENV, ROOM_SECRET_ENV, ROOM_SECRET_FILE_ENV, Secret,
+use common::{
+    Version,
+    secret::{self, CREDENTIALS_DIRECTORY_ENV, ROOM_SECRET_ENV, ROOM_SECRET_FILE_ENV},
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -79,6 +92,8 @@ pub const MAX_CONNECTIONS_PER_IP_ENV: &str = "SCREENSHARING_MAX_CONNECTIONS_PER_
 pub const MAX_CONNECTIONS_ENV: &str = "SCREENSHARING_MAX_CONNECTIONS";
 pub const BLOCKS_FILE_ENV: &str = "SCREENSHARING_BLOCKS_FILE";
 pub const RELAY_USAGE_ENV: &str = "SCREENSHARING_RELAY_USAGE_DIR";
+const OPEN_ENV: &str = "SCREENSHARING_OPEN";
+const MIN_VERSION_ENV: &str = "SCREENSHARING_MIN_VERSION";
 const DEFAULT_HTTP_ADDR: &str = "0.0.0.0:3000";
 const DEFAULT_HTTPS_ADDR: &str = "0.0.0.0:443";
 const DEFAULT_ACME_ADDR: &str = "0.0.0.0:80";
@@ -88,7 +103,7 @@ const MOST: usize = 1000;
 
 #[derive(Debug)]
 pub struct Config {
-    pub room_secret: Secret,
+    pub entry: Entry,
     pub turn: Option<TurnConfig>,
     pub tls: Option<TlsPaths>,
     pub acme_webroot: Option<PathBuf>,
@@ -117,11 +132,30 @@ impl Config {
     pub fn load(var: impl Fn(&str) -> Option<OsString>) -> Result<Self, String> {
         let get = |name: &str| var(name);
         let credentials = get(CREDENTIALS_DIRECTORY_ENV);
-        let room_secret = secret::load(
+        let secret = secret::load(
             get(ROOM_SECRET_ENV).as_deref(),
             get(ROOM_SECRET_FILE_ENV).as_deref(),
             credentials.as_deref(),
         )?;
+        let entry = Entry {
+            secret,
+            // Nothing but the word: a mistake must not open it
+            open: match get(OPEN_ENV) {
+                None => false,
+                Some(value) if value == "no" => false,
+                Some(value) if value == "yes" => true,
+                Some(_) => return Err(format!("{OPEN_ENV} must be yes or no")),
+            },
+            min_version: match get(MIN_VERSION_ENV) {
+                None => None,
+                Some(value) => Some(
+                    value
+                        .to_str()
+                        .and_then(Version::parse)
+                        .ok_or_else(|| format!("{MIN_VERSION_ENV} must be like 0.2.0"))?,
+                ),
+            },
+        };
         let turn = TurnConfig::load(
             get(TURN_SECRET_ENV).as_deref(),
             get(TURN_SECRET_FILE_ENV).as_deref(),
@@ -183,7 +217,26 @@ impl Config {
             address_day: quota("SCREENSHARING_RELAY_GB_PER_IP", default.address_day)?,
             day: quota("SCREENSHARING_RELAY_GB_PER_DAY", default.day)?,
             month: quota("SCREENSHARING_RELAY_GB_PER_MONTH", default.month)?,
+            room_connections: count(
+                "SCREENSHARING_RELAY_CONNECTIONS_PER_ROOM",
+                default.room_connections,
+            )?,
+            address_connections: count(
+                "SCREENSHARING_RELAY_CONNECTIONS_PER_IP",
+                default.address_connections,
+            )?,
+            viewer_connections: count(
+                "SCREENSHARING_RELAY_CONNECTIONS_PER_VIEWER",
+                default.viewer_connections,
+            )?,
         };
+        if quotas.viewer_connections > quotas.room_connections.min(quotas.address_connections) {
+            return Err(
+                "SCREENSHARING_RELAY_CONNECTIONS_PER_VIEWER is more than a room or an address may \
+                 have: nobody would get a relay"
+                    .to_owned(),
+            );
+        }
         let path = |name: &str| get(name).map(PathBuf::from);
         let relay_files = Files {
             usage: path(RELAY_USAGE_ENV),
@@ -214,7 +267,7 @@ impl Config {
             )?,
         };
         Ok(Self {
-            room_secret,
+            entry,
             turn,
             tls,
             acme_webroot,
@@ -276,6 +329,7 @@ mod tests {
         assert_eq!(c.acme_addr, "0.0.0.0:80".parse().unwrap());
         assert_eq!((c.max_connections_per_ip, c.max_connections), (30, 1000));
         assert_eq!(c.limits, Limits::default());
+        assert!(!c.entry.open && c.entry.min_version.is_none());
         assert!(c.admin_socket.is_none() && c.blocks_file.is_none());
         assert_eq!(c.room_max_lifetime, Duration::from_secs(12 * 3600));
         assert!(c.tls.is_none() && c.acme_webroot.is_none() && c.turn.is_none());
@@ -469,6 +523,7 @@ mod tests {
             address_day: 7 * GB,
             day: 10 * GB,
             month: 80 * GB,
+            ..Quotas::default()
         };
         assert_eq!(c.quotas, expected);
         for bad in ["", "0", "-1", "4GB", "nan", "inf", "1001"] {
@@ -476,6 +531,42 @@ mod tests {
             let e = load(&[(ROOM_SECRET_ENV, SECRET), (var, bad)]).unwrap_err();
             assert!(e.contains(var), "{bad}: {e}");
         }
+    }
+
+    #[test]
+    fn test_connections_of_the_relay() {
+        let load = |vars: [(&str, &str); 3]| {
+            let vars: Vec<_> = vars
+                .iter()
+                .map(|(name, value)| (format!("SCREENSHARING_RELAY_CONNECTIONS_PER_{name}"), value))
+                .collect();
+            let mut all = vec![(ROOM_SECRET_ENV, SECRET)];
+            all.extend(vars.iter().map(|(name, value)| (name.as_str(), **value)));
+            load(&all).map(|c| c.quotas)
+        };
+        let expected = Quotas {
+            room_connections: 20,
+            address_connections: 25,
+            viewer_connections: 4,
+            ..Quotas::default()
+        };
+        let set = load([("ROOM", "20"), ("IP", "25"), ("VIEWER", "4")]);
+        assert_eq!(set, Ok(expected));
+        assert!(load([("ROOM", "2"), ("IP", "25"), ("VIEWER", "3")]).is_err());
+        assert!(load([("ROOM", "9"), ("IP", "0"), ("VIEWER", "3")]).is_err());
+    }
+
+    #[test]
+    fn test_it_is_open_only_if_told_so() {
+        let load = |name, value| load(&[(ROOM_SECRET_ENV, SECRET), (name, value)]);
+        let open = |value| load(OPEN_ENV, value).map(|c| c.entry.open);
+        assert_eq!((open("yes"), open("no")), (Ok(true), Ok(false)));
+        for bad in ["", "1", "true", "YES", "yes "] {
+            assert!(open(bad).is_err(), "{bad:?}");
+        }
+        let least = |value| load(MIN_VERSION_ENV, value).map(|c| c.entry.min_version);
+        assert_eq!(least("0.2.0"), Ok(Some(Version(0, 2, 0))));
+        assert!(least("").is_err() && least("0.2").is_err() && least("v0.2.0").is_err());
     }
 
     #[test]

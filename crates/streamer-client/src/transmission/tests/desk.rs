@@ -239,7 +239,7 @@ impl AtWork {
     }
 
     fn with_sound(server: &Server, start_audio: Option<StartAudio>) -> Self {
-        let access = Access::Given(server.address.clone(), secret());
+        let access = Access::Given(server.address.clone(), Some(secret()));
         Self::opened(access, None, start_audio)
     }
 
@@ -516,7 +516,7 @@ async fn test_a_server_that_does_not_answer_is_not_waited_for_without_end() {
         let mut transmission = with_frames(&slot);
         transmission.patience.room = Duration::from_millis(300);
         let (panel, secret) = (panel::creating(), secret());
-        let served = transmission.serve(&server.address, &secret, &panel, "the panel");
+        let served = transmission.serve(&server.address, Some(&secret), &panel, "the panel");
         let ended = tokio::time::timeout(Duration::from_secs(3), served).await;
         let trouble = ended.expect("in time").unwrap_err();
         assert_eq!(trouble.kind, Kind::ServerSilent, "{until:?}");
@@ -973,7 +973,7 @@ async fn test_it_closes_by_itself_only_when_it_is_of_no_use() {
         limit,
         keep: Box::new(move |choice| keeping.lock().unwrap().push(choice)),
     };
-    let access = Access::Given(server.address.clone(), secret());
+    let access = Access::Given(server.address.clone(), Some(secret()));
     let desk = AtWork::opened(access, Some(alone), None);
     let longer = || tokio::time::sleep(limit * 5 / 2);
     // A page in the background, which asks for nothing
@@ -1007,7 +1007,7 @@ async fn test_it_does_not_close_by_itself_with_an_encoder_that_hangs() {
         limit: Duration::from_millis(500),
         keep: Box::new(|_| ()),
     };
-    let access = Access::Given(server.address.clone(), secret());
+    let access = Access::Given(server.address.clone(), Some(secret()));
     // Within its first second: from then on it would close
     let desk = AtWork::opened(access, Some(alone), None);
     if !desk.order(Act::Start(CHOICE)).await {

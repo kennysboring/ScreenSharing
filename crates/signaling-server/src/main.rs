@@ -18,11 +18,12 @@ mod viewer;
 mod tests;
 
 use admin::Admin;
+use api::Entry;
 use axum::{
     Extension, Router,
     routing::{delete, get, post},
 };
-use common::{secret::Secret, stop::StopSignals};
+use common::stop::StopSignals;
 use config::Config;
 use guard::Guard;
 use record::Record;
@@ -85,7 +86,7 @@ async fn main() -> std::process::ExitCode {
         }
     };
     let Config {
-        room_secret,
+        entry,
         turn,
         tls,
         acme_webroot,
@@ -104,6 +105,9 @@ async fn main() -> std::process::ExitCode {
         record_max_mb,
     } = config;
 
+    if entry.open {
+        eprintln!("signaling-server: OPEN: anybody makes a room, without the secret");
+    }
     let mutex: SharedState = Arc::new(Mutex::new(AllRooms(HashMap::new())));
     let guard = Arc::new(match blocks_file {
         Some(file) => Guard::with_file(limits, room_max_lifetime, file),
@@ -142,7 +146,7 @@ async fn main() -> std::process::ExitCode {
     let shutdown = Shutdown::new();
     let handle = Handle::new();
     let counting = Arc::clone(&relay);
-    let app = routes(Arc::clone(&guard), Arc::new(room_secret), relay, &shutdown).with_state(mutex);
+    let app = routes(Arc::clone(&guard), Arc::new(entry), relay, &shutdown).with_state(mutex);
 
     // One count shared by every listener: the limit is per client IP, whatever the port
     let limit = limits::IpLimit::new(max_connections_per_ip, max_connections, guard);
@@ -195,7 +199,7 @@ async fn main() -> std::process::ExitCode {
 /// The server's routes, with what they need but the rooms.
 fn routes(
     guard: Arc<Guard>,
-    room_secret: Arc<Secret>,
+    entry: Arc<Entry>,
     relay: Arc<Relay>,
     shutdown: &Shutdown,
 ) -> Router<SharedState> {
@@ -206,7 +210,7 @@ fn routes(
         .route("/room/{room_id}", get(api::get_html))
         .route("/ws/host/{room_id}", get(host::ws_host))
         .route("/ws/viewer/{room_id}", get(viewer::ws_viewer))
-        .layer(Extension(room_secret))
+        .layer(Extension(entry))
         .layer(Extension(relay))
         .layer(Extension(shutdown.clone()))
         .layer(Extension(keepalive::KeepaliveTiming::default()))

@@ -1,6 +1,6 @@
 //! Connection limits: at most a configured number of open TCP connections per client address and in
-//! all (HTTP and the WebSockets they upgrade to), so many new ones in a time (see `guard`), none from
-//! a blocked address, and [`HEADER_READ_TIMEOUT`] to send a complete request, the WebSocket upgrade
+//! all (HTTP and the WebSockets they upgrade to), so many new ones in a time (see `guard`), next to none
+//! from a blocked address, and [`HEADER_READ_TIMEOUT`] to send a complete request, the WebSocket upgrade
 //! included. A connection over them is closed before TLS, which is what costs the most.
 
 use crate::guard::{Guard, Place};
@@ -83,14 +83,16 @@ impl<S> Accept<TcpStream, S> for IpLimit {
             Err(e) => return ready(Err(e)),
         };
         let refuse = |why| ready(Err(io::Error::other(why)));
-        if self.guard.is_blocked(ip) {
-            return refuse("blocked address");
-        }
         let place = Place::of(ip);
+        let blocked = self.guard.is_blocked(ip);
         let Ok(mut counts) = self.counts.lock() else {
             return refuse("connection counts lock poisoned");
         };
         let open = counts.by_place.get(&place).copied().unwrap_or(0);
+        // One at a time and few of them, to be told that it is blocked
+        if blocked && (open > 0 || !self.guard.may_be_told(ip)) {
+            return refuse("blocked address");
+        }
         if open >= self.max {
             return refuse("too many connections from this address");
         }
