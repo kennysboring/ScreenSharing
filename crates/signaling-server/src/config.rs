@@ -11,11 +11,36 @@
 //! | `SCREENSHARING_HTTP_ADDR` | listen address without TLS | `0.0.0.0:3000` |
 //! | `SCREENSHARING_HTTPS_ADDR` | listen address with TLS | `0.0.0.0:443` |
 //! | `SCREENSHARING_ACME_ADDR` | listen address of the ACME challenge | `0.0.0.0:80` |
-//! | `SCREENSHARING_MAX_CONNECTIONS_PER_IP` | open connections per client IP, 1..=1000 | 30 |
 //! | `SCREENSHARING_ROOM_MAX_LIFETIME_SECS` | longest life of a room, 60..=604800 | 43200 |
+//! | `SCREENSHARING_ADMIN_SOCKET` | Unix socket for `signaling-server admin` | none (no orders) |
+//! | `SCREENSHARING_BLOCKS_FILE` | where the blocked addresses are kept | none (until it stops) |
+//!
+//! The limits, all by client address (an IPv6 one counts by its /64) unless said otherwise. The
+//! first ones are how many at once, in 1..=[`MOST`]; the others `BURST:COUNT/PERIOD`, so many at once
+//! and then so many in each second (`s`), minute (`m`) or hour (`h`):
+//!
+//! | Variable | Limits | Default |
+//! |---|---|---|
+//! | `SCREENSHARING_MAX_CONNECTIONS_PER_IP` | open connections | 30 |
+//! | `SCREENSHARING_MAX_CONNECTIONS` | open connections, in all | 1000 |
+//! | `SCREENSHARING_MAX_ROOMS_PER_IP` | rooms | 3 |
+//! | `SCREENSHARING_MAX_ROOMS` | rooms, in all | 30 |
+//! | `SCREENSHARING_MAX_VIEWERS_PER_ROOM` | viewers of a room, from everywhere | 5 |
+//! | `SCREENSHARING_MAX_VIEWERS_PER_IP` | viewers, in every room | 15 |
+//! | `SCREENSHARING_RATE_ROOMS` | rooms made | `5:20/h` |
+//! | `SCREENSHARING_RATE_JOINS_PER_ROOM` | viewers let into a room, from everywhere | `20:20/m` |
+//! | `SCREENSHARING_RATE_JOINS` | viewers let into a room | `10:10/m` |
+//! | `SCREENSHARING_RATE_RETURNS` | viewers back in a room after losing the connection | `30:30/m` |
+//! | `SCREENSHARING_RATE_CONNECTIONS` | new connections | `120:120/m` |
+//! | `SCREENSHARING_RATE_REQUESTS` | HTTP requests | `120:120/m` |
+//! | `SCREENSHARING_RATE_PAGES` | viewer pages (uncompressed: 3) | `30:30/m` |
+//! | `SCREENSHARING_RATE_HOST_MESSAGES` | messages of a host's WebSocket (4 KB each) | `300:20/s` |
+//! | `SCREENSHARING_RATE_VIEWER_MESSAGES` | the same of a viewer's | `60:5/s` |
 
 use crate::{
-    limits::DEFAULT_MAX_CONNECTIONS_PER_IP,
+    admin::ADMIN_SOCKET_ENV,
+    guard::{Limits, Rate},
+    limits::{DEFAULT_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS_PER_IP},
     rooms::{ROOM_MAX_LIFETIME_ENV, room_max_lifetime},
     tls::{ACME_WEBROOT_ENV, TLS_CERT_ENV, TLS_KEY_ENV, TlsPaths, tls_paths},
     turn::{TURN_SECRET_ENV, TURN_SECRET_FILE_ENV, TURN_URLS_ENV, TurnConfig},
@@ -34,10 +59,14 @@ pub const HTTP_ADDR_ENV: &str = "SCREENSHARING_HTTP_ADDR";
 pub const HTTPS_ADDR_ENV: &str = "SCREENSHARING_HTTPS_ADDR";
 pub const ACME_ADDR_ENV: &str = "SCREENSHARING_ACME_ADDR";
 pub const MAX_CONNECTIONS_PER_IP_ENV: &str = "SCREENSHARING_MAX_CONNECTIONS_PER_IP";
+pub const MAX_CONNECTIONS_ENV: &str = "SCREENSHARING_MAX_CONNECTIONS";
+pub const BLOCKS_FILE_ENV: &str = "SCREENSHARING_BLOCKS_FILE";
 const DEFAULT_HTTP_ADDR: &str = "0.0.0.0:3000";
 const DEFAULT_HTTPS_ADDR: &str = "0.0.0.0:443";
 const DEFAULT_ACME_ADDR: &str = "0.0.0.0:80";
-const MAX_CONNECTIONS_RANGE: std::ops::RangeInclusive<usize> = 1..=1000;
+/// The most that a limit on how many at once can be. The unit's LimitNOFILE is what bounds the
+/// connections in the end.
+const MOST: usize = 1000;
 
 #[derive(Debug)]
 pub struct Config {
@@ -50,6 +79,10 @@ pub struct Config {
     pub https_addr: SocketAddr,
     pub acme_addr: SocketAddr,
     pub max_connections_per_ip: usize,
+    pub max_connections: usize,
+    pub limits: Limits,
+    pub admin_socket: Option<PathBuf>,
+    pub blocks_file: Option<PathBuf>,
 }
 
 impl Config {
@@ -99,19 +132,41 @@ impl Config {
         if tls.is_some() && acme_webroot.is_some() && https_addr == acme_addr {
             return Err(format!("{HTTPS_ADDR_ENV} and {ACME_ADDR_ENV} must differ"));
         }
-        let max_connections_per_ip = match get(MAX_CONNECTIONS_PER_IP_ENV) {
-            None => DEFAULT_MAX_CONNECTIONS_PER_IP,
+        let count = |name: &str, default: usize| match get(name) {
+            None => Ok(default),
             Some(value) => value
                 .to_str()
                 .and_then(|v| v.parse::<usize>().ok())
-                .filter(|n| MAX_CONNECTIONS_RANGE.contains(n))
-                .ok_or_else(|| {
-                    format!(
-                        "{MAX_CONNECTIONS_PER_IP_ENV} must be a whole number in {}..={}",
-                        MAX_CONNECTIONS_RANGE.start(),
-                        MAX_CONNECTIONS_RANGE.end()
-                    )
-                })?,
+                .filter(|n| (1..=MOST).contains(n))
+                .ok_or_else(|| format!("{name} must be a whole number in 1..={MOST}")),
+        };
+        let rate = |name: &str, default: Rate| match get(name) {
+            None => Ok(default),
+            Some(value) => Rate::parse(&value).ok_or_else(|| {
+                format!("{name} must be like 5:20/h: at once, then in each s, m or h")
+            }),
+        };
+        let default = Limits::default();
+        let limits = Limits {
+            rooms: count("SCREENSHARING_MAX_ROOMS", default.rooms)?,
+            rooms_per_ip: count("SCREENSHARING_MAX_ROOMS_PER_IP", default.rooms_per_ip)?,
+            viewers_per_room: count(
+                "SCREENSHARING_MAX_VIEWERS_PER_ROOM",
+                default.viewers_per_room,
+            )?,
+            viewers_per_ip: count("SCREENSHARING_MAX_VIEWERS_PER_IP", default.viewers_per_ip)?,
+            room_rate: rate("SCREENSHARING_RATE_ROOMS", default.room_rate)?,
+            join_rate: rate("SCREENSHARING_RATE_JOINS_PER_ROOM", default.join_rate)?,
+            join_rate_per_ip: rate("SCREENSHARING_RATE_JOINS", default.join_rate_per_ip)?,
+            return_rate: rate("SCREENSHARING_RATE_RETURNS", default.return_rate)?,
+            connection_rate: rate("SCREENSHARING_RATE_CONNECTIONS", default.connection_rate)?,
+            request_rate: rate("SCREENSHARING_RATE_REQUESTS", default.request_rate)?,
+            page_rate: rate("SCREENSHARING_RATE_PAGES", default.page_rate)?,
+            host_messages: rate("SCREENSHARING_RATE_HOST_MESSAGES", default.host_messages)?,
+            viewer_messages: rate(
+                "SCREENSHARING_RATE_VIEWER_MESSAGES",
+                default.viewer_messages,
+            )?,
         };
         Ok(Self {
             room_secret,
@@ -122,7 +177,14 @@ impl Config {
             http_addr,
             https_addr,
             acme_addr,
-            max_connections_per_ip,
+            max_connections_per_ip: count(
+                MAX_CONNECTIONS_PER_IP_ENV,
+                DEFAULT_MAX_CONNECTIONS_PER_IP,
+            )?,
+            max_connections: count(MAX_CONNECTIONS_ENV, DEFAULT_MAX_CONNECTIONS)?,
+            limits,
+            admin_socket: get(ADMIN_SOCKET_ENV).map(PathBuf::from),
+            blocks_file: get(BLOCKS_FILE_ENV).map(PathBuf::from),
         })
     }
 }
@@ -160,7 +222,9 @@ mod tests {
         assert_eq!(c.http_addr, "0.0.0.0:3000".parse().unwrap());
         assert_eq!(c.https_addr, "0.0.0.0:443".parse().unwrap());
         assert_eq!(c.acme_addr, "0.0.0.0:80".parse().unwrap());
-        assert_eq!(c.max_connections_per_ip, 30);
+        assert_eq!((c.max_connections_per_ip, c.max_connections), (30, 1000));
+        assert_eq!(c.limits, Limits::default());
+        assert!(c.admin_socket.is_none() && c.blocks_file.is_none());
         assert_eq!(c.room_max_lifetime, Duration::from_secs(12 * 3600));
         assert!(c.tls.is_none() && c.acme_webroot.is_none() && c.turn.is_none());
         assert!(load(&[]).is_err(), "no room secret, no default");
@@ -186,6 +250,120 @@ mod tests {
         assert_eq!(v6.http_addr, "[::]:3000".parse().unwrap());
     }
 
+    /// Every variable of the table of limits changes what it says, and only that.
+    #[test]
+    fn test_every_limit_can_be_set() {
+        let d = Limits::default();
+        let seven = Rate::new(7, 8, 60);
+        let expected = [
+            (
+                "MAX_ROOMS_PER_IP",
+                Limits {
+                    rooms_per_ip: 7,
+                    ..d
+                },
+            ),
+            ("MAX_ROOMS", Limits { rooms: 7, ..d }),
+            (
+                "MAX_VIEWERS_PER_ROOM",
+                Limits {
+                    viewers_per_room: 7,
+                    ..d
+                },
+            ),
+            (
+                "MAX_VIEWERS_PER_IP",
+                Limits {
+                    viewers_per_ip: 7,
+                    ..d
+                },
+            ),
+            (
+                "RATE_ROOMS",
+                Limits {
+                    room_rate: seven,
+                    ..d
+                },
+            ),
+            (
+                "RATE_JOINS_PER_ROOM",
+                Limits {
+                    join_rate: seven,
+                    ..d
+                },
+            ),
+            (
+                "RATE_JOINS",
+                Limits {
+                    join_rate_per_ip: seven,
+                    ..d
+                },
+            ),
+            (
+                "RATE_RETURNS",
+                Limits {
+                    return_rate: seven,
+                    ..d
+                },
+            ),
+            (
+                "RATE_CONNECTIONS",
+                Limits {
+                    connection_rate: seven,
+                    ..d
+                },
+            ),
+            (
+                "RATE_REQUESTS",
+                Limits {
+                    request_rate: seven,
+                    ..d
+                },
+            ),
+            (
+                "RATE_PAGES",
+                Limits {
+                    page_rate: seven,
+                    ..d
+                },
+            ),
+            (
+                "RATE_HOST_MESSAGES",
+                Limits {
+                    host_messages: seven,
+                    ..d
+                },
+            ),
+            (
+                "RATE_VIEWER_MESSAGES",
+                Limits {
+                    viewer_messages: seven,
+                    ..d
+                },
+            ),
+        ];
+        for (name, limits) in expected {
+            let value = if name.starts_with("MAX") {
+                "7"
+            } else {
+                "7:8/m"
+            };
+            let name = format!("SCREENSHARING_{name}");
+            assert!(
+                include_str!("config.rs").contains(&format!("//! | `{name}` |")),
+                "{name}"
+            );
+            assert_eq!(
+                load(&[(ROOM_SECRET_ENV, SECRET), (&name, value)])
+                    .unwrap()
+                    .limits,
+                limits
+            );
+        }
+        let c = load(&[(ROOM_SECRET_ENV, SECRET), (MAX_CONNECTIONS_ENV, "7")]).unwrap();
+        assert_eq!((c.max_connections_per_ip, c.max_connections), (30, 7));
+    }
+
     #[test]
     fn test_bad_values_are_refused() {
         for (name, value) in [
@@ -196,6 +374,9 @@ mod tests {
             (MAX_CONNECTIONS_PER_IP_ENV, "1001"),
             (MAX_CONNECTIONS_PER_IP_ENV, "many"),
             (ROOM_MAX_LIFETIME_ENV, "5"),
+            ("SCREENSHARING_MAX_ROOMS", "0"),
+            ("SCREENSHARING_RATE_ROOMS", "20"),
+            ("SCREENSHARING_RATE_PAGES", ""),
         ] {
             assert!(
                 load(&[(ROOM_SECRET_ENV, SECRET), (name, value)]).is_err(),

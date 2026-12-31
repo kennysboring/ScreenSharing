@@ -1,12 +1,12 @@
 # /etc/systemd/system/traffic-cutoff.timer
 [Unit]
-Description=Check the month's outbound traffic every minute
+Description=Check the month's outbound traffic every 15 s
 
 [Timer]
-OnBootSec=1min
-OnUnitActiveSec=1min
-# The default accuracy, 1 min, could double the interval. What goes out between two checks can go
-# over the limit: 3.6 GB at the relay's 480 Mbit/s (README)
+OnBootSec=15s
+OnUnitActiveSec=15s
+# The default accuracy, 1 min, would make it 75 s. What goes out between two checks can go over the
+# limit: 0.9 GB at the relay's 480 Mbit/s, 1.8 GB if it is full both ways (README)
 AccuracySec=1s
 
 [Install]

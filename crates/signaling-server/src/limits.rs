@@ -1,13 +1,14 @@
-//! Connection limits: at most a configured number of open TCP connections per client IP
-//! (HTTP and the WebSockets they upgrade to), and [`HEADER_READ_TIMEOUT`] to send a complete
-//! request, the WebSocket upgrade included.
+//! Connection limits: at most a configured number of open TCP connections per client address and in
+//! all (HTTP and the WebSockets they upgrade to), so many new ones in a time (see `guard`), none from
+//! a blocked address, and [`HEADER_READ_TIMEOUT`] to send a complete request, the WebSocket upgrade
+//! included. A connection over them is closed before TLS, which is what costs the most.
 
+use crate::guard::{Guard, Place};
 use axum_server::accept::Accept;
 use std::{
     collections::HashMap,
     future::{Ready, ready},
     io,
-    net::IpAddr,
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -21,33 +22,53 @@ use tokio::{
 /// Open connections allowed per client IP unless configured. A room has at most 5 viewers and
 /// a host, but many people behind one carrier NAT (CGNAT) share an IP, hence the margin.
 pub const DEFAULT_MAX_CONNECTIONS_PER_IP: usize = 30;
+/// Open connections in all, unless configured: 30 rooms full use 180.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 1000;
 /// Time to send a request's headers, the WebSocket upgrade included, after the connection (and
 /// TLS) is accepted; also the most an idle keep-alive connection is kept.
 pub const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
-type Counts = Arc<Mutex<HashMap<IpAddr, usize>>>;
+#[derive(Default)]
+struct Open {
+    by_place: HashMap<Place, usize>,
+    all: usize,
+}
 
-/// An acceptor that refuses a connection when its IP already has `max` open ones.
+type Counts = Arc<Mutex<Open>>;
+
+/// An acceptor that refuses a connection when its address already has `max` open ones, when there are
+/// `max_all` in all, or when the guard says no.
 #[derive(Clone)]
 pub struct IpLimit {
     max: usize,
+    max_all: usize,
+    guard: Arc<Guard>,
     counts: Counts,
 }
 
 impl IpLimit {
-    pub fn new(max: usize) -> Self {
+    pub fn new(max: usize, max_all: usize, guard: Arc<Guard>) -> Self {
         Self {
             max,
+            max_all,
+            guard,
             counts: Arc::default(),
         }
     }
 
-    /// Open connections of `ip` (for tests and diagnostics).
+    /// Only the open connections of each address, for tests.
     #[cfg(test)]
-    pub fn open(&self, ip: IpAddr) -> usize {
+    pub fn only(max: usize) -> Self {
+        let guard = Guard::new(crate::guard::Limits::default(), Duration::ZERO);
+        Self::new(max, DEFAULT_MAX_CONNECTIONS, Arc::new(guard))
+    }
+
+    /// Open connections of `ip`, for tests.
+    #[cfg(test)]
+    pub fn open(&self, ip: std::net::IpAddr) -> usize {
         self.counts
             .lock()
-            .map_or(0, |c| c.get(&ip).copied().unwrap_or(0))
+            .map_or(0, |c| c.by_place.get(&Place::of(ip)).copied().unwrap_or(0))
     }
 }
 
@@ -61,22 +82,33 @@ impl<S> Accept<TcpStream, S> for IpLimit {
             Ok(addr) => addr.ip(),
             Err(e) => return ready(Err(e)),
         };
-        let Ok(mut counts) = self.counts.lock() else {
-            return ready(Err(io::Error::other("connection counts lock poisoned")));
-        };
-        let open = counts.entry(ip).or_insert(0);
-        if *open >= self.max {
-            return ready(Err(io::Error::other(
-                "too many connections from this address",
-            )));
+        let refuse = |why| ready(Err(io::Error::other(why)));
+        if self.guard.is_blocked(ip) {
+            return refuse("blocked address");
         }
-        *open += 1;
+        let place = Place::of(ip);
+        let Ok(mut counts) = self.counts.lock() else {
+            return refuse("connection counts lock poisoned");
+        };
+        let open = counts.by_place.get(&place).copied().unwrap_or(0);
+        if open >= self.max {
+            return refuse("too many connections from this address");
+        }
+        if counts.all >= self.max_all {
+            return refuse("too many connections");
+        }
+        // Last: what is refused above takes nothing from it
+        if !self.guard.may_connect(ip) {
+            return refuse("too many new connections from this address");
+        }
+        counts.by_place.insert(place, open + 1);
+        counts.all += 1;
         drop(counts);
         set_tcp_keepalive(&stream);
         ready(Ok((
             Counted {
                 inner: stream,
-                ip,
+                place,
                 counts: Arc::clone(&self.counts),
             },
             service,
@@ -98,18 +130,20 @@ fn set_tcp_keepalive(stream: &TcpStream) {
 /// An accepted connection; closing it frees its place.
 pub struct Counted {
     inner: TcpStream,
-    ip: IpAddr,
+    place: Place,
     counts: Counts,
 }
 
 impl Drop for Counted {
     fn drop(&mut self) {
-        if let Ok(mut counts) = self.counts.lock()
-            && let Some(open) = counts.get_mut(&self.ip)
-        {
+        let Ok(mut counts) = self.counts.lock() else {
+            return;
+        };
+        counts.all = counts.all.saturating_sub(1);
+        if let Some(open) = counts.by_place.get_mut(&self.place) {
             *open = open.saturating_sub(1);
             if *open == 0 {
-                counts.remove(&self.ip);
+                counts.by_place.remove(&self.place);
             }
         }
     }
@@ -173,6 +207,7 @@ pub fn plain_server(
 mod tests {
     use super::*;
     use axum::{Router, routing::get};
+    use std::net::IpAddr;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A server with `limit` and `timeout` on a free local port.
@@ -207,7 +242,7 @@ mod tests {
 
     #[tokio::test]
     async fn test_connections_over_the_limit_are_refused_and_places_free_up() {
-        let limit = IpLimit::new(3);
+        let limit = IpLimit::only(3);
         let addr = start(&limit, Duration::from_secs(30));
         let ip = addr.ip();
         let mut open = Vec::new();
@@ -236,8 +271,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_the_total_counts_every_address_and_frees_up() {
+        let guard = Guard::new(crate::guard::Limits::default(), Duration::ZERO);
+        let limit = IpLimit::new(3, 5, Arc::new(guard));
+        let addr = start(&limit, Duration::from_secs(30));
+        let connect = async |n: u8| {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.bind(([127, 0, 0, n], 0).into()).unwrap();
+            socket.connect(addr).await.unwrap()
+        };
+        let mut open = Vec::new();
+        for n in [2, 2, 2, 3, 3] {
+            open.push(connect(n).await);
+        }
+        wait_for_open(&limit, [127, 0, 0, 3].into(), 2).await;
+        let mut sixth = connect(4).await;
+        assert!(closed_within(&mut sixth, Duration::from_secs(2)).await);
+        drop(open.pop());
+        wait_for_open(&limit, [127, 0, 0, 3].into(), 1).await;
+        let _in = connect(4).await;
+        wait_for_open(&limit, [127, 0, 0, 4].into(), 1).await;
+    }
+
+    #[tokio::test]
     async fn test_a_connection_that_sends_no_request_is_closed() {
-        let limit = IpLimit::new(10);
+        let limit = IpLimit::only(10);
         let addr = start(&limit, Duration::from_millis(300));
         let mut idle = TcpStream::connect(addr).await.unwrap();
         // A partial request line, then nothing

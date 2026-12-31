@@ -1,15 +1,18 @@
 # /etc/systemd/system/traffic-cutoff.service
 [Unit]
-Description=Stop coturn when this month's outbound traffic reaches the limit
+Description=Stop coturn, then the signaling server, when this month's traffic reaches the limits
 
 [Service]
 Type=oneshot
-# Set the interface (ip -br link) and, if needed, the limit
+# Set the interface (ip -br link) and, if needed, the limits
 Environment=TRAFFIC_IFACE=ens5
 Environment=TRAFFIC_LIMIT_GB=90
+Environment=TRAFFIC_WEB_LIMIT_GB=95
 ExecStart=/usr/local/lib/screensharing/traffic-cutoff.sh
 StateDirectory=screensharing/traffic
 Environment=TRAFFIC_STATE_DIR=/var/lib/screensharing/traffic
+# Not three lines in the journal for each of the 5760 runs of a day: only what the script has to say
+LogLevelMax=notice
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

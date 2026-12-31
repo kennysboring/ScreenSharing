@@ -3,9 +3,14 @@
 useradd -m ana
 useradd -m bia
 umask 077
+mkdir /tmp/admin
 head -c 33 /dev/urandom | base64 | tr -d '\n' >/tmp/secret
 for who in ana bia; do install -o $who -m 600 /tmp/secret /home/$who/secret; done
-SCREENSHARING_ROOM_SECRET_FILE=/tmp/secret ./signaling-server >/dev/null 2>&1 &
+# 10 places, all for this one address, and rooms made as often as the scenarios like
+SCREENSHARING_ROOM_SECRET_FILE=/tmp/secret SCREENSHARING_ADMIN_SOCKET=/tmp/admin/sock \
+    SCREENSHARING_MAX_ROOMS=${MAX_ROOMS:-10} SCREENSHARING_MAX_ROOMS_PER_IP=${MAX_ROOMS_PER_IP:-10} \
+    SCREENSHARING_RATE_ROOMS=${RATE_ROOMS:-1000:1000/s} SCREENSHARING_RATE_CONNECTIONS=1000:1000/s \
+    SCREENSHARING_RATE_REQUESTS=1000:1000/s ./signaling-server >/dev/null 2>&1 &
 umask 022
 failures=0
 check() { # WHAT GOT EXPECTED
@@ -15,7 +20,7 @@ as() { runuser -u "$1" -- "${@:2}"; }
 # Runs in the background, its output in /tmp/NAME.txt; its PID in $streamer
 start() { # WHO NAME [OPTION...]
     as "$1" env HOME="/home/$1" SCREENSHARING_ROOM_SECRET_FILE="/home/$1/secret" \
-        sh -c 'echo $$ >"/tmp/$0.pid"; exec ./streamer-client 127.0.0.1:3000 "$@"' "$2" "${@:3}" >"/tmp/$2.txt" 2>&1 &
+        sh -c 'echo $$ >"/tmp/$0.pid"; exec ./streamer-client 127.0.0.1:${PORT:-3000} "$@"' "$2" "${@:3}" >"/tmp/$2.txt" 2>&1 &
     for _ in $(seq 50); do [ -s "/tmp/$2.pid" ] && break; sleep 0.02; done
     streamer=$(cat "/tmp/$2.pid"); rm "/tmp/$2.pid"
 }

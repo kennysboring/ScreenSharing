@@ -296,7 +296,7 @@ mod tests {
         let server = https_server(
             listener,
             config.clone(),
-            IpLimit::new(10),
+            IpLimit::only(10),
             Duration::from_secs(5),
         )
         .unwrap();

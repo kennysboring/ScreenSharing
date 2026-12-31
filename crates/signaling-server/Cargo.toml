@@ -14,8 +14,10 @@ serde_json  = { workspace = true }
 # without axum-server's default provider (aws-lc): the config is built with ring in tls.rs
 axum-server = { version = "0.9", default-features = false, features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-# HMAC-SHA1 and base64 for the TURN credentials (ring already backs rustls)
+# HMAC-SHA1 and base64 for the TURN credentials, SHA-256 for guard.rs (ring already backs rustls)
 ring = "0.17"
+# The viewer page, compressed once at the start
+flate2 = "1"
 base64 = "0.22"
 # TCP keepalive on the accepted sockets (limits.rs)
 socket2 = { version = "0.6", features = ["all"] }

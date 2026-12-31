@@ -1244,6 +1244,12 @@
         // 4000: the room reached its maximum lifetime. 4002: the host closed it, or the link is of
         // a room that is not there (any more). Reconnecting cannot help
         const gone = event.code === 4000 || event.code === 4002;
+        // The server's administrator ended it: whatever still comes from the host is not shown
+        if (gone && event.reason === 'ended by the administrator') {
+          roomGone = true;
+          restart();
+          return;
+        }
         if (keepsVideo() && !relayError) {
           dropWebSocket();
           if (!gone) {

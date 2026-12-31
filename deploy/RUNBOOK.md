@@ -210,7 +210,7 @@ restore() { rm -rf $X; systemctl daemon-reload; clear_limits; systemctl restart 
 trap restore EXIT
 systemctl stop traffic-cutoff.timer
 mkdir -p $X
-printf '[Service]\nEnvironment=TRAFFIC_LIMIT_GB=0\n' > $X/test.conf
+printf '[Service]\nEnvironment=TRAFFIC_LIMIT_GB=0\n' > $X/test.conf   # not the signaling server's limit
 systemctl daemon-reload
 cutoff
 [ "$(systemctl is-active coturn || true)" = inactive ] || { echo "ERROR: the cutoff did not stop coturn"; exit 1; }
@@ -550,3 +550,199 @@ echo "BLOCK U.8 OK"
 `stat` must say `root:turnserver 640`. Then watch with `#relay` in the link, as in 2.7. To go back:
 `cp -p /etc/coturn/turnserver.conf.template.8mbit /etc/coturn/turnserver.conf.template`, then
 `systemctl restart coturn`.
+
+## Deploy A: limits, the admin command and the faster cutoff
+
+Once, over the version before. It replaces the signaling server, its unit, and the traffic cutoff
+(script, service and timer); coturn, the secrets and `signaling.env` are not touched, and the room
+secret is still required. What each limit is, and how to change it, is in the README, "Limits".
+
+**With nobody watching**: it restarts the signaling server, as U.3 does. The streamer in use goes on
+working, without an update.
+
+First U.1, on the PC.
+
+### A.1 PC: send
+
+Into a directory of its own: nothing is replaced yet.
+
+```sh
+(
+set -euo pipefail
+D=SERVER_NAME
+[[ $D == *.* ]] || { echo "ERROR: put the domain in D="; exit 1; }
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+cp target/x86_64-unknown-linux-musl/release/signaling-server "$T/"
+cp deploy/systemd/signaling-server.service deploy/systemd/traffic-cutoff.{service,timer} "$T/"
+cp deploy/scripts/traffic-cutoff.sh "$T/"
+(cd "$T" && sha256sum -- * > SHA256SUMS)
+ssh -i ~/.ssh/screensharing admin@$D mkdir -p screensharing/deploy-a
+scp -i ~/.ssh/screensharing "$T"/* "admin@${D}:screensharing/deploy-a/"
+ssh -i ~/.ssh/screensharing admin@$D 'cd screensharing/deploy-a && sha256sum -c SHA256SUMS'
+echo "BLOCK A.1 OK"
+)
+```
+
+### A.2 Server: install, check, and back by itself if something fails
+
+`ssh -i ~/.ssh/screensharing admin@SERVER_NAME`, then `sudo -i`. What was there is kept in
+`/usr/local/lib/screensharing/before-a`. At the first check that fails, or if the connection drops,
+the block puts it all back and ends with an error.
+
+```sh
+(
+set -euo pipefail
+D=SERVER_NAME
+[[ $D == *.* ]] || { echo "ERROR: put the domain in D="; exit 1; }
+NEW=/home/admin/screensharing/deploy-a
+LIB=/usr/local/lib/screensharing
+OLD=$LIB/before-a
+BIN=/usr/local/bin/signaling-server
+UNITS=/etc/systemd/system
+FILES="signaling-server signaling-server.service traffic-cutoff.service traffic-cutoff.timer traffic-cutoff.sh"
+place() {
+  case $1 in
+  signaling-server) echo $BIN ;;
+  *.sh) echo $LIB/$1 ;;
+  *) echo $UNITS/$1 ;;
+  esac
+}
+die() { echo "ERROR: $1"; exit 1; }
+[ "$(id -u)" = 0 ] || die "run as root (sudo -i)"
+cd $NEW
+sha256sum -c --quiet SHA256SUMS
+if cmp -s signaling-server $BIN; then echo "Already installed: nothing to do"; exit 0; fi
+
+# What this machine is like
+systemctl is-active --quiet signaling-server || die "the signaling server is not running; nothing changed"
+systemctl is-active --quiet traffic-cutoff.timer || die "traffic-cutoff.timer is not running; nothing changed"
+grep -q '^LoadCredential=turn-secret:' $UNITS/signaling-server.service || die "TURN is off here; nothing changed"
+IFACE=$(sed -n 's/^Environment=TRAFFIC_IFACE=//p' $UNITS/traffic-cutoff.service)
+[ -n "$IFACE" ] && [ -e "/sys/class/net/$IFACE/statistics/tx_bytes" ] || die "no TRAFFIC_IFACE; nothing changed"
+COTURN=$(systemctl is-active coturn || true)
+sent() { cut -d' ' -f2 "/var/lib/screensharing/traffic/$(date -u +%Y-%m)"; }
+SENT=$(sent)
+
+healthy() {
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    sleep 1
+    systemctl is-active --quiet signaling-server &&
+      curl -fsS -o /dev/null --max-time 5 --resolve $D:443:127.0.0.1 https://$D/health 2>/dev/null &&
+      return 0
+  done
+  return 1
+}
+back() {
+  trap '' HUP INT TERM
+  echo "putting the previous version back"
+  journalctl -u signaling-server -u traffic-cutoff -n 20 --no-pager || true
+  systemctl stop traffic-cutoff.timer || true
+  for F in $FILES; do cp -p $OLD/$F "$(place $F).new" && mv -f "$(place $F).new" "$(place $F)"; done
+  systemctl daemon-reload
+  systemctl reset-failed signaling-server traffic-cutoff.service 2>/dev/null || true
+  systemctl restart signaling-server || true
+  systemctl start traffic-cutoff.timer || true
+  if healthy; then echo "ERROR: the new version was refused; the previous one is back"
+  else echo "ERROR: neither version answers"; fi
+}
+
+rm -rf $OLD
+install -d -m 0700 $OLD
+for F in $FILES; do cp -p "$(place $F)" $OLD/; done
+trap 'exit 1' HUP INT TERM
+trap back EXIT
+
+systemctl stop traffic-cutoff.timer
+for F in $FILES; do
+  case $F in signaling-server | *.sh) M=0755 ;; *) M=0644 ;; esac
+  install -o root -g root -m $M $F "$(place $F).new"
+  [ $F != traffic-cutoff.service ] || sed -i "s/^Environment=TRAFFIC_IFACE=.*/Environment=TRAFFIC_IFACE=$IFACE/" "$(place $F).new"
+  mv -f "$(place $F).new" "$(place $F)"
+done
+systemctl daemon-reload
+systemctl restart signaling-server
+healthy || die "the new version does not answer"
+
+# The page, compressed
+curl -fsS --compressed -D - -o /dev/null --resolve $D:443:127.0.0.1 https://$D/room/check |
+  grep -i '^content-encoding: gzip' || die "the page is not compressed"
+# The orders: from root, and from nobody else
+$BIN admin rooms || die "the admin command"
+if runuser -u nobody -- $BIN admin rooms 2>/dev/null; then die "the admin command obeys anybody"; fi
+[ "$(stat -c '%U %a' /run/screensharing /run/screensharing/admin.sock | tr '\n' ' ')" = "screensharing 700 screensharing 600 " ] || die "who can reach the socket"
+# A block that outlives a restart (192.0.2.1 is nobody's address)
+SAID=$($BIN admin block 192.0.2.1 --for 5m --reason test) || die "the admin command: block"
+[[ $SAID != *WARNING* ]] || die "$SAID"
+systemctl restart signaling-server
+healthy || die "no answer after a restart"
+$BIN admin unblock 192.0.2.1 || die "the block was not kept"
+# The cutoff: the month's count goes on, and nothing it should not touch stopped
+systemctl start traffic-cutoff.service || die "the traffic cutoff"
+systemctl restart traffic-cutoff.timer
+systemctl is-active --quiet traffic-cutoff.timer || die "the cutoff's timer"
+[ "$(sent)" -ge "$SENT" ] || die "the month's traffic count was lost"
+[ "$(systemctl is-active coturn || true)" = "$COTURN" ] || die "coturn changed"
+systemctl is-active --quiet signaling-server || die "the signaling server stopped"
+
+trap - EXIT
+rm -f $LIB/signaling-server.previous
+install -m 0755 $OLD/signaling-server $LIB/signaling-server.previous
+echo "sent this month: $(($(sent) / 1000000)) MB; coturn: $COTURN"
+[ "$COTURN" = active ] || echo "NOTE: coturn was already stopped, and does not come back by itself: systemctl start coturn"
+echo "BLOCK A.2 OK"
+)
+```
+
+### A.3 PC: check from outside
+
+U.4, unchanged. Then stream as always (U.7), with one viewer on mobile data and one on Wi-Fi.
+
+### A.4 Server: the admin command, on a room of yours
+
+As root, while you stream to a page of your own:
+
+```sh
+signaling-server admin rooms            # its number, how long, how many watch, and your address
+signaling-server admin close NUMBER
+```
+
+The page says "A transmissão terminou" at once. The streamer of before this deploy does not know the
+message: its panel says the server is away, it does not make another room, and it stops by itself 10
+minutes later; "Parar" ends it at once. The rest of the command, any time:
+
+```sh
+signaling-server admin block ADDRESS --for 7d --reason "why"   # closes its rooms, puts it out of others'
+signaling-server admin blocks
+signaling-server admin unblock ADDRESS
+```
+
+An address may be a whole neighbourhood's (carriers put many clients behind one): prefer short
+blocks. One that is blocked cannot open the page either.
+
+### A.5 Server: back to before deploy A
+
+Only if needed, as root, with nobody watching. The blocks are kept, but that version does not read
+them.
+
+```sh
+(
+set -euo pipefail
+LIB=/usr/local/lib/screensharing
+OLD=$LIB/before-a
+UNITS=/etc/systemd/system
+[ -s $OLD/signaling-server ] || { echo "ERROR: nothing kept in $OLD"; exit 1; }
+systemctl stop traffic-cutoff.timer
+install -m 0755 $OLD/signaling-server /usr/local/bin/signaling-server.new
+mv -f /usr/local/bin/signaling-server.new /usr/local/bin/signaling-server
+install -m 0755 $OLD/traffic-cutoff.sh $LIB/
+install -m 0644 $OLD/signaling-server.service $OLD/traffic-cutoff.{service,timer} $UNITS/
+systemctl daemon-reload
+systemctl reset-failed signaling-server || true
+systemctl restart signaling-server
+systemctl start traffic-cutoff.timer
+sleep 2
+systemctl is-active signaling-server traffic-cutoff.timer
+echo "BLOCK A.5 OK"
+)
+```

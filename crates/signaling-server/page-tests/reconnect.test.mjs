@@ -156,6 +156,29 @@ test('the picture lost just before the room closes: the way back finds it over',
   over(b, 2);
 });
 
+test('a room the administrator ended is over at once, with the video still coming', async () => {
+  const b = await live();
+  assert.equal(status(b), 'ao vivo');
+  b.sockets[0].onclose({ code: 4002, reason: 'ended by the administrator' });
+  assert.equal(b.peers[0].closed, true);
+  over(b, 1);
+});
+
+test('the same for who is waiting, and for who had lost the server behind the video', async () => {
+  const waiting = fakeBrowser('');
+  waiting.sockets[0].onopen();
+  waiting.sockets[0].onclose({ code: 4002, reason: 'ended by the administrator' });
+  over(waiting, 1);
+  const b = await live();
+  b.sockets[0].onclose({ code: 1006 });
+  assert.equal(status(b), 'ao vivo');
+  b.pass(1000);
+  b.sockets[1].onopen();
+  b.sockets[1].onclose({ code: 4002, reason: 'ended by the administrator' });
+  assert.equal(b.peers[0].closed, true);
+  over(b, 2);
+});
+
 test('the link of a room that is not there is over at once', () => {
   const b = fakeBrowser('');
   b.sockets[0].onopen();

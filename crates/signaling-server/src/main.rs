@@ -1,5 +1,7 @@
+mod admin;
 mod api;
 mod config;
+mod guard;
 mod host;
 mod keepalive;
 mod limits;
@@ -9,12 +11,17 @@ mod tls;
 mod turn;
 mod viewer;
 
+#[cfg(test)]
+mod tests;
+
+use admin::Admin;
 use axum::{
     Extension, Router,
     routing::{delete, get, post},
 };
-use common::stop::StopSignals;
+use common::{secret::Secret, stop::StopSignals};
 use config::Config;
+use guard::Guard;
 use rooms::{AllRooms, SharedState, sweep_expired_rooms};
 use shutdown::{DRAIN_TIMEOUT, Shutdown};
 use std::{
@@ -27,6 +34,22 @@ use std::{
 
 #[tokio::main]
 async fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(("admin", order)) = args
+        .split_first()
+        .map(|(first, rest)| (first.as_str(), rest))
+    {
+        return match admin::command(order).await {
+            Ok(text) => {
+                println!("{text}");
+                std::process::ExitCode::SUCCESS
+            }
+            Err(why) => {
+                eprintln!("{why}");
+                std::process::ExitCode::FAILURE
+            }
+        };
+    }
     // First, so SIGTERM and SIGINT always stop in order (closing the WebSockets with a reason)
     let mut signals = match StopSignals::install() {
         Ok(signals) => signals,
@@ -53,29 +76,44 @@ async fn main() -> std::process::ExitCode {
         https_addr,
         acme_addr,
         max_connections_per_ip,
+        max_connections,
+        limits,
+        admin_socket,
+        blocks_file,
     } = config;
 
     let mutex: SharedState = Arc::new(Mutex::new(AllRooms(HashMap::new())));
-    tokio::spawn(sweep_expired_rooms(Arc::clone(&mutex), room_max_lifetime));
+    let guard = Arc::new(match blocks_file {
+        Some(file) => Guard::with_file(limits, room_max_lifetime, file),
+        None => Guard::new(limits, room_max_lifetime),
+    });
+    tokio::spawn(sweep_expired_rooms(
+        Arc::clone(&mutex),
+        Arc::clone(&guard),
+        room_max_lifetime,
+    ));
+    if let Some(path) = admin_socket {
+        let listener = match admin::listen(&path) {
+            Ok(listener) => listener,
+            Err(e) => {
+                eprintln!("signaling-server: {e}");
+                return std::process::ExitCode::FAILURE;
+            }
+        };
+        let admin = Admin {
+            state: Arc::clone(&mutex),
+            guard: Arc::clone(&guard),
+        };
+        tokio::spawn(admin::serve(listener, admin));
+    }
 
     let turn: turn::SharedTurn = Arc::new(turn);
     let shutdown = Shutdown::new();
     let handle = Handle::new();
-    let app = Router::new()
-        .route("/health", get(api::health_check))
-        .route("/rooms", post(api::create_room))
-        .route("/rooms/{room_id}", delete(api::close_room))
-        .route("/room/{room_id}", get(api::get_html))
-        .route("/ws/host/{room_id}", get(host::ws_host))
-        .route("/ws/viewer/{room_id}", get(viewer::ws_viewer))
-        .layer(Extension(Arc::new(room_secret)))
-        .layer(Extension(turn))
-        .layer(Extension(shutdown.clone()))
-        .layer(Extension(keepalive::KeepaliveTiming::default()))
-        .with_state(mutex);
+    let app = routes(Arc::clone(&guard), Arc::new(room_secret), turn, &shutdown).with_state(mutex);
 
     // One count shared by every listener: the limit is per client IP, whatever the port
-    let limit = limits::IpLimit::new(max_connections_per_ip);
+    let limit = limits::IpLimit::new(max_connections_per_ip, max_connections, guard);
     let serving = async {
         match tls {
             Some(paths) => {
@@ -121,6 +159,31 @@ async fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
+/// The server's routes, with what they need but the rooms.
+fn routes(
+    guard: Arc<Guard>,
+    room_secret: Arc<Secret>,
+    turn: turn::SharedTurn,
+    shutdown: &Shutdown,
+) -> Router<SharedState> {
+    Router::new()
+        .route("/health", get(api::health_check))
+        .route("/rooms", post(api::create_room))
+        .route("/rooms/{room_id}", delete(api::close_room))
+        .route("/room/{room_id}", get(api::get_html))
+        .route("/ws/host/{room_id}", get(host::ws_host))
+        .route("/ws/viewer/{room_id}", get(viewer::ws_viewer))
+        .layer(Extension(room_secret))
+        .layer(Extension(turn))
+        .layer(Extension(shutdown.clone()))
+        .layer(Extension(keepalive::KeepaliveTiming::default()))
+        .layer(Extension(Arc::clone(&guard)))
+        .layer(axum::middleware::from_fn_with_state(
+            guard,
+            api::check_client,
+        ))
+}
+
 /// Stops every listener: one per server, all stopped together on SIGTERM/SIGINT.
 type Handle = axum_server::Handle<SocketAddr>;
 
@@ -143,7 +206,7 @@ async fn serve_plain(
     limits::plain_server(listen(addr)?, limit, limits::HEADER_READ_TIMEOUT)
         .map_err(|e| e.to_string())?
         .handle(handle)
-        .serve(app.into_make_service())
+        .serve(app.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .map_err(|e| e.to_string())
 }
@@ -191,7 +254,7 @@ async fn serve_https(
             None
         }
     };
-    let https = https.serve(app.into_make_service());
+    let https = https.serve(app.into_make_service_with_connect_info::<SocketAddr>());
     let result = match acme {
         Some(acme) => tokio::select! {
             r = https => r,

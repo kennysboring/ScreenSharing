@@ -1,10 +1,17 @@
 //! State of all rooms and the rules that change it: expiring rooms, registering the host and
 //! removing viewers.
 
+use crate::guard::{Guard, Place};
+use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use common::{Call, IceServer, ServerToHost, ServerToViewer, ViewerId};
+use futures_util::{
+    SinkExt, StreamExt,
+    stream::{SplitSink, SplitStream},
+};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ffi::OsStr,
+    net::IpAddr,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -48,9 +55,25 @@ pub fn room_max_lifetime(value: Option<&OsStr>) -> Result<Duration, String> {
 pub struct Host {
     pub id: Uuid,
     pub sender: Sender<ServerToHost>,
+    pub ip: IpAddr,
 }
+
+pub struct Viewer {
+    pub sender: Sender<ServerToViewer>,
+    pub ip: IpAddr,
+    /// Its call: the ICE username fragment of the last offer the host sent it. Only the two of them
+    /// know it, so who comes back with it is who had this place
+    pub call: Option<String>,
+}
+
 pub struct Room {
-    pub viewers: HashMap<ViewerId, Sender<ServerToViewer>>,
+    /// What the administrator knows it by: the id is the key to the room, and is never shown
+    pub number: u32,
+    /// Who made it: the limits by address count it as theirs
+    pub maker: IpAddr,
+    pub viewers: HashMap<ViewerId, Viewer>,
+    /// The latest calls of this room, those that ended too: see [`Room::had`]
+    pub past_calls: VecDeque<String>,
     /// The call that a viewer who came back said it had (only those here now)
     pub calls: HashMap<ViewerId, Call>,
     pub next_viewer_id: u32,
@@ -61,17 +84,79 @@ pub struct Room {
     pub created: Instant,
 }
 
+/// Calls a room remembers: many times the 5 viewers it has.
+const PAST_CALLS: usize = 64;
+
+impl Room {
+    /// A new one, still without its host.
+    pub fn new(number: u32, maker: IpAddr, host_token: Uuid) -> Self {
+        Self {
+            number,
+            maker,
+            viewers: HashMap::new(),
+            past_calls: VecDeque::new(),
+            calls: HashMap::new(),
+            next_viewer_id: 0,
+            host: None,
+            host_token,
+            host_absent_since: Some(Instant::now()),
+            created: Instant::now(),
+        }
+    }
+
+    /// The host calls this viewer, with an offer of this ICE username fragment.
+    pub fn called(&mut self, id: ViewerId, ufrag: &str) {
+        let Some(viewer) = self.viewers.get_mut(&id) else {
+            return;
+        };
+        viewer.call = Some(ufrag.to_owned());
+        if self.past_calls.len() >= PAST_CALLS {
+            self.past_calls.pop_front();
+        }
+        self.past_calls.push_back(ufrag.to_owned());
+    }
+
+    /// Whether this call was one of this room's: a viewer coming back, not a new one.
+    pub fn had(&self, call: &Call) -> bool {
+        self.past_calls.contains(&call.id)
+    }
+
+    /// Whether it is from there that it is transmitted, or was made.
+    pub fn is_from(&self, place: Place) -> bool {
+        let host = self.host.as_ref().map(|host| host.ip);
+        Place::of(self.maker) == place || host.is_some_and(|ip| Place::of(ip) == place)
+    }
+
+    pub fn viewers_from(&self, place: Place) -> usize {
+        let all = self.viewers.values();
+        all.filter(|viewer| Place::of(viewer.ip) == place).count()
+    }
+}
+
 pub struct AllRooms(pub HashMap<String, Room>);
+
+impl AllRooms {
+    pub fn made_from(&self, place: Place) -> usize {
+        let all = self.0.values();
+        all.filter(|room| Place::of(room.maker) == place).count()
+    }
+
+    pub fn viewers_from(&self, place: Place) -> usize {
+        self.0.values().map(|room| room.viewers_from(place)).sum()
+    }
+}
 
 pub type SharedState = Arc<Mutex<AllRooms>>;
 
 /// Every minute, removes the rooms whose host has been away for longer than the grace period,
-/// and the rooms older than `max_lifetime` (their WebSockets close with a reason).
-pub async fn sweep_expired_rooms(state: SharedState, max_lifetime: Duration) {
+/// and the rooms older than `max_lifetime` (their WebSockets close with a reason). The guard forgets
+/// what is over too.
+pub async fn sweep_expired_rooms(state: SharedState, guard: Arc<Guard>, max_lifetime: Duration) {
     let mut timer = time::interval(SWEEP_INTERVAL);
 
     loop {
         timer.tick().await;
+        guard.sweep();
         {
             // .lock() in
             let mut guard = state.lock().unwrap();
@@ -112,7 +197,7 @@ fn close_expired(room: &Room) {
         let _ = host.sender.try_send(ServerToHost::RoomExpired);
     }
     for viewer in room.viewers.values() {
-        let _ = viewer.try_send(ServerToViewer::RoomExpired);
+        let _ = viewer.sender.try_send(ServerToViewer::RoomExpired);
     }
 }
 
@@ -124,16 +209,68 @@ pub fn close_room(rooms: &mut HashMap<String, Room>, room_id: &str) {
         return;
     };
     for viewer in room.viewers.values() {
-        let _ = viewer.try_send(ServerToViewer::RoomClosed);
+        let _ = viewer.sender.try_send(ServerToViewer::RoomClosed);
+    }
+}
+
+/// Removes the rooms that `which` picks, by the administrator's order, and says how many. The host is
+/// first told that every viewer left, so its program stops sending to them, and then its WebSocket
+/// and theirs find no room, and end with [`common::CLOSE_ENDED`]: the caller has already told the
+/// guard to remember it.
+pub fn end_rooms(rooms: &mut HashMap<String, Room>, which: impl Fn(&Room) -> bool) -> usize {
+    let before = rooms.len();
+    rooms.retain(|_id, room| {
+        if !which(room) {
+            return true;
+        }
+        let viewers: Vec<ViewerId> = room.viewers.keys().copied().collect();
+        for id in viewers {
+            put_out(room, id);
+        }
+        false
+    });
+    before - rooms.len()
+}
+
+/// Removes a viewer for good: the host's program ends its connection.
+pub fn put_out(room: &mut Room, id: ViewerId) {
+    if room.viewers.remove(&id).is_none() {
+        return;
+    }
+    room.calls.remove(&id);
+    if let Some(host) = &room.host {
+        let _ = host.sender.try_send(ServerToHost::ViewerLeft {
+            viewer_id: id,
+            lost: false,
+        });
     }
 }
 
 /// A WebSocket close frame with an application code and reason.
-pub fn close_message((code, reason): (u16, &str)) -> axum::extract::ws::Message {
-    axum::extract::ws::Message::Close(Some(axum::extract::ws::CloseFrame {
+pub fn close_message((code, reason): (u16, &str)) -> Message {
+    Message::Close(Some(CloseFrame {
         code,
         reason: reason.into(),
     }))
+}
+
+/// Closes a WebSocket whose room the administrator ended, and waits a little for the other side to:
+/// closed with something of it still unread, the connection would be reset, and the reason lost.
+pub async fn say_ended(
+    sink: &mut SplitSink<WebSocket, Message>,
+    stream: &mut SplitStream<WebSocket>,
+) {
+    let _ = sink.send(close_message(common::CLOSE_ENDED)).await;
+    let rest = async { while let Some(Ok(_)) = stream.next().await {} };
+    let _ = time::timeout(Duration::from_secs(1), rest).await;
+}
+
+pub fn message_size(message: &Message) -> usize {
+    match message {
+        Message::Text(text) => text.len(),
+        Message::Binary(data) | Message::Ping(data) | Message::Pong(data) => data.len(),
+        Message::Close(_) => 0,
+    }
 }
 
 /// `lost`: its page did not close the WebSocket itself.
@@ -160,6 +297,7 @@ pub fn remove_viewer(state: &SharedState, room_id: &str, id: ViewerId, lost: boo
 /// have to call.
 pub fn register_host(
     room: &mut Room,
+    ip: IpAddr,
     ice_servers: Option<Vec<IceServer>>,
 ) -> (Receiver<ServerToHost>, Uuid) {
     let id = Uuid::new_v4();
@@ -175,7 +313,7 @@ pub fn register_host(
     let calls = Some(calls.collect());
     let _ = sender.try_send(ServerToHost::ViewerList { viewers, calls });
 
-    room.host = Some(Host { id, sender });
+    room.host = Some(Host { id, sender, ip });
     room.host_absent_since = None;
     (receiver, id)
 }
@@ -197,7 +335,7 @@ pub fn unregister_host(room: &mut Room, id_host: Uuid, now: Instant) {
     room.host_absent_since = Some(now);
 
     for viewer in room.viewers.values() {
-        let _ = viewer.try_send(ServerToViewer::HostUnavailable);
+        let _ = viewer.sender.try_send(ServerToViewer::HostUnavailable);
     }
 }
 
@@ -207,13 +345,18 @@ mod tests {
 
     fn room_with(host_absent_since: Option<Instant>) -> Room {
         Room {
-            viewers: HashMap::new(),
-            calls: HashMap::new(),
-            next_viewer_id: 0,
-            host: None,
-            host_token: Uuid::new_v4(),
             host_absent_since,
-            created: Instant::now(),
+            ..Room::new(1, IP, Uuid::new_v4())
+        }
+    }
+
+    const IP: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    fn viewer(sender: Sender<ServerToViewer>) -> Viewer {
+        Viewer {
+            sender,
+            ip: IP,
+            call: None,
         }
     }
 
@@ -239,8 +382,9 @@ mod tests {
         old.host = Some(Host {
             id: Uuid::new_v4(),
             sender: host_tx,
+            ip: IP,
         });
-        old.viewers.insert(ViewerId(0), viewer_tx);
+        old.viewers.insert(ViewerId(0), viewer(viewer_tx));
         let mut young = room_with(None);
         young.created = created + Duration::from_secs(10);
         let mut rooms = HashMap::new();
@@ -359,10 +503,10 @@ mod tests {
         // a sample of 5 elements lowers the chance of accidental ordering to 1 in 120 (1/5!).
         for id in [3, 0, 4, 1, 2] {
             let (tx, _rx) = channel(1);
-            room.viewers.insert(ViewerId(id), tx);
+            room.viewers.insert(ViewerId(id), viewer(tx));
         }
 
-        let (mut rx, _id) = register_host(&mut room, None);
+        let (mut rx, _id) = register_host(&mut room, IP, None);
 
         let msg = rx.try_recv().expect("should receive ViewerList");
         assert_eq!(
@@ -384,7 +528,7 @@ mod tests {
     fn test_register_host_empty_viewers() {
         let mut room = room_with(None);
 
-        let (mut rx, _id) = register_host(&mut room, None);
+        let (mut rx, _id) = register_host(&mut room, IP, None);
 
         let msg = rx.try_recv().expect("should receive an empty ViewerList");
         assert_eq!(
@@ -403,7 +547,7 @@ mod tests {
         assert!(room.host.is_none());
         assert!(room.host_absent_since.is_some());
 
-        let (_rx, id) = register_host(&mut room, None);
+        let (_rx, id) = register_host(&mut room, IP, None);
 
         assert!(is_current_host(&room, id));
         assert_eq!(room.host_absent_since, None);
@@ -415,8 +559,8 @@ mod tests {
 
         let mut room = room_with(None);
 
-        let (mut rx1, id1) = register_host(&mut room, None);
-        let (_rx2, id2) = register_host(&mut room, None);
+        let (mut rx1, id1) = register_host(&mut room, IP, None);
+        let (_rx2, id2) = register_host(&mut room, IP, None);
 
         assert_ne!(id1, id2);
         assert!(is_current_host(&room, id2));
@@ -442,12 +586,12 @@ mod tests {
         let mut room = room_with(None);
         assert!(!is_current_host(&room, Uuid::new_v4()));
 
-        let (_rx1, id1) = register_host(&mut room, None);
+        let (_rx1, id1) = register_host(&mut room, IP, None);
         assert!(is_current_host(&room, id1));
         assert!(!is_current_host(&room, Uuid::new_v4()));
 
         // After a replacement, only the newest connection is the current host
-        let (_rx2, id2) = register_host(&mut room, None);
+        let (_rx2, id2) = register_host(&mut room, IP, None);
         assert!(!is_current_host(&room, id1));
         assert!(is_current_host(&room, id2));
     }
@@ -456,8 +600,8 @@ mod tests {
     fn test_unregister_host_current_host_leaves() {
         let mut room = room_with(None);
         let (viewer_tx, mut viewer_rx) = channel(4);
-        room.viewers.insert(ViewerId(0), viewer_tx);
-        let (_rx, id) = register_host(&mut room, None);
+        room.viewers.insert(ViewerId(0), viewer(viewer_tx));
+        let (_rx, id) = register_host(&mut room, IP, None);
 
         let now = Instant::now();
         unregister_host(&mut room, id, now);
@@ -473,9 +617,9 @@ mod tests {
 
         let mut room = room_with(None);
         let (viewer_tx, mut viewer_rx) = channel(4);
-        room.viewers.insert(ViewerId(0), viewer_tx);
-        let (_rx1, id1) = register_host(&mut room, None);
-        let (mut rx2, id2) = register_host(&mut room, None);
+        room.viewers.insert(ViewerId(0), viewer(viewer_tx));
+        let (_rx1, id1) = register_host(&mut room, IP, None);
+        let (mut rx2, id2) = register_host(&mut room, IP, None);
 
         // The replaced connection ends after the new host registered
         unregister_host(&mut room, id1, Instant::now());
@@ -499,7 +643,7 @@ mod tests {
     fn test_unregister_host_lets_room_expire() {
         let mut rooms = HashMap::new();
         let mut room = room_with(None);
-        let (_rx, id) = register_host(&mut room, None);
+        let (_rx, id) = register_host(&mut room, IP, None);
 
         let left_at = Instant::now();
         unregister_host(&mut room, id, left_at);

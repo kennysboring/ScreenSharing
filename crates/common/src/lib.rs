@@ -162,6 +162,9 @@ pub const CLOSE_ROOM_CLOSED: (u16, &str) = (4002, "room closed");
 /// longer does. There is nothing to try again, but a video it still gets may go on: a server that
 /// started again knows none of its rooms.
 pub const CLOSE_NO_ROOM: (u16, &str) = (4002, "no such room");
+/// The same code again: the server's administrator closed the room, or put this one out. The viewer
+/// page ends at once, whatever it was showing; the streamer gets it too.
+pub const CLOSE_ENDED: (u16, &str) = (4002, "ended by the administrator");
 /// WebSocket close code and reason when the signaling server stops (1001 "going away"): the
 /// viewer page and the streamer reconnect with their backoff.
 pub const CLOSE_SERVER_SHUTTING_DOWN: (u16, &str) = (1001, "server shutting down");

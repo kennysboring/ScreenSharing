@@ -24,6 +24,7 @@ stages: the web server first, coturn later. This file has the reasons and the me
 | `coturn/turnserver.conf.template` | `/etc/coturn/turnserver.conf.template` (fill in the IPs) |
 | `coturn/coturn-screensharing.conf` | `/etc/systemd/system/coturn.service.d/screensharing.conf` |
 | `scripts/*.sh` | `/usr/local/lib/screensharing/` (mode 0755, owner root) |
+| `tests/*.sh` | nowhere: they test the scripts on any machine, without touching it |
 
 ## Network
 
@@ -357,8 +358,15 @@ in one direction, as video is. `max-bps` counts each direction apart, so a clien
 both reaches twice that (960 Mbit/s, 432 GB/h). At 216 GB/h the 90 GB last 25 minutes:
 the cutoff, not coturn, is what bounds the month's bill.
 
-The cutoff checks every minute (`AccuracySec=1s`), so the month can end over the 90 GB by what
-leaves in one interval: **3.6 GB at 480 Mbit/s, 7.2 GB at 960**, still under the 100 GB free.
+The cutoff checks every 15 s (`AccuracySec=1s`), so the month can go over the 90 GB by what leaves
+in one interval: **0.9 GB at 480 Mbit/s, 1.8 GB at 960**. That stays under the 95 GB of the second
+limit, which leaves the 5 GB in between to the signaling server alone.
+
+**Why 40 and not more: the relay has 41 ports,** 49160-49200, and each allocation takes one.
+Measured on 4.6.1 with this template, clients on UDP and TLS: 40 accepted, on 40 different ports,
+and the 41st refused (486); freed, the same again. With `total-quota=80` only 41 fit, and the rest
+get 508: the ports, not the quota, are the limit then. At the 2 allocations a browser opens, 40 are
+**20 browsers**; with the streamer's side opening one more for each, 13 viewers.
 
 **How many viewers fit: the 5 a room admits.** Each viewer gets its own username, shared by the
 two ends of its connection: the browser and the streamer's side (`admit_viewer`, in the
@@ -368,8 +376,63 @@ From webrtc-rs 0.21.1's code, the streamer opens one allocation per IPv4 interfa
 loopback and link-local (Docker bridges and VPNs count), only for the UDP URL: it skips
 `turns:`. With 5 such interfaces that leaves 3 for the browser, which is expected to open 2 (one
 per TURN URL) on a single network; over 8, the extra allocations are refused, not the viewer.
-Not covered: more than one full room at once, and allocations left by a browser that vanished,
-which hold their place until they expire (10 minutes by default).
+Not covered: more than one full room at once with everybody on the relay, and allocations left by a
+browser that vanished, which hold their place until they expire (10 minutes by default).
+
+## Limits
+
+The signaling server counts by the address of the TCP connection, and reads no header for it
+(`X-Forwarded-For` and the like say whatever the client wants). An IPv6 client counts by its /64. A
+refusal costs the client nothing, so whoever keeps trying gets in as soon as there is a place, and
+what one address uses up is never taken from another's: only the limits "in all" are shared.
+
+| At once | Default | Variable (`SCREENSHARING_...`) |
+|---|---|---|
+| Connections of an address | 30 | `MAX_CONNECTIONS_PER_IP` |
+| Connections in all | 1000 | `MAX_CONNECTIONS` |
+| Rooms of an address | 3 | `MAX_ROOMS_PER_IP` |
+| Rooms in all | 30 | `MAX_ROOMS` |
+| Viewers of a room | 5 | `MAX_VIEWERS_PER_ROOM` |
+| Viewers of an address, in every room | 15 | `MAX_VIEWERS_PER_IP` |
+
+| So many at once, then in a time | Default | Variable |
+|---|---|---|
+| Rooms made by an address | `5:20/h` | `RATE_ROOMS` |
+| Viewers let into a room, from everywhere | `20:20/m` | `RATE_JOINS_PER_ROOM` |
+| Viewers let into a room, from one address | `10:10/m` | `RATE_JOINS` |
+| Viewers back in a room, from one address | `30:30/m` | `RATE_RETURNS` |
+| New connections of an address | `120:120/m` | `RATE_CONNECTIONS` |
+| Requests of an address | `120:120/m` | `RATE_REQUESTS` |
+| Viewer pages of an address (19 KB; 65 uncompressed, counted as 3) | `30:30/m` | `RATE_PAGES` |
+| Messages of a host's WebSocket, 4 KB each | `300:20/s` | `RATE_HOST_MESSAGES` |
+| Messages of a viewer's | `60:5/s` | `RATE_VIEWER_MESSAGES` |
+
+They go in `/etc/screensharing/signaling.env`, and a restart applies them. A value that cannot be
+read keeps the server from starting, and the journal says which.
+
+What they answer: a connection too many is closed before TLS; requests and pages get 429; a room gets
+503, which the streamer shows as a full server; a viewer gets 503, and its page tries again. Messages
+over the rate are not refused: that WebSocket is read more slowly.
+
+**Coming back is not coming in.** A viewer whose network went away without a word takes its own place
+when it returns, even in a full room and before the server noticed: it says which call it had, which
+only it and the host know. Those returns have a rate of their own.
+
+## The admin command
+
+`signaling-server admin` (RUNBOOK, A.4) reaches the running server through
+`/run/screensharing/admin.sock`, never the network. Its directory is closed to all but root and the
+service's user, and the server asks the kernel who is calling and answers root alone. A room goes by
+a number, which a restart changes; neither its link nor its id is ever shown.
+
+A closed room is remembered (a hash of its id) for as long as a room can live, so its viewers are
+told that it is over and the streamer is answered 410 instead of 404: on a 404 it would make another
+room by itself. The blocks and those hashes are in `/var/lib/screensharing/signaling/blocks`; if
+that file cannot be read, the server starts without blocks, sets it aside as `blocks.broken` and says
+so in the journal.
+
+What it cannot do: the video goes straight from the streamer to its viewers, or through coturn. The
+pages end it and so does the streamer's program, but altered ones would not.
 
 ## If something fails
 
@@ -391,7 +454,10 @@ which hold their place until they expire (10 minutes by default).
   `exit 0` means both copies were replaced and the running services told to reload. It is safe
   to repeat.
 - **Traffic:** at 90 GB sent in the month (AWS gives 100 GB free) `traffic-cutoff` stops
-  coturn. Relayed viewers then fail; direct ones keep working. Start coturn again by hand next
-  month.
+  coturn: relayed viewers then fail, direct ones keep working. At 95 GB it stops the signaling
+  server too: nobody transmits or comes in, and who already watches directly goes on. Both start
+  again by themselves when the month turns (UTC), or within 15 s of a higher limit in
+  `traffic-cutoff.service`. What it did is in the journal (`journalctl -t traffic-cutoff`). It only
+  starts what it stopped: to keep coturn off, `systemctl disable --now coturn`.
 - **Secrets:** to change one, write the new file in `/etc/credstore` and restart the service
   (credentials are read at start); a new room secret also goes to the streamer.

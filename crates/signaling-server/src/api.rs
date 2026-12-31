@@ -1,23 +1,45 @@
 //! Plain HTTP routes: health check, creating and closing a room, and the viewer page.
 
 use crate::{
+    guard::{Guard, Place},
     host::{extract_token, host_token_matches},
     rooms::{self, Room, SharedState},
 };
 use axum::{
     Extension, Json,
-    extract::{Path, State},
+    extract::{ConnectInfo, Path, Request, State},
     http::{
         HeaderMap, StatusCode,
-        header::{AUTHORIZATION, CACHE_CONTROL, REFERRER_POLICY},
+        header::{
+            ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONTENT_ENCODING, REFERRER_POLICY, VARY,
+        },
     },
-    response::{Html, IntoResponse},
+    middleware::Next,
+    response::{Html, IntoResponse, Response},
 };
 use common::{CreateRoomResponse, secret::Secret};
-use std::{collections::HashMap, sync::Arc, time::Instant};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, LazyLock},
+};
 use uuid::Uuid;
 
-const MAX_ROOMS: usize = 10;
+/// Before every route: nothing for a blocked address (a connection from before the block may still be
+/// open), nor for one that asks too much.
+pub async fn check_client(
+    State(guard): State<Arc<Guard>>,
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if guard.is_blocked(from.ip()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !guard.may_ask(from.ip()) {
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
+    next.run(request).await
+}
 
 pub async fn health_check() -> &'static str {
     "alive"
@@ -32,9 +54,12 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
         .strip_prefix("Bearer ")
 }
 
-/// Creates a room, only for a client that sends the room secret.
+/// Creates a room, only for a client that sends the room secret. Whatever the limit, the answer is the
+/// 503 of a full server: programs of today know no other.
 pub async fn create_room(
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
     State(state): State<SharedState>,
+    Extension(guard): Extension<Arc<Guard>>,
     Extension(secret): Extension<Arc<Secret>>,
     headers: HeaderMap,
 ) -> Result<Json<CreateRoomResponse>, StatusCode> {
@@ -51,24 +76,21 @@ pub async fn create_room(
 
     {
         // .lock in
-        let mut guard = state.lock().unwrap();
-
-        if guard.0.len() >= MAX_ROOMS {
+        let mut rooms = state.lock().unwrap();
+        // Asked with the rooms held, as the administrator's orders are: none comes in between
+        if guard.is_blocked(from.ip()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let limits = &guard.limits;
+        if rooms.0.len() >= limits.rooms
+            || rooms.made_from(Place::of(from.ip())) >= limits.rooms_per_ip
+            // Last: what is refused above takes nothing from it
+            || !guard.may_make_room(from.ip())
+        {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
-
-        guard.0.insert(
-            room_id,
-            Room {
-                viewers: HashMap::new(),
-                calls: HashMap::new(),
-                next_viewer_id: 0,
-                host: None,
-                host_token,
-                host_absent_since: Some(Instant::now()),
-                created: Instant::now(),
-            },
-        );
+        let room = Room::new(guard.next_number(), from.ip(), host_token);
+        rooms.0.insert(room_id, room);
     } // .lock out
 
     Ok(Json(response))
@@ -98,24 +120,79 @@ pub async fn close_room(
 
 /// The viewer page. Its URL holds the room id, the only key to the room: no Referer carries it
 /// to other sites, and no cache keeps the page.
-pub async fn get_html() -> impl IntoResponse {
-    (
-        [
-            (REFERRER_POLICY, "no-referrer"),
-            (CACHE_CONTROL, "no-store"),
-        ],
-        Html(include_str!("../static/index.html")),
-    )
+pub async fn get_html(
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
+    Extension(guard): Extension<Arc<Guard>>,
+    headers: HeaderMap,
+) -> Response {
+    let compressed = takes_gzip(&headers);
+    if !guard.may_get_page(from.ip(), compressed) {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            "muitas visitas deste endereço, tente de novo em um minuto",
+        )
+            .into_response();
+    }
+    let headers = [
+        (REFERRER_POLICY, "no-referrer"),
+        (CACHE_CONTROL, "no-store"),
+        (VARY, "accept-encoding"),
+    ];
+    if compressed {
+        let page = Html(PAGE_GZIP.as_slice());
+        (headers, [(CONTENT_ENCODING, "gzip")], page).into_response()
+    } else {
+        (headers, Html(PAGE)).into_response()
+    }
+}
+
+const PAGE: &str = include_str!("../static/index.html");
+
+/// Compressed once: a third of the traffic of every visit.
+static PAGE_GZIP: LazyLock<Vec<u8>> = LazyLock::new(|| {
+    use std::io::Write;
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    // Writing to memory does not fail
+    let _ = gzip.write_all(PAGE.as_bytes());
+    gzip.finish().unwrap_or_default()
+});
+
+/// Whether the client takes gzip (RFC 9110, 12.5.3), as every browser does.
+fn takes_gzip(headers: &HeaderMap) -> bool {
+    let mut all = headers.get_all(ACCEPT_ENCODING).iter();
+    all.any(|value| {
+        value.to_str().unwrap_or_default().split(',').any(|coding| {
+            let (name, weight) = coding.split_once(';').unwrap_or((coding, ""));
+            let refused = weight
+                .trim()
+                .strip_prefix("q=")
+                .is_some_and(|q| q.trim().parse::<f32>().map_or(true, |q| q <= 0.0));
+            name.trim().eq_ignore_ascii_case("gzip") && !refused
+        })
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rooms::AllRooms;
+    use crate::{
+        guard::Limits,
+        rooms::{AllRooms, Viewer},
+    };
     use axum::http::HeaderValue;
-    use std::sync::Mutex;
+    use std::{collections::HashMap, net::IpAddr, sync::Mutex, time::Duration};
 
     const SECRET: &str = "test-room-secret-0123456789abcdefghij";
+
+    /// The client `n`, each its own address.
+    fn client(n: u32) -> ConnectInfo<SocketAddr> {
+        let ip = std::net::Ipv4Addr::from(0xc000_0200 + n);
+        ConnectInfo((ip, 50_000).into())
+    }
+
+    fn guard() -> Arc<Guard> {
+        Arc::new(Guard::new(Limits::default(), Duration::from_secs(3600)))
+    }
 
     fn setup() -> (SharedState, Arc<Secret>) {
         let state: SharedState = Arc::new(Mutex::new(AllRooms(HashMap::new())));
@@ -132,8 +209,20 @@ mod tests {
     }
 
     async fn create(state: &SharedState, secret: &Arc<Secret>, auth: Option<&str>) -> StatusCode {
+        create_from(1, &guard(), state, secret, auth).await
+    }
+
+    async fn create_from(
+        n: u32,
+        guard: &Arc<Guard>,
+        state: &SharedState,
+        secret: &Arc<Secret>,
+        auth: Option<&str>,
+    ) -> StatusCode {
         match create_room(
+            client(n),
             State(Arc::clone(state)),
+            Extension(Arc::clone(guard)),
             Extension(Arc::clone(secret)),
             headers(auth),
         )
@@ -161,7 +250,9 @@ mod tests {
     async fn made(state: &SharedState, secret: &Arc<Secret>) -> (String, String) {
         let auth = headers(Some(&format!("Bearer {SECRET}")));
         let made = create_room(
+            client(1),
             State(Arc::clone(state)),
+            Extension(guard()),
             Extension(Arc::clone(secret)),
             auth,
         )
@@ -181,7 +272,12 @@ mod tests {
         let (sender, mut viewer) = tokio::sync::mpsc::channel(1);
         let add = |guard: &mut AllRooms| {
             let room = guard.0.get_mut(&room).unwrap();
-            room.viewers.insert(common::ViewerId(0), sender);
+            let viewer = Viewer {
+                sender,
+                ip: IpAddr::from([192, 0, 2, 9]),
+                call: None,
+            };
+            room.viewers.insert(common::ViewerId(0), viewer);
         };
         add(&mut state.lock().unwrap());
 
@@ -211,21 +307,23 @@ mod tests {
     #[tokio::test]
     async fn test_a_closed_room_leaves_its_place() {
         let (state, secret) = setup();
-        for _ in 0..3 * MAX_ROOMS {
+        for _ in 0..90 {
             let (room, owner) = made(&state, &secret).await;
             close(&state, &room, Some(&owner)).await;
         }
         let auth = format!("Bearer {SECRET}");
-        for _ in 0..MAX_ROOMS {
-            assert_eq!(create(&state, &secret, Some(&auth)).await, StatusCode::OK);
+        let guard = guard();
+        for n in 0..30 {
+            let made = create_from(n, &guard, &state, &secret, Some(&auth)).await;
+            assert_eq!(made, StatusCode::OK);
         }
-        let full = create(&state, &secret, Some(&auth)).await;
+        let full = create_from(30, &guard, &state, &secret, Some(&auth)).await;
         assert_eq!(full, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]
     async fn test_viewer_page_headers() {
-        let response = get_html().await.into_response();
+        let response = get_html(client(1), Extension(guard()), HeaderMap::new()).await;
         assert_eq!(response.status(), StatusCode::OK);
         let headers = response.headers();
         assert_eq!(headers[REFERRER_POLICY], "no-referrer");
@@ -236,6 +334,94 @@ mod tests {
                 .unwrap()
                 .starts_with("text/html")
         );
+    }
+
+    #[tokio::test]
+    async fn test_the_page_is_compressed_for_who_takes_it() {
+        use std::io::Read;
+        let cases = [
+            ("gzip, deflate, br, zstd", true),
+            ("br;q=1.0, GZIP;q=0.5", true),
+            ("br", false),
+            ("gzip;q=0", false),
+            ("", false),
+        ];
+        for (accepted, compressed) in cases {
+            let mut headers = HeaderMap::new();
+            headers.insert(ACCEPT_ENCODING, HeaderValue::from_static(accepted));
+            let page = get_html(client(1), Extension(guard()), headers).await;
+            assert_eq!(page.status(), StatusCode::OK);
+            assert_eq!(page.headers()[VARY], "accept-encoding");
+            assert_eq!(page.headers()[CACHE_CONTROL], "no-store");
+            let coding = page.headers().get(CONTENT_ENCODING);
+            assert_eq!(
+                coding.is_some_and(|c| c == "gzip"),
+                compressed,
+                "{accepted}"
+            );
+            let body = axum::body::to_bytes(page.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            if compressed {
+                assert!(
+                    body.len() * 3 < PAGE.len(),
+                    "{} of {}",
+                    body.len(),
+                    PAGE.len()
+                );
+                let mut whole = String::new();
+                let mut gzip = flate2::read::GzDecoder::new(&body[..]);
+                gzip.read_to_string(&mut whole).unwrap();
+                assert_eq!(whole, PAGE);
+            } else {
+                assert_eq!(body, PAGE.as_bytes());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_one_address_has_3_rooms_and_the_others_theirs() {
+        let (state, secret) = setup();
+        let guard = guard();
+        let auth = format!("Bearer {SECRET}");
+        for (n, expected) in [(1, StatusCode::OK), (2, StatusCode::OK)] {
+            for _ in 0..3 {
+                let made = create_from(n, &guard, &state, &secret, Some(&auth)).await;
+                assert_eq!(made, expected);
+            }
+            // Refused however often, without a word to the others
+            for _ in 0..50 {
+                let more = create_from(n, &guard, &state, &secret, Some(&auth)).await;
+                assert_eq!(more, StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        assert_eq!(rooms(&state), 6);
+        let numbers: std::collections::HashSet<u32> = state
+            .lock()
+            .unwrap()
+            .0
+            .values()
+            .map(|room| room.number)
+            .collect();
+        assert_eq!(numbers.len(), 6, "each its own");
+    }
+
+    /// Blocked just after its request came in, before the room was made.
+    #[tokio::test]
+    async fn test_a_blocked_address_makes_no_room() {
+        let (state, secret) = setup();
+        let guard = guard();
+        let block = crate::guard::Block {
+            place: Place::of(client(1).0.ip()),
+            until: crate::guard::unix_now() + 60,
+            reason: String::new(),
+        };
+        guard.block(block).unwrap();
+        let auth = format!("Bearer {SECRET}");
+        for (n, expected) in [(1, StatusCode::FORBIDDEN), (2, StatusCode::OK)] {
+            let made = create_from(n, &guard, &state, &secret, Some(&auth)).await;
+            assert_eq!(made, expected);
+        }
     }
 
     #[tokio::test]

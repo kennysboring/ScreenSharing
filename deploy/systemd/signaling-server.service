@@ -23,6 +23,16 @@ LoadCredential=turn-secret:/etc/credstore/screensharing-turn-secret
 Environment=SCREENSHARING_ROOM_SECRET_FILE=%d/room-secret
 Environment=SCREENSHARING_TURN_SECRET_FILE=%d/turn-secret
 
+# `signaling-server admin ...` reaches the server through this socket: in a directory that only
+# this user and root can enter, and the server answers root alone
+RuntimeDirectory=screensharing
+RuntimeDirectoryMode=0700
+Environment=SCREENSHARING_ADMIN_SOCKET=/run/screensharing/admin.sock
+# The blocked addresses, kept across restarts
+StateDirectory=screensharing/signaling
+StateDirectoryMode=0700
+Environment=SCREENSHARING_BLOCKS_FILE=/var/lib/screensharing/signaling/blocks
+
 # Ports 443 and 80 without running as root
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE

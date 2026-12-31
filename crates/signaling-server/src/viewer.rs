@@ -1,15 +1,17 @@
 //! Viewer WebSocket: adds the viewer to the room, then relays its signaling to the host.
 
+use crate::guard::{Guard, Place, Reading};
 use crate::keepalive::{Keepalive, KeepaliveTiming, Tick};
 use crate::rooms::{
-    CAPACITY_CHANNEL, MAX_MESSAGE_SIZE, Room, SharedState, close_message, remove_viewer,
+    CAPACITY_CHANNEL, MAX_MESSAGE_SIZE, Room, SharedState, Viewer, close_message, message_size,
+    remove_viewer, say_ended,
 };
 use crate::shutdown::{Shutdown, Stopping};
 use crate::turn::{self, SharedTurn};
 use axum::Extension;
 use axum::{
     extract::{
-        Path, Query, State, WebSocketUpgrade,
+        ConnectInfo, Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{
@@ -19,15 +21,17 @@ use axum::{
     response::Response,
 };
 use common::{
-    CLOSE_HOST_UNAVAILABLE, CLOSE_NO_ROOM, CLOSE_ROOM_CLOSED, CLOSE_ROOM_EXPIRED,
+    CLOSE_ENDED, CLOSE_HOST_UNAVAILABLE, CLOSE_NO_ROOM, CLOSE_ROOM_CLOSED, CLOSE_ROOM_EXPIRED,
     CLOSE_SERVER_SHUTTING_DOWN, Call, IceServer, ServerToHost, ServerToViewer, SignalMessage,
     ViewerId, ViewerToServer,
 };
 use futures_util::{SinkExt, StreamExt};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
 use tokio::sync::mpsc::{Receiver, channel, error::TrySendError};
-
-const MAX_VIEWERS_PER_ROOM: usize = 5;
 
 /// Whether a viewer may join a room.
 enum Admission {
@@ -35,7 +39,7 @@ enum Admission {
     Admitted(Receiver<ServerToViewer>, ViewerId),
     /// The room has no host: refused, so waiting viewers do not hold the room's places
     NoHost,
-    /// The room is full, or the host cannot take the news now
+    /// The room is full, its address has its share, or the host cannot take the news now
     Unavailable,
 }
 
@@ -51,23 +55,62 @@ fn returning(query: &HashMap<String, String>) -> Option<Call> {
     })
 }
 
-/// Admits a viewer into `room`, with the `call` it says it had. With TURN, both sides first get the fresh `ice_servers` for
+/// Who comes in, and from where.
+struct Newcomer {
+    ip: IpAddr,
+    /// The viewers there already are from its address, in every room
+    from_there: usize,
+    call: Option<Call>,
+}
+
+/// Admits a viewer into `room`. With TURN, both sides first get the fresh `ice_servers` for
 /// this connection: the host right before ViewerJoined, the viewer as its first message.
+///
+/// Who comes back with its call while its old WebSocket still seems open (a network that went away
+/// says nothing, and the server only notices up to 45 s later) takes its own place, not another.
 fn admit_viewer(
     room: &mut Room,
+    guard: &Guard,
     ice_servers: Option<Vec<IceServer>>,
-    call: Option<Call>,
+    who: Newcomer,
 ) -> Admission {
+    let Newcomer {
+        ip,
+        from_there,
+        call,
+    } = who;
     let Some(host) = &room.host else {
         return Admission::NoHost;
     };
-    if room.viewers.len() >= MAX_VIEWERS_PER_ROOM {
+    let old = call.as_ref().and_then(|call| {
+        let mut all = room.viewers.iter();
+        all.find(|(_, viewer)| viewer.call.as_ref() == Some(&call.id))
+            .map(|(id, viewer)| (*id, viewer.ip))
+    });
+    let place = Place::of(ip);
+    let here = room.viewers.len() - usize::from(old.is_some());
+    let from_there = from_there - usize::from(old.is_some_and(|(_, ip)| Place::of(ip) == place));
+    if here >= guard.limits.viewers_per_room || from_there >= guard.limits.viewers_per_ip {
         return Admission::Unavailable;
     }
     let id = ViewerId(room.next_viewer_id);
-    // A full channel needs 2 free places, IceServers and ViewerJoined
-    if host.sender.capacity() < 2 {
+    // It needs free places for ViewerLeft, IceServers and ViewerJoined
+    if host.sender.capacity() < 3 {
         return Admission::Unavailable;
+    }
+    // Last: what is refused above takes nothing from it
+    let back = call.as_ref().is_some_and(|call| room.had(call));
+    if !guard.may_join(room.number, ip, back) {
+        return Admission::Unavailable;
+    }
+    if let Some((old, _)) = old {
+        // Its WebSocket ends for want of a sender
+        room.viewers.remove(&old);
+        room.calls.remove(&old);
+        let _ = host.sender.try_send(ServerToHost::ViewerLeft {
+            viewer_id: old,
+            lost: true,
+        });
     }
     if let Some(servers) = &ice_servers {
         let _ = host.sender.try_send(ServerToHost::IceServers {
@@ -88,7 +131,12 @@ fn admit_viewer(
     if let Some(servers) = ice_servers {
         let _ = sender.try_send(ServerToViewer::IceServers { servers });
     }
-    room.viewers.insert(id, sender);
+    let viewer = Viewer {
+        sender,
+        ip,
+        call: call.as_ref().map(|call| call.id.clone()),
+    };
+    room.viewers.insert(id, viewer);
     if let Some(call) = call {
         room.calls.insert(id, call);
     }
@@ -115,10 +163,12 @@ fn same_origin(headers: &HeaderMap) -> bool {
 
 #[allow(clippy::too_many_arguments)] // one per extractor
 pub async fn ws_viewer(
+    ConnectInfo(from): ConnectInfo<SocketAddr>,
     Path(room_id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
     State(state): State<SharedState>,
     Extension(turn): Extension<SharedTurn>,
+    Extension(guard): Extension<Arc<Guard>>,
     Extension(shutdown): Extension<Shutdown>,
     Extension(keepalive): Extension<KeepaliveTiming>,
     headers: HeaderMap,
@@ -130,18 +180,30 @@ pub async fn ws_viewer(
     let ice_servers = turn::fresh(&turn);
     let admission = {
         // .lock in
-        let mut guard = state.lock().unwrap();
-        guard
-            .0
-            .get_mut(&room_id)
-            .map(|room| admit_viewer(room, ice_servers, returning(&query)))
+        let mut rooms = state.lock().unwrap();
+        // Asked with the rooms held, as the administrator's orders are: none comes in between
+        if guard.is_blocked(from.ip()) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let who = Newcomer {
+            ip: from.ip(),
+            from_there: rooms.viewers_from(Place::of(from.ip())),
+            call: returning(&query),
+        };
+        let room = rooms.0.get_mut(&room_id);
+        room.map(|room| admit_viewer(room, &guard, ice_servers, who))
     }; // .lock out
 
     let Some(admission) = admission else {
         // Upgraded only to say so: a page is not told the status of a refused WebSocket, and could
         // not tell this from a server that does not answer
-        return Ok(ws.on_upgrade(|mut socket| async move {
-            let _ = socket.send(close_message(CLOSE_NO_ROOM)).await;
+        let why = if guard.has_ended(&room_id) {
+            CLOSE_ENDED
+        } else {
+            CLOSE_NO_ROOM
+        };
+        return Ok(ws.on_upgrade(move |mut socket| async move {
+            let _ = socket.send(close_message(why)).await;
         }));
     };
     match admission {
@@ -150,8 +212,9 @@ pub async fn ws_viewer(
             Ok(ws
                 .max_message_size(MAX_MESSAGE_SIZE)
                 .on_upgrade(move |socket| {
+                    let who = (id, from.ip());
                     web_socket_upgrade_viewer(
-                        socket, receiver, id, state, room_id, stopping, keepalive,
+                        socket, receiver, who, state, room_id, stopping, keepalive, guard,
                     )
                 }))
         }
@@ -166,19 +229,22 @@ pub async fn ws_viewer(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // all it lives with
 async fn web_socket_upgrade_viewer(
     socket: WebSocket,
     mut receiver: Receiver<ServerToViewer>,
-    id: ViewerId,
+    (id, ip): (ViewerId, IpAddr),
     state: SharedState,
     room_id: String,
     mut stopping: Stopping,
     keepalive: KeepaliveTiming,
+    guard: Arc<Guard>,
 ) {
     println!("viewer connected");
 
     let (mut sink, mut stream) = socket.split();
     let mut keepalive = Keepalive::new(keepalive);
+    let mut reading = Reading::new(guard.limits.viewer_messages);
     // Whether the page closed it: it was closed itself, or it is starting again
     let mut left = false;
 
@@ -202,10 +268,20 @@ async fn web_socket_upgrade_viewer(
                         let Ok(serialize) = serde_json::to_string(&msg) else { break; };
                         let Ok(_) = sink.send(Message::Text(serialize.into())).await else { break; };
                     },
-                    None => break,
+                    None => {
+                        // The room is gone, this one was put out, or it is back on another WebSocket
+                        if guard.has_ended(&room_id) || guard.is_blocked(ip) {
+                            say_ended(&mut sink, &mut stream).await;
+                        }
+                        break;
+                    }
                 }
             },
-            ws_stream = stream.next() => {
+            () = tokio::time::sleep_until(reading.until), if !reading.ready() => {}
+            ws_stream = stream.next(), if reading.ready() => {
+                if let Some(Ok(message)) = &ws_stream {
+                    reading.came(message_size(message));
+                }
                 match ws_stream {
                     Some(Ok(Message::Text(msg))) => if !handle_viewer_message(&msg, &state, &room_id, id) {break;},
                     Some(Ok(Message::Pong(_))) => keepalive.pong(),
@@ -271,13 +347,25 @@ mod tests {
 
     fn room(host: Option<Host>) -> Room {
         Room {
-            viewers: HashMap::new(),
-            calls: HashMap::new(),
-            next_viewer_id: 0,
             host,
-            host_token: Uuid::new_v4(),
             host_absent_since: None,
-            created: Instant::now(),
+            ..Room::new(1, HERE, Uuid::new_v4())
+        }
+    }
+
+    const HERE: IpAddr = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+
+    fn guard() -> Arc<Guard> {
+        let limits = crate::guard::Limits::default();
+        Arc::new(Guard::new(limits, std::time::Duration::from_secs(3600)))
+    }
+
+    /// The first viewer of `ip` that comes with `call`.
+    fn from(ip: IpAddr, call: Option<Call>) -> Newcomer {
+        Newcomer {
+            ip,
+            from_there: 0,
+            call,
         }
     }
 
@@ -330,7 +418,7 @@ mod tests {
     fn test_a_room_without_host_refuses_the_viewer_without_taking_a_place() {
         let mut r = room(None);
         assert!(matches!(
-            admit_viewer(&mut r, None, None),
+            admit_viewer(&mut r, &guard(), None, from(HERE, None)),
             Admission::NoHost
         ));
         assert!(r.viewers.is_empty());
@@ -343,8 +431,11 @@ mod tests {
         let mut r = room(Some(Host {
             id: Uuid::new_v4(),
             sender: host_tx,
+            ip: HERE,
         }));
-        let Admission::Admitted(_receiver, id) = admit_viewer(&mut r, None, None) else {
+        let Admission::Admitted(_receiver, id) =
+            admit_viewer(&mut r, &guard(), None, from(HERE, None))
+        else {
             panic!("should be admitted");
         };
         assert_eq!(id, ViewerId(0));
@@ -364,6 +455,7 @@ mod tests {
         let mut r = room(Some(Host {
             id: Uuid::new_v4(),
             sender: host_tx,
+            ip: HERE,
         }));
         let servers = vec![IceServer {
             urls: vec!["turn:203.0.113.7:3478".to_string()],
@@ -371,7 +463,7 @@ mod tests {
             credential: Some("cred".to_string()),
         }];
         let Admission::Admitted(mut viewer_rx, id) =
-            admit_viewer(&mut r, Some(servers.clone()), None)
+            admit_viewer(&mut r, &guard(), Some(servers.clone()), from(HERE, None))
         else {
             panic!("should be admitted");
         };
@@ -394,24 +486,116 @@ mod tests {
         );
     }
 
+    /// A viewer who has the call `id`, and the host's messages up to then read.
+    fn with_call(r: &mut Room, g: &Guard, ip: IpAddr, id: &str) -> ViewerId {
+        let from_there = r.viewers_from(Place::of(ip));
+        let who = Newcomer {
+            ip,
+            from_there,
+            call: None,
+        };
+        let Admission::Admitted(_, viewer) = admit_viewer(r, g, None, who) else {
+            panic!("admitted");
+        };
+        r.called(viewer, id);
+        viewer
+    }
+
+    /// The Wi-Fi of 5 viewers goes and comes back before the server notices, again and again: each
+    /// takes its own place, and no limit is in the way, not even that of joins.
+    #[tokio::test(start_paused = true)]
+    async fn test_5_viewers_back_before_the_server_noticed_take_their_places() {
+        let (host_tx, mut host_rx) = channel(CAPACITY_CHANNEL);
+        let mut r = room(Some(Host {
+            id: Uuid::new_v4(),
+            sender: host_tx,
+            ip: HERE,
+        }));
+        let g = guard();
+        for n in 0..5 {
+            with_call(&mut r, &g, HERE, &format!("call{n}"));
+        }
+        while host_rx.try_recv().is_ok() {}
+        for round in 0..6_u32 {
+            for n in 0..5 {
+                let call = Call {
+                    id: format!("call{n}"),
+                    live: true,
+                };
+                let who = Newcomer {
+                    ip: HERE,
+                    from_there: 15,
+                    call: Some(call.clone()),
+                };
+                let old = ViewerId(round * 5 + n);
+                let Admission::Admitted(_, new) = admit_viewer(&mut r, &g, None, who) else {
+                    panic!("round {round}, viewer {n}");
+                };
+                assert_eq!(new, ViewerId(old.0 + 5));
+                // The host hears of it as it would had the server noticed
+                let left = ServerToHost::ViewerLeft {
+                    viewer_id: old,
+                    lost: true,
+                };
+                let joined = ServerToHost::ViewerJoined {
+                    viewer_id: new,
+                    call: Some(call),
+                };
+                assert_eq!(host_rx.try_recv(), Ok(left));
+                assert_eq!(host_rx.try_recv(), Ok(joined));
+            }
+            assert_eq!(r.viewers.len(), 5);
+        }
+        // A stranger finds it full, and so does a call that is not of this room
+        let stranger = Call {
+            id: "other".to_owned(),
+            live: true,
+        };
+        for call in [None, Some(stranger)] {
+            let refused = admit_viewer(&mut r, &g, None, from(HERE, call));
+            assert!(matches!(refused, Admission::Unavailable));
+        }
+    }
+
+    #[test]
+    fn test_one_address_has_15_viewers_in_all_the_rooms() {
+        let (host_tx, _host_rx) = channel(CAPACITY_CHANNEL);
+        let mut r = room(Some(Host {
+            id: Uuid::new_v4(),
+            sender: host_tx,
+            ip: HERE,
+        }));
+        let g = guard();
+        let who = |from_there| Newcomer {
+            ip: HERE,
+            from_there,
+            call: None,
+        };
+        let refused = admit_viewer(&mut r, &g, None, who(15));
+        assert!(matches!(refused, Admission::Unavailable));
+        let last = admit_viewer(&mut r, &g, None, who(14));
+        assert!(matches!(last, Admission::Admitted(..)));
+    }
+
     #[test]
     fn test_a_full_room_refuses() {
         let (host_tx, _host_rx) = channel(CAPACITY_CHANNEL);
         let mut r = room(Some(Host {
             id: Uuid::new_v4(),
             sender: host_tx,
+            ip: HERE,
         }));
-        for _ in 0..MAX_VIEWERS_PER_ROOM {
+        for _ in 0..5 {
             assert!(matches!(
-                admit_viewer(&mut r, None, None),
+                admit_viewer(&mut r, &guard(), None, from(HERE, None)),
                 Admission::Admitted(..)
             ));
         }
         assert!(matches!(
-            admit_viewer(&mut r, None, None),
+            admit_viewer(&mut r, &guard(), None, from(HERE, None)),
             Admission::Unavailable
         ));
-        assert_eq!(r.viewers.len(), MAX_VIEWERS_PER_ROOM);
+        assert_eq!(r.viewers.len(), 5);
     }
     // ---- Keepalive over a real server and WebSocket clients ----
 
@@ -443,12 +627,14 @@ mod tests {
                 room(Some(Host {
                     id: Uuid::new_v4(),
                     sender: host_tx,
+                    ip: HERE,
                 })),
             )])),
         ));
         let app = Router::new()
             .route("/ws/viewer/{room_id}", get(ws_viewer))
             .layer(Extension(SharedTurn::new(None)))
+            .layer(Extension(guard()))
             .layer(Extension(Shutdown::new()))
             .layer(Extension(KeepaliveTiming {
                 ping_every: std::time::Duration::from_millis(100),
@@ -458,7 +644,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         listener.set_nonblocking(true).expect("nonblocking");
         let addr = listener.local_addr().expect("addr");
-        let limit = crate::limits::IpLimit::new(4);
+        let limit = crate::limits::IpLimit::only(4);
         let handle = axum_server::Handle::new();
         let server = crate::limits::plain_server(
             listener,
@@ -467,7 +653,7 @@ mod tests {
         )
         .expect("server")
         .handle(handle.clone());
-        tokio::spawn(server.serve(app.into_make_service()));
+        tokio::spawn(server.serve(app.into_make_service_with_connect_info::<SocketAddr>()));
         (addr, limit, host_rx, handle, state)
     }
 
@@ -670,7 +856,7 @@ mod tests {
         }
         let mut next = {
             let mut guard = state.lock().unwrap();
-            crate::rooms::register_host(guard.0.get_mut("r").unwrap(), None).0
+            crate::rooms::register_host(guard.0.get_mut("r").unwrap(), HERE, None).0
         };
         assert_eq!(
             next.recv().await,
