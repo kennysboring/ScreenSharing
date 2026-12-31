@@ -1,6 +1,7 @@
 //! Talks to the signaling server: creates and closes the room and opens the host WebSocket, over TLS
 //! (https and wss) unless the server is on this machine or the local network.
 
+use crate::trouble::{Kind, Trouble};
 use common::{CreateRoomResponse, secret::Secret};
 use reqwest::{
     Client, StatusCode, Url,
@@ -159,29 +160,35 @@ pub fn create_room(
     client: &Client,
     url: &str,
     room_secret: &Secret,
-) -> impl Future<Output = Result<CreateRoomResponse, String>> + Send + use<> {
+) -> impl Future<Output = Result<CreateRoomResponse, Trouble>> + Send + use<> {
     let request = client.post(url).bearer_auth(room_secret.expose());
     async move { created(request.send().await).await }
 }
 
-async fn created(answer: reqwest::Result<reqwest::Response>) -> Result<CreateRoomResponse, String> {
+async fn created(
+    answer: reqwest::Result<reqwest::Response>,
+) -> Result<CreateRoomResponse, Trouble> {
+    let silent = |why| Trouble::new(Kind::ServerSilent, why);
     let response = match answer {
         Ok(response) => response,
-        Err(e) => return Err(format!("Server is not responding. Error: {e}")),
+        Err(e) => return Err(silent(format!("Server is not responding. Error: {e}"))),
     };
 
     match response.status() {
         StatusCode::OK => response
             .json::<CreateRoomResponse>()
             .await
-            .map_err(|e| format!("Error: {e}")),
-        StatusCode::SERVICE_UNAVAILABLE => Err("all rooms are full, try again later".to_string()),
-        StatusCode::UNAUTHORIZED => Err(
+            .map_err(|e| silent(format!("Error: {e}"))),
+        StatusCode::SERVICE_UNAVAILABLE => Err(Trouble::new(
+            Kind::ServerFull,
+            "all rooms are full, try again later",
+        )),
+        StatusCode::UNAUTHORIZED => Err(Trouble::new(
+            Kind::ServerRefused,
             "the server refused the room secret (401): check SCREENSHARING_ROOM_SECRET or \
-             SCREENSHARING_ROOM_SECRET_FILE"
-                .to_string(),
-        ),
-        other_status => Err(format!("Error: unexpected status: {other_status}")),
+             SCREENSHARING_ROOM_SECRET_FILE",
+        )),
+        other_status => Err(silent(format!("Error: unexpected status: {other_status}"))),
     }
 }
 
@@ -215,7 +222,7 @@ impl Access {
     pub fn new_room(
         &self,
         room_secret: &Secret,
-    ) -> impl Future<Output = Result<OpenRoom, String>> + Send + use<> {
+    ) -> impl Future<Output = Result<OpenRoom, Trouble>> + Send + use<> {
         let creating = create_room(&self.client, &self.server.rooms_url(), room_secret);
         let access = self.clone();
         async move {
@@ -487,6 +494,8 @@ mod tests {
         let (url, _handle) = spawn_mock_http_server("401 Unauthorized", "text/plain", "").await;
         let client = Client::new();
         let e = create_room(&client, &url, &secret()).await.unwrap_err();
+        assert_eq!(e.kind, Kind::ServerRefused);
+        let e = e.detail;
         assert!(e.contains("refused the room secret"), "{e}");
         assert!(!e.contains(SECRET));
     }
@@ -520,7 +529,8 @@ mod tests {
         let client = Client::new();
         let result = create_room(&client, &url, &secret()).await;
 
-        assert_eq!(result.unwrap_err(), "all rooms are full, try again later");
+        let full = Trouble::new(Kind::ServerFull, "all rooms are full, try again later");
+        assert_eq!(result.unwrap_err(), full);
     }
 
     #[tokio::test]
@@ -531,7 +541,7 @@ mod tests {
         let result = create_room(&client, &url, &secret()).await;
 
         assert_eq!(
-            result.unwrap_err(),
+            result.unwrap_err().detail,
             "Error: unexpected status: 404 Not Found"
         );
     }
@@ -545,7 +555,7 @@ mod tests {
         let result = create_room(&client, &url, &secret()).await;
 
         assert!(result.is_err());
-        assert!(result.unwrap_err().starts_with("Error: "));
+        assert!(result.unwrap_err().detail.starts_with("Error: "));
     }
 
     #[tokio::test]
@@ -558,6 +568,7 @@ mod tests {
         assert!(
             result
                 .unwrap_err()
+                .detail
                 .starts_with("Server is not responding. Error: ")
         );
     }

@@ -30,13 +30,21 @@ const QUESTION: &str = "Mode [1, 2 or 3]: ";
 
 #[cfg_attr(not(feature = "screen"), allow(dead_code))]
 impl Mode {
-    /// The value of `--mode`.
+    /// The value of `--mode`, and the panel's.
     pub fn from_option(text: &str) -> Option<Self> {
         match text {
             "game" => Some(Self::Game),
             "balanced" => Some(Self::Balanced),
             "watch" => Some(Self::Watch),
             _ => None,
+        }
+    }
+
+    pub fn option(self) -> &'static str {
+        match self {
+            Self::Game => "game",
+            Self::Balanced => "balanced",
+            Self::Watch => "watch",
         }
     }
 

@@ -10,20 +10,23 @@ use crate::{
     audio::{AudioSource, SoundThreads},
     encoder_slot::{EncoderSlot, EncoderThread, STOP_LIMIT},
     handshake,
-    panel::{Phase, SharedPanel},
+    panel::{Phase, SharedPanel, Step},
     peer::{STUN_URL, Session, SessionEvents, make_offer},
     signaling::{Access, Line, NoLine, OpenRoom, ServerAddr},
+    trouble::{Kind, Trouble},
     video::{EncodedFrame, FrameSource, TEST_VIDEO_H264_LEVEL, TEST_VIDEO_PATH, start_test_source},
 };
 use common::{Call, HostToServer, ServerToHost, SignalMessage, ViewerId, secret::Secret};
 use futures_util::{
     SinkExt, StreamExt,
+    future::BoxFuture,
     stream::{SplitSink, SplitStream},
 };
 use std::{
     collections::{HashMap, HashSet},
     convert::Infallible,
     future::Future,
+    sync::Arc,
     time::Duration,
 };
 use streamer_client::proactive_idr;
@@ -57,11 +60,14 @@ struct Patience {
     silence: Duration,
     /// Without a server, and nobody watching: there is no reason to go on capturing
     useless: Duration,
+    /// For the server to make the room. From the terminal, however long it takes: a Ctrl+C ends it
+    room: Duration,
 }
 
 impl Default for Patience {
     fn default() -> Self {
         Self {
+            room: Duration::MAX,
             silence: Duration::from_secs(15),
             useless: Duration::from_secs(600),
         }
@@ -70,6 +76,18 @@ impl Default for Patience {
 
 /// A session with its offer.
 type Offered = (String, Session);
+
+/// Starts what gives the frames. What it opens is in [`Held`] from then on.
+pub type StartSource = Arc<
+    dyn for<'a> Fn(
+            &'a Options,
+            broadcast::Sender<EncodedFrame>,
+            &'a EncoderSlot,
+            &'a mut Held,
+        ) -> BoxFuture<'a, Result<FrameSource, Trouble>>
+        + Send
+        + Sync,
+>;
 
 /// What a transmission has to give back.
 #[derive(Default)]
@@ -86,13 +104,15 @@ pub struct Held {
     /// A session being created or closed: a task of its own, so that it is not lost halfway
     changing: JoinSet<Option<Offered>>,
     /// The room being asked for: a task of its own, so that one the server made is not lost
-    asking: JoinSet<Result<OpenRoom, String>>,
+    asking: JoinSet<Result<OpenRoom, Trouble>>,
     room: Option<OpenRoom>,
     server: Option<SplitSink<Line, Message>>,
 }
 
 pub struct Transmission {
     slot: EncoderSlot,
+    /// [`start_source`], or what a test has in its place
+    start_source: StartSource,
     source: Option<FrameSource>,
     audio: Option<AudioSource>,
     stun: Option<&'static str>,
@@ -104,11 +124,26 @@ impl Transmission {
     pub fn new(slot: EncoderSlot) -> Self {
         Self {
             slot,
+            start_source: Arc::new(|options, frames, slot, held| {
+                Box::pin(start_source(options, frames, slot, held))
+            }),
             source: None,
             audio: None,
             stun: Some(STUN_URL),
             patience: Patience::default(),
             held: Held::default(),
+        }
+    }
+
+    /// One started on the panel, where somebody waits to see what happens.
+    pub fn for_panel(slot: EncoderSlot) -> Self {
+        let patience = Patience {
+            room: Duration::from_secs(20),
+            ..Patience::default()
+        };
+        Self {
+            patience,
+            ..Self::new(slot)
         }
     }
 
@@ -123,9 +158,10 @@ impl Transmission {
         &mut self,
         options: &Options,
         start_audio: Option<StartAudio>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Trouble> {
         // No session listens yet, so the first receiver is dropped: sessions subscribe later
         let (frames, _) = broadcast::channel(FRAME_CHANNEL_CAPACITY);
+        let start_source = Arc::clone(&self.start_source);
         let source = start_source(options, frames, &self.slot, &mut self.held).await?;
         // Without sound if it cannot start: the video does not depend on it
         if let Some(start) = start_audio {
@@ -220,7 +256,7 @@ impl Transmission {
         room_secret: &Secret,
         panel: &SharedPanel,
         panel_url: &str,
-    ) -> Result<Infallible, String> {
+    ) -> Result<Infallible, Trouble> {
         let source = self.source.as_ref().ok_or("there is nothing to send")?;
         let audio = self.audio.as_ref();
         let Held {
@@ -233,19 +269,27 @@ impl Transmission {
             ..
         } = &mut self.held;
 
+        panel.lock().unwrap().phase = Phase::Starting(Step::Link);
         let access = Access::new(server)?;
         asking.spawn(access.new_room(room_secret));
-        let asked = asking.join_next().await;
+        let silent = |why| Trouble::new(Kind::ServerSilent, why);
+        let late = |_| silent("Server is not responding: no room in time".to_owned());
+        let by = Instant::now().checked_add(self.patience.room);
+        let by = by.unwrap_or_else(|| Instant::now() + Duration::from_secs(86_400 * 365));
+        let asked = tokio::time::timeout_at(by, asking.join_next());
+        let asked = asked.await.map_err(late)?;
         let room = held_room.insert(asked.ok_or("no room")?.map_err(|e| e.to_string())??);
         // The link holds the room id, the only key to the room: shown on the local panel, never
         // written to the terminal or a log
         println!("room created; the viewer link is on the local panel: {panel_url}");
-        let line = room.connect().await.map_err(|e| match e {
-            NoLine::Failed(why) => why,
-            NoLine::Gone => "the server does not know the room it just made".to_owned(),
+        let line = tokio::time::timeout_at(by, room.connect());
+        let line = line.await.map_err(late)?.map_err(|e| match e {
+            NoLine::Failed(why) => silent(why),
+            NoLine::Gone => silent("the server does not know the room it just made".to_owned()),
         })?;
         panel.lock().unwrap().phase = Phase::Live {
             viewer_link: room.link(),
+            since: std::time::Instant::now(),
         };
         let (sink, stream) = line.split();
         *to_server = Some(sink);
@@ -287,18 +331,19 @@ impl Transmission {
             {
                 let mut panel = panel.lock().unwrap();
                 panel.viewers = watching;
-                panel.server_away = matches!(link, Link::Down(_));
+                panel.set_away(matches!(link, Link::Down(_)));
             }
             if watching > 0 || matches!(link, Link::Up(_)) {
                 useless_since = None;
             } else if useless_since.get_or_insert_with(Instant::now).elapsed()
                 >= self.patience.useless
             {
-                return Err(format!(
+                let why = format!(
                     "no connection to the server for {}, and nobody watching: the capture \
                      stopped. Start again when the server is back",
                     in_words(self.patience.useless)
-                ));
+                );
+                return Err(Trouble::new(Kind::ServerGone, why));
             }
             // A rate change the applier's 1 s interval holds back goes out when it ends, not at the
             // next tick (see `RateApplier`)
@@ -339,7 +384,7 @@ impl Transmission {
                         Err(NoLine::Gone) => {
                             let creating = access.new_room(room_secret);
                             asking.spawn(async {
-                                in_time(creating).await.unwrap_or_else(Err)
+                                in_time(creating).await.unwrap_or_else(|late| Err(late.into()))
                             });
                         }
                         Err(NoLine::Failed(why)) => link.failed(why),
@@ -347,11 +392,13 @@ impl Transmission {
                     continue;
                 }
                 Some(asked) = asking.join_next(), if !asking.is_empty() => {
-                    match asked.unwrap_or_else(|e| Err(e.to_string())) {
+                    match asked.unwrap_or_else(|e| Err(e.to_string().into())) {
                         Ok(new) => {
                             {
                                 let mut panel = panel.lock().unwrap();
-                                panel.phase = Phase::Live { viewer_link: new.link() };
+                                if let Phase::Live { viewer_link, .. } = &mut panel.phase {
+                                    *viewer_link = new.link();
+                                }
                                 panel.link_changes += 1;
                             }
                             println!(
@@ -362,7 +409,7 @@ impl Transmission {
                             names.forget_all();
                             joining.spawn(connect_in_time(held_room.insert(new).clone()));
                         }
-                        Err(why) => link.failed(why),
+                        Err(why) => link.failed(why.detail),
                     }
                     continue;
                 }
@@ -407,7 +454,10 @@ impl Transmission {
                     continue;
                 }
                 why = capture_ended(encoder) => {
-                    return Err(format!("screen capture ended: {why}"));
+                    return Err(Trouble::new(
+                        Kind::Capture,
+                        format!("screen capture ended: {why}"),
+                    ));
                 }
             };
             let text = match message {
@@ -766,12 +816,12 @@ async fn tell(
 }
 
 /// The program's end: stops everything, and waits for the encoder however long it takes. From
-/// `again` on (another signal) nothing else is waited for, and the encoder has what is left of
+/// `again` on (another signal: it says so) nothing else is waited for, and the encoder has what is left of
 /// [`STOP_LIMIT`] since this began: a healthy one ends its frame, and only one that hangs is left
 /// running. The error says that it was.
 pub async fn stop_before_exit(
     mut transmission: Transmission,
-    again: impl Future<Output = &'static str>,
+    again: impl Future<Output = String>,
 ) -> Result<(), String> {
     let deadline = tokio::time::Instant::now() + STOP_LIMIT;
     let encoder = transmission.slot.clone();
@@ -781,17 +831,17 @@ pub async fn stop_before_exit(
         }
         encoder.free().await;
     };
-    let name = tokio::select! {
+    let why = tokio::select! {
         () = stopped => return Ok(()),
-        name = again => name,
+        why = again => why,
     };
     // Whatever was not told to stop yet is, here
     drop(transmission);
     if encoder.is_free() {
-        eprintln!("{name} again: exiting without waiting for the rest");
+        eprintln!("{why}: exiting without waiting for the rest");
         return Ok(());
     }
-    eprintln!("{name} again: waiting only for the encoder");
+    eprintln!("{why}: waiting only for the encoder");
     tokio::time::timeout_at(deadline, encoder.free())
         .await
         .map_err(|_| {
@@ -816,12 +866,12 @@ fn part(
     });
 }
 
-const ROOM_NOT_CLOSED: &str = "the server did not confirm that the room is closed: its link may stay \
+pub const ROOM_NOT_CLOSED: &str = "the server did not confirm that the room is closed: its link may stay \
                                open for some minutes, without a picture";
 
 /// Closes the room, the one still being asked for too. False if it may still be there.
 async fn close_room(
-    mut asking: JoinSet<Result<OpenRoom, String>>,
+    mut asking: JoinSet<Result<OpenRoom, Trouble>>,
     mut room: Option<OpenRoom>,
 ) -> bool {
     while let Some(asked) = asking.join_next().await {
@@ -860,7 +910,7 @@ async fn start_source(
     frames: broadcast::Sender<EncodedFrame>,
     slot: &EncoderSlot,
     held: &mut Held,
-) -> Result<FrameSource, String> {
+) -> Result<FrameSource, Trouble> {
     match options.source {
         SourceKind::File => {
             held.file = Some(start_test_source(
@@ -889,7 +939,7 @@ async fn start_source(
         #[cfg(not(feature = "vaapi"))]
         SourceKind::VaapiTest => {
             drop((frames, slot, held));
-            Err("this build has no VA-API support; rebuild with --features vaapi".to_owned())
+            Err("this build has no VA-API support; rebuild with --features vaapi".into())
         }
         #[cfg(feature = "screen")]
         SourceKind::Screen => {
@@ -913,11 +963,12 @@ async fn start_source(
                 options.allow_unsafe_kernel,
             )
             .await
+            .map_err(Trouble::from)
         }
         #[cfg(not(feature = "screen"))]
         SourceKind::Screen => {
             drop((frames, slot, held));
-            Err("this build has no screen capture; rebuild with --features screen".to_owned())
+            Err("this build has no screen capture; rebuild with --features screen".into())
         }
     }
 }

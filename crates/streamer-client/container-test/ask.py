@@ -1,6 +1,6 @@
 """Asks the panel, as the user that runs this. Says only whether, never what: `link PORT [ADDRESS]`,
-`get PORT PATH HOST`, `change PORT TOKEN_FILE`, `token PORT TOKEN_FILE`, `many PORT COUNT`,
-`churn PORT SECONDS`."""
+`get PORT PATH HOST`, `change PORT TOKEN_FILE`, `order PORT TOKEN_FILE BODY`,
+`token PORT TOKEN_FILE`, `many PORT COUNT`, `churn PORT SECONDS`."""
 
 import json
 import re
@@ -50,12 +50,13 @@ elif what == "token":
     page = get("/")
     with open(rest[0], "w") as f:
         f.write(re.search(r'content="([0-9a-f]{64})"', page)[1])
-elif what == "change":
+elif what in ("change", "order"):
     with open(rest[0]) as f:
         token = f.read()
-    body = '{"id":"x","what":"sound","on":true}'
+    path = "sound" if what == "change" else "order"
+    body = '{"id":"x","what":"sound","on":true}' if what == "change" else rest[1]
     us = f"127.0.0.1:{port}"
-    print(status(ask(f"POST /api/sound HTTP/1.1\r\nHost: {us}\r\nOrigin: http://{us}\r\n"
+    print(status(ask(f"POST /api/{path} HTTP/1.1\r\nHost: {us}\r\nOrigin: http://{us}\r\n"
                      f"X-Panel-Token: {token}\r\nContent-Type: application/json\r\n"
                      f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n{body}")))
 elif what == "many":

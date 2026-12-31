@@ -2,6 +2,7 @@ mod audio;
 #[cfg(all(feature = "audio", feature = "screen"))]
 mod captured_sound;
 mod connection_owner;
+mod desk;
 mod encoder_slot;
 mod feedback;
 mod handshake;
@@ -21,6 +22,7 @@ mod single_instance;
 mod sound_choices;
 mod tls;
 mod transmission;
+mod trouble;
 mod video;
 
 // The pure parts are the library's (see lib.rs)
@@ -49,7 +51,9 @@ const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port
                      [--gop-seconds N] [--forget-screen] [--rate-control cqp|cbr|vbr] \
                      [--bitrate N[k|M]] [--pacer-factor F] [--allow-unsafe-kernel] \
                      [--audio [--audio-exclude PROGRAM]... [--audio-allow PROGRAM]... \
-                     [--audio-allow-mic BROWSER]...]";
+                     [--audio-allow-mic BROWSER]...]\n       \
+                     streamer-client <address> --panel: transmissions are started and stopped on \
+                     the local panel";
 
 /// Rate control of the encoding sources, before the encoder crate's type (it only builds with
 /// the `vaapi` feature).
@@ -113,7 +117,7 @@ enum SourceKind {
 }
 
 /// The command line.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 struct Options {
     addr: String,
     source: SourceKind,
@@ -143,6 +147,8 @@ struct Options {
     audio_allow: Vec<String>,
     /// Browsers to capture even while they use the microphone, by name
     audio_allow_mic: Vec<String>,
+    /// Nothing starts by itself: the local panel commands (see `desk`), and asks for the rest
+    panel: bool,
 }
 
 impl Options {
@@ -187,6 +193,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
         audio_exclude: Vec::new(),
         audio_allow: Vec::new(),
         audio_allow_mic: Vec::new(),
+        panel: false,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -214,6 +221,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
             "--forget-screen" => options.forget_screen = true,
             "--allow-unsafe-kernel" => options.allow_unsafe_kernel = true,
             "--audio" => options.audio = true,
+            "--panel" => options.panel = true,
             "--audio-exclude" | "--audio-allow" | "--audio-allow-mic" => {
                 let name = args
                     .next()
@@ -255,6 +263,21 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
                 options.pacer_factor = Some(factor);
             }
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
+        }
+    }
+    if options.panel {
+        for (given, name) in [
+            (options.mode.is_some(), "--mode"),
+            (options.audio, "--audio"),
+            (options.forget_screen, "--forget-screen"),
+            (options.allow_unsafe_kernel, "--allow-unsafe-kernel"),
+        ] {
+            if given {
+                return Err(format!("{name} does not go with --panel"));
+            }
+        }
+        if options.source != SourceKind::File {
+            return Err("--panel only sends the test file for now".to_owned());
         }
     }
     if options.forget_screen && options.source != SourceKind::Screen {
@@ -302,7 +325,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
 }
 
 /// What starts the sound of `--audio`, on the clock of the video's frames.
-type StartAudio = Box<dyn FnOnce(CaptureClock) -> Result<(AudioSource, SoundThreads), String>>;
+type StartAudio =
+    Arc<dyn Fn(CaptureClock) -> Result<(AudioSource, SoundThreads), String> + Send + Sync>;
 
 /// Checks what `--audio` asks for before anything starts, the portal's dialog above all: an error
 /// here is the command line's, or this build's. With it, what the panel switches.
@@ -321,9 +345,9 @@ fn prepare_audio(options: &Options, panel_url: &str) -> Result<(StartAudio, Pane
             let panel_url = panel_url.to_owned();
             let start = move |clock| {
                 println!("audio: capturing what the programs on this PC play, Discord never");
-                captured_sound::start(&control, clock, panel_url)
+                captured_sound::start(&control, clock, panel_url.clone())
             };
-            return Ok((Box::new(start), sound));
+            return Ok((Arc::new(start), sound));
         }
         #[cfg(not(feature = "screen"))]
         return Err("this build has no screen capture; rebuild with --features screen".to_owned());
@@ -333,7 +357,7 @@ fn prepare_audio(options: &Options, panel_url: &str) -> Result<(StartAudio, Pane
         println!("audio: a test tone, 440 Hz on the left and 1000 Hz on the right");
         audio::start_test_tone(clock)
     };
-    Ok((Box::new(start), None))
+    Ok((Arc::new(start), None))
 }
 
 #[cfg(not(feature = "audio"))]
@@ -389,7 +413,9 @@ async fn main() -> ExitCode {
         println!("another program has the local panel's usual address: it is at {panel_url}");
     }
 
-    let audio = options.audio.then(|| prepare_audio(&options, &panel_url));
+    // On the panel it is chosen for each transmission
+    let wanted = options.audio || options.panel && cfg!(feature = "audio");
+    let audio = wanted.then(|| prepare_audio(&options, &panel_url));
     let (start_audio, sound) = match audio.transpose() {
         Ok(prepared) => prepared.unzip(),
         Err(msg) => {
@@ -407,12 +433,25 @@ async fn main() -> ExitCode {
         }
     };
 
+    if options.panel {
+        return on_panel(
+            options,
+            (listener, port),
+            start_audio,
+            sound.flatten(),
+            server,
+            room_secret,
+            stop,
+        )
+        .await;
+    }
     let panel = panel::creating();
     tokio::spawn(run_panel(
         listener,
         port,
         Arc::clone(&panel),
         sound.flatten(),
+        None,
     ));
     let mut transmission = Transmission::new(EncoderSlot::new());
     let code = tokio::select! {
@@ -430,10 +469,60 @@ async fn main() -> ExitCode {
     };
     // Every way out (a signal, the server closing, an error) stops the capture and closes the
     // portal session, so the compositor stops sharing
-    if let Err(problem) = stop_before_exit(transmission, stop.recv()).await {
+    if let Err(problem) = stop_before_exit(transmission, again(stop.recv())).await {
         eprintln!("{problem}");
     }
     code
+}
+
+/// What `stop_before_exit` says of a second signal.
+async fn again(signal: impl Future<Output = &'static str>) -> String {
+    format!("{} again", signal.await)
+}
+
+/// How long everything may take to end once the program was closed on the panel: more than the
+/// parts' own limits. Nobody may be looking at the terminal to press Ctrl+C again.
+const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(9);
+
+/// `--panel`: waits for what is asked there, until the program is closed.
+async fn on_panel(
+    options: Options,
+    (listener, port): (tokio::net::TcpListener, u16),
+    start_audio: Option<StartAudio>,
+    sound: PanelSound,
+    server: ServerAddr,
+    room_secret: Secret,
+    mut stop: StopSignals,
+) -> ExitCode {
+    let panel_url = panel::Address::new(port).url();
+    let panel = panel::at_desk(start_audio.is_some(), options.source != SourceKind::Screen);
+    let (mut desk, remote) = desk::Desk::new(
+        options,
+        start_audio,
+        server,
+        room_secret,
+        Arc::clone(&panel),
+        panel_url.clone(),
+    );
+    tokio::spawn(run_panel(listener, port, panel, sound, Some(remote)));
+    println!("ready: start transmitting on the local panel: {panel_url}");
+    let (heard, mut signals) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(async move { while heard.send(stop.recv().await).await.is_ok() {} });
+    let closed = desk.run(&mut signals).await;
+    let second = async {
+        let signal = async { signals.recv().await.unwrap_or("the signal") };
+        match closed {
+            desk::Closed::Signal => again(signal).await,
+            desk::Closed::Panel => tokio::select! {
+                why = again(signal) => why,
+                () = tokio::time::sleep(CLOSE_LIMIT) => "it takes too long".to_owned(),
+            },
+        }
+    };
+    if let Err(problem) = stop_before_exit(desk.into_transmission(), second).await {
+        eprintln!("{problem}");
+    }
+    ExitCode::SUCCESS
 }
 
 /// What the person who opened a second copy is told.
@@ -880,6 +969,7 @@ mod tests {
             audio_exclude: Vec::new(),
             audio_allow: Vec::new(),
             audio_allow_mic: Vec::new(),
+            panel: false,
         }
     }
 
@@ -1417,7 +1507,7 @@ mod tests {
             .start(&options(SourceKind::VaapiTest), None)
             .await
             .err();
-        assert!(err.is_some_and(|e| e.contains("--features vaapi")));
+        assert!(err.is_some_and(|e| e.detail.contains("--features vaapi")));
     }
 
     #[cfg(not(feature = "screen"))]
@@ -1427,6 +1517,6 @@ mod tests {
             .start(&options(SourceKind::Screen), None)
             .await
             .err();
-        assert!(err.is_some_and(|e| e.contains("--features screen")));
+        assert!(err.is_some_and(|e| e.detail.contains("--features screen")));
     }
 }

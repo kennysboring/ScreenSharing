@@ -1,571 +1,615 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="pt-BR">
 <head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="panel-token" content="{{TOKEN}}">
-  <title>Control Panel - Streamer</title>
-  <style>
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-    }
-    body {
-      background-color: #0e0e10;
-      color: #efeff1;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-      min-height: 100vh;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      padding: 16px;
-    }
-    .card {
-      background-color: #18181b;
-      border: 1px solid #2d2d35;
-      border-radius: 12px;
-      padding: 24px;
-      width: 100%;
-      max-width: 480px;
-      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.4);
-    }
-    h1 {
-      font-size: 20px;
-      font-weight: 600;
-      margin-bottom: 20px;
-      text-align: center;
-      color: #f1f1f1;
-    }
-    .status-container {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      padding: 12px 14px;
-      background-color: #1f1f23;
-      border-radius: 8px;
-      border: 1px solid #2d2d35;
-      margin-bottom: 16px;
-    }
-    .status-dot {
-      width: 10px;
-      height: 10px;
-      border-radius: 50%;
-      background-color: #888;
-      flex-shrink: 0;
-    }
-    .status-dot.creating {
-      background-color: #fb8c00;
-    }
-    .status-dot.live {
-      background-color: #e53935;
-      box-shadow: 0 0 8px rgba(229, 57, 53, 0.7);
-    }
-    .status-dot.error {
-      background-color: #d32f2f;
-    }
-    .status-text {
-      font-size: 14px;
-      font-weight: 500;
-      color: #dedee3;
-      word-break: break-word;
-    }
-    .section {
-      display: none;
-      flex-direction: column;
-      gap: 12px;
-    }
-    .section.visible {
-      display: flex;
-    }
-    .viewers-badge {
-      font-size: 15px;
-      font-weight: 600;
-      color: #adadb8;
-    }
-    .link-group {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    label {
-      font-size: 12px;
-      color: #adadb8;
-      text-transform: uppercase;
-      letter-spacing: 0.5px;
-      font-weight: 600;
-    }
-    .input-row {
-      display: flex;
-      gap: 8px;
-    }
-    input[type="text"] {
-      flex: 1;
-      background-color: #0e0e10;
-      color: #efeff1;
-      border: 1px solid #3a3a44;
-      border-radius: 6px;
-      padding: 10px 12px;
-      font-size: 14px;
-      outline: none;
-      user-select: all;
-      -webkit-user-select: all;
-      transition: border-color 0.15s ease;
-      min-width: 0;
-    }
-    input[type="text"]:focus {
-      border-color: #772ce8;
-    }
-    button {
-      background-color: #26262c;
-      color: #efeff1;
-      border: 1px solid #3a3a44;
-      padding: 10px 16px;
-      border-radius: 6px;
-      font-size: 14px;
-      font-weight: 600;
-      cursor: pointer;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 42px;
-      touch-action: manipulation;
-      transition: background-color 0.15s ease, border-color 0.15s ease;
-      -webkit-tap-highlight-color: transparent;
-      white-space: nowrap;
-    }
-    button:hover {
-      background-color: #32323a;
-      border-color: #4e4e5b;
-    }
-    button:active {
-      background-color: #1f1f23;
-    }
-    .error-box {
-      background-color: rgba(211, 47, 47, 0.15);
-      border: 1px solid #d32f2f;
-      border-radius: 8px;
-      padding: 14px;
-      color: #ff8585;
-      font-size: 14px;
-      line-height: 1.4;
-      word-break: break-word;
-      font-weight: 500;
-    }
-    .sound {
-      margin-top: 24px;
-      padding-top: 20px;
-      border-top: 1px solid #2d2d35;
-    }
-    .sound h2 {
-      font-size: 16px;
-      font-weight: 600;
-    }
-    .notice {
-      background-color: rgba(251, 140, 0, 0.12);
-      border: 1px solid #fb8c00;
-      border-radius: 8px;
-      padding: 10px 12px;
-      color: #ffb74d;
-      font-size: 13px;
-      line-height: 1.4;
-      word-break: break-word;
-    }
-    .notice[hidden] {
-      display: none;
-    }
-    .programs {
-      list-style: none;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .program {
-      background-color: #1f1f23;
-      border: 1px solid #2d2d35;
-      border-radius: 8px;
-      padding: 10px 12px;
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-    .program-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-    }
-    .program-name {
-      font-size: 14px;
-      font-weight: 600;
-      overflow-wrap: anywhere;
-    }
-    .program-state {
-      font-size: 13px;
-      color: #adadb8;
-      margin-top: 2px;
-    }
-    .program-state.in {
-      color: #66bb6a;
-    }
-    .program-note {
-      font-size: 12px;
-      line-height: 1.4;
-      color: #ffb74d;
-    }
-    .program button {
-      min-height: 34px;
-      padding: 6px 12px;
-      font-size: 13px;
-      flex-shrink: 0;
-    }
-    .program button[aria-disabled] {
-      opacity: 0.6;
-    }
-    .notice::first-letter {
-      text-transform: uppercase;
-    }
-    .call-text {
-      font-size: 13px;
-      color: #adadb8;
-    }
-    button:focus-visible {
-      outline: 2px solid #a970ff;
-      outline-offset: 2px;
-    }
-    @media (max-width: 480px) {
-      .input-row {
-        flex-direction: column;
-      }
-      .input-row button {
-        width: 100%;
-      }
-    }
-  </style>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="panel-token" content="{{TOKEN}}">
+<title>Transmitir a tela</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  [hidden] { display: none !important; }
+  html { color-scheme: dark; }
+  body {
+    background: #0e0e10; color: #f1f1f1; min-height: 100vh; padding: 24px 16px;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    font-size: 14px; line-height: 1.45;
+    display: flex; flex-direction: column; align-items: center;
+  }
+  main { width: 100%; max-width: 440px; display: flex; flex-direction: column; gap: 10px; }
+  .card { background: #18181b; border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 20px; }
+  .state { display: flex; align-items: center; gap: 8px; }
+  h1 { font-size: 16px; font-weight: 600; outline: none; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #888; flex-shrink: 0; }
+  .dot.live { background: #e53935; box-shadow: 0 0 8px rgba(229, 57, 53, .8); }
+  .dot.wait { background: #fb8c00; }
+  .dot.error { background: #d32f2f; }
+  .time { margin-left: auto; font-size: 13px; color: #adadb8; font-variant-numeric: tabular-nums; }
+  section { display: flex; flex-direction: column; gap: 20px; }
+  h2, legend { font-size: 13px; font-weight: 600; color: #adadb8; margin-bottom: 8px; }
+  p { color: #c8c8d0; }
+  .faint { color: #adadb8; font-size: 13px; }
+
+  button {
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
+    padding: 6px 12px; border: 1px solid rgba(255, 255, 255, .25); border-radius: 16px;
+    background: rgba(0, 0, 0, .65); color: #fff; font: inherit; font-size: 12px; font-weight: 500; line-height: 16px;
+    cursor: pointer; white-space: nowrap;
+  }
+  button:hover { border-color: rgba(255, 255, 255, .5); }
+  button:active { background: rgba(0, 0, 0, .85); }
+  button[aria-disabled="true"] { opacity: .55; cursor: default; }
+  button.main { background: #f1f1f1; border-color: #f1f1f1; color: #0e0e10; font-size: 14px; font-weight: 600; line-height: 20px; padding: 8px 20px; border-radius: 19px; }
+  button.main:hover { background: #fff; }
+  button:focus-visible, .mode:has(:focus-visible), .switch:focus-visible, summary:focus-visible,
+  .link:has(input:focus-visible) { outline: 2px solid #fff; outline-offset: 2px; }
+  .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+
+  fieldset { border: none; min-width: 0; }
+  .modes { display: flex; flex-direction: column; gap: 2px; margin: 0 -10px; }
+  .mode { display: flex; gap: 12px; padding: 9px 10px; border-radius: 8px; cursor: pointer; }
+  .mode:hover { background: rgba(255, 255, 255, .04); }
+  .mode:has(:checked) { background: rgba(255, 255, 255, .08); }
+  .mode input { accent-color: #f1f1f1; margin-top: 3px; width: 15px; height: 15px; flex-shrink: 0; outline: none; }
+  .mode b { font-weight: 600; }
+  .mode i { font-style: normal; color: #adadb8; font-size: 13px; margin-left: 4px; }
+  .mode small { color: #adadb8; font-size: 13px; display: block; }
+  .row { display: flex; align-items: center; gap: 12px; }
+  .row > :first-child { flex: 1; min-width: 0; }
+  label.row { cursor: pointer; }
+  .switch { appearance: none; width: 36px; height: 20px; border-radius: 10px; background: #3a3a44; border: 1px solid #777783; position: relative; cursor: pointer; flex-shrink: 0; }
+  .switch::after { content: ""; position: absolute; left: 2px; top: 2px; width: 14px; height: 14px; border-radius: 50%; background: #adadb8; }
+  .switch:checked { background: #f1f1f1; border-color: #f1f1f1; }
+  .switch:checked::after { left: 18px; background: #0e0e10; }
+
+  .steps { list-style: none; display: flex; flex-direction: column; gap: 12px; }
+  .steps li { display: flex; gap: 10px; color: #92929e; }
+  .steps li::before { content: ""; width: 8px; height: 8px; border-radius: 50%; border: 1px solid #92929e; margin: 6px 2px 0 0; flex-shrink: 0; }
+  .steps li.done::before { background: #92929e; }
+  .steps li[aria-current] { color: #f1f1f1; }
+  .steps li[aria-current]::before { background: #fb8c00; border-color: #fb8c00; }
+  .steps small { display: block; font-size: 13px; color: #adadb8; }
+
+  .people { font-size: 20px; font-weight: 600; }
+  .link { display: flex; align-items: center; gap: 8px; background: #0e0e10; border-radius: 20px; padding: 5px 5px 5px 14px; }
+  .link input { flex: 1; min-width: 0; background: none; border: none; outline: none; color: #f1f1f1; font: inherit; font-size: 13px; text-overflow: ellipsis; }
+  .link + .faint { margin-top: 8px; }
+  .notice { border-left: 2px solid #fb8c00; padding-left: 12px; color: #ffb74d; }
+  .do { border-left: 2px solid #55555f; padding-left: 12px; }
+  .do b { display: block; font-weight: 600; margin-bottom: 2px; }
+  details { color: #adadb8; font-size: 13px; }
+  summary { cursor: pointer; border-radius: 4px; width: fit-content; }
+  details p { color: inherit; margin-top: 6px; overflow-wrap: anywhere; }
+
+  .sound { gap: 10px; }
+  .sound h2 { margin-bottom: 0; }
+  .programs { list-style: none; }
+  .programs li { padding: 10px 0; border-top: 1px solid #2d2d35; }
+  .programs li:first-child { border-top: none; padding-top: 0; }
+  .programs li:last-child { padding-bottom: 0; }
+  .programs b { font-weight: 500; overflow-wrap: anywhere; }
+  .programs small { display: block; font-size: 13px; color: #adadb8; }
+  .programs small.in { color: #66bb6a; }
+  .programs .note { color: #ffb74d; font-size: 12px; margin-top: 4px; }
+  .programs .call { margin-top: 8px; }
+
+  .foot { display: flex; justify-content: flex-end; padding: 0 4px; }
+  dialog { margin: auto; width: calc(100% - 32px); max-width: 400px; background: #1f1f23; color: #f1f1f1; border: 1px solid #3a3a44; border-radius: 12px; padding: 20px; }
+  dialog::backdrop { background: rgba(0, 0, 0, .6); }
+  dialog h2 { font-size: 16px; color: #f1f1f1; }
+  dialog p { margin-bottom: 20px; }
+</style>
 </head>
 <body>
-
-  <main class="card">
-    <h1>Control Panel</h1>
-
-    <div class="status-container">
-      <span class="status-dot" id="statusDot"></span>
-      <span class="status-text" id="statusText" aria-live="polite">connecting...</span>
+<main>
+  <div class="card">
+    <div class="state">
+      <span class="dot" id="dot"></span>
+      <h1 id="title" tabindex="-1" aria-live="polite">Conectando ao programa</h1>
+      <span class="time" id="time" role="timer" aria-live="off" hidden></span>
     </div>
 
-    <!-- Section: live -->
-    <div class="section" id="liveSection">
-      <div class="viewers-badge" id="viewersText">0 viewers connected</div>
-      <div class="notice" id="linkNotice" role="status" hidden></div>
-      <div class="link-group">
-        <label for="viewerLinkInput">Viewer link</label>
-        <div class="input-row">
-          <input type="text" id="viewerLinkInput" readonly spellcheck="false" autocomplete="off">
-          <button type="button" id="copyBtn">Copy link</button>
+    <p class="notice" id="problem" role="alert" hidden></p>
+
+    <section id="idle" hidden>
+      <p class="faint" id="roomLeft" hidden>O servidor não confirmou que o último link foi fechado: ele pode continuar aberto por alguns minutos, sem imagem.</p>
+      <fieldset>
+        <legend>O que você vai mostrar?</legend>
+        <div class="modes">
+          <label class="mode"><input type="radio" name="mode" value="game"><span><b>Jogo</b> <i>720p</i> <small>Para jogos com internet fraca: o movimento fica mais fluido.</small></span></label>
+          <label class="mode"><input type="radio" name="mode" value="balanced" checked><span><b>Equilibrado</b> <i>900p</i> <small>Para jogos com internet boa: imagem mais nítida.</small></span></label>
+          <label class="mode"><input type="radio" name="mode" value="watch"><span><b>Vídeo</b> <i>1080p</i> <small>Para vídeos e jogos leves: a imagem mais nítida.</small></span></label>
         </div>
+      </fieldset>
+      <label class="row" id="soundChoice" hidden>
+        <span>Transmitir o som<br><span class="faint" id="soundWhat"></span></span>
+        <input class="switch" id="withSound" type="checkbox" role="switch" checked>
+      </label>
+      <div class="actions">
+        <button class="main" type="button" id="start">Transmitir</button>
+        <span class="faint" id="startHint"></span>
       </div>
-    </div>
+    </section>
 
-    <!-- Section: highlighted error -->
-    <div class="section" id="errorSection">
-      <div class="error-box" id="errorMessageText"></div>
-    </div>
+    <section id="starting" hidden>
+      <ol class="steps" id="steps">
+        <li data-step="image"><span>Preparar a imagem</span></li>
+        <li data-step="link"><span>Criar o link</span></li>
+      </ol>
+      <p class="faint">Ninguém vê sua tela até você enviar o link.</p>
+      <div class="actions" id="cancelRow"><button type="button" id="cancel">Cancelar</button></div>
+    </section>
 
-    <!-- Section: the programs' sound (with audio of the screen) -->
-    <div class="section sound" id="soundSection">
-      <h2>Sound in the stream</h2>
-      <div class="notice" id="soundFailure" role="status" hidden></div>
-      <div class="notice" id="soundSilent" role="status" hidden></div>
-      <div class="notice" id="soundStore" role="status" hidden></div>
-      <div class="notice" id="soundSwitch" role="status" hidden></div>
-      <p class="call-text" id="soundEmpty">No program is playing.</p>
-      <ul class="programs" id="soundPrograms"></ul>
-    </div>
-  </main>
+    <section id="live" hidden>
+      <div id="away" hidden>
+        <p>Quem já está assistindo continua vendo. Ninguém novo consegue entrar até a conexão voltar.</p>
+        <br>
+        <div class="do"><b>O que fazer</b><p>Veja se a sua internet está funcionando. Se estiver, o problema é no servidor: é só esperar. O programa tenta se conectar de novo sozinho.</p></div>
+      </div>
+      <div>
+        <div class="people" id="people" role="status"></div>
+        <p class="faint" id="peopleHint" hidden></p>
+      </div>
+      <p class="notice" id="linkNew" role="alert" hidden>O link mudou: o que você enviou antes não funciona mais. Copie este e envie de novo.</p>
+      <div>
+        <h2 id="linkLabel">Link para assistir</h2>
+        <div class="link">
+          <input id="link" type="text" readonly spellcheck="false" autocomplete="off" aria-labelledby="linkLabel" aria-describedby="linkHint">
+          <button type="button" id="copy">Copiar link</button>
+        </div>
+        <p class="faint" id="linkHint"></p>
+      </div>
+      <section class="sound" id="sound" aria-labelledby="soundTitle" hidden>
+        <h2 id="soundTitle">Som na transmissão</h2>
+        <p class="notice" id="soundSwitch" role="alert" hidden></p>
+        <div id="soundFailure" hidden>
+          <p class="notice" id="soundFailureText" role="status"></p>
+          <details><summary>Detalhes técnicos do som</summary><p id="soundFailureDetail"></p></details>
+        </div>
+        <p class="notice" id="soundSilent" role="status" hidden>A transmissão está sem som: todos os programas que estão tocando ficaram de fora.</p>
+        <div id="soundStore" hidden>
+          <p class="notice" id="soundStoreText" role="status"></p>
+          <details><summary>Detalhes técnicos das escolhas</summary><p id="soundStoreDetail"></p></details>
+        </div>
+        <p class="faint" id="soundEmpty">Nenhum programa está tocando som agora.</p>
+        <ul class="programs" id="programs"></ul>
+      </section>
+      <div class="actions" id="stopRow"><button type="button" id="stop">Parar</button></div>
+    </section>
 
-  <script nonce="{{NONCE}}">
-    const statusDot = document.getElementById('statusDot');
-    const statusText = document.getElementById('statusText');
-    const liveSection = document.getElementById('liveSection');
-    const viewersText = document.getElementById('viewersText');
-    const viewerLinkInput = document.getElementById('viewerLinkInput');
-    const copyBtn = document.getElementById('copyBtn');
-    const errorSection = document.getElementById('errorSection');
-    const errorMessageText = document.getElementById('errorMessageText');
+    <section id="stopping" hidden>
+      <p>Encerrando a imagem, o som e o link.</p>
+    </section>
 
-    const linkNotice = document.getElementById('linkNotice');
+    <section id="ended" hidden>
+      <p id="endedWhat"></p>
+      <div class="do"><b>O que fazer</b><p id="endedDo"></p></div>
+      <details id="endedDetails"><summary>Detalhes técnicos</summary><p id="endedDetail"></p></details>
+      <div class="actions">
+        <button class="main" type="button" id="again">Transmitir de novo</button>
+        <button type="button" id="home">Voltar ao início</button>
+      </div>
+    </section>
 
-    let copyResetTimer = null;
-    let linkChanges = 0; // of the link that shows
-    let copiedChanges = 0; // and of the last one copied here
+    <section id="closing" hidden><p>Encerrando tudo antes de fechar.</p></section>
+    <section id="closed" hidden><p>Pode fechar esta aba. Para transmitir de novo, abra o programa.</p></section>
+    <section id="lost" hidden>
+      <p>Ele pode ter sido fechado.</p>
+      <div class="do"><b>O que fazer</b><p>Abra o programa de novo. Se ele mostrar outro endereço para o painel, use esse.</p></div>
+    </section>
+  </div>
+  <div class="foot" id="foot" hidden><button type="button" id="quit">Fechar o programa</button></div>
+</main>
 
-    // A tap on the field selects all the text
-    viewerLinkInput.addEventListener('click', () => {
-      viewerLinkInput.select();
-    });
-    viewerLinkInput.addEventListener('focus', () => {
-      viewerLinkInput.select();
-    });
+<dialog id="confirm" aria-labelledby="confirmTitle" aria-describedby="confirmText">
+  <h2 id="confirmTitle">Fechar o programa?</h2>
+  <p id="confirmText">A transmissão termina, quem está assistindo para de ver e o link deixa de funcionar.</p>
+  <div class="actions">
+    <button class="main" type="button" id="keep" autofocus>Continuar transmitindo</button>
+    <button type="button" id="quitNow">Fechar o programa</button>
+  </div>
+</dialog>
 
-    // Copy the link with navigator.clipboard, with a fallback
-    copyBtn.addEventListener('click', () => {
-      const text = viewerLinkInput.value;
-      if (!text) return;
+<script nonce="{{NONCE}}">
+  const $ = (id) => document.getElementById(id);
+  const token = document.querySelector('meta[name="panel-token"]').content;
+  const SCREENS = ['idle', 'starting', 'live', 'stopping', 'ended', 'closing', 'closed', 'lost'];
 
-      const setCopiedLabel = () => {
-        copiedChanges = linkChanges;
-        copyBtn.textContent = 'Copied!';
-        if (copyResetTimer) clearTimeout(copyResetTimer);
-        copyResetTimer = setTimeout(() => {
-          copyBtn.textContent = 'Copy link';
-          copyResetTimer = null;
-        }, 2000);
-      };
+  // Why a transmission ended or did not start: the title, what happened and what to do
+  const TROUBLES = {
+    serverSilent: ['Sem resposta do servidor', 'O programa não conseguiu criar o link, porque o servidor não respondeu. Nada foi transmitido.',
+      'Veja se a sua internet está funcionando e clique em Transmitir de novo. Se ela estiver, o problema é no servidor: tente mais tarde.'],
+    serverRefused: ['O servidor não aceitou este programa', 'O segredo guardado neste PC não é o que o servidor espera. Nada foi transmitido.',
+      'Confira se o arquivo do segredo deste PC é o mesmo do servidor. Depois feche o programa e abra de novo.'],
+    serverFull: ['O servidor está cheio', 'Todas as salas do servidor estão ocupadas. Nada foi transmitido.',
+      'Espere alguns minutos e clique em Transmitir de novo.'],
+    serverGone: ['A transmissão parou', 'O programa ficou 10 minutos sem conexão com o servidor e ninguém estava assistindo.',
+      'Quando a internet e o servidor voltarem, clique em Transmitir de novo. O link vai ser outro.'],
+    capture: ['A transmissão parou', 'O programa não conseguiu mais capturar a tela. Quem assistia ficou sem imagem.',
+      'Clique em Transmitir de novo. Se acontecer outra vez, feche o programa e abra de novo.'],
+    other: ['Algo deu errado', 'A transmissão não pôde continuar.',
+      'Clique em Transmitir de novo. Se acontecer outra vez, feche o programa e abra de novo.'],
+  };
 
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(text).then(setCopiedLabel).catch(() => {
-          fallbackCopy(setCopiedLabel);
-        });
-      } else {
-        fallbackCopy(setCopiedLabel);
+  let shown = null; // the last status
+  let screen = null;
+  let asked = 0; // status requests: an answer older than the last one shown says nothing
+  let answered = 0;
+  let missed = 0; // requests in a row without an answer
+  let ordering = false;
+  let pollTimer = null;
+  let closing = false; // the program is being closed: its silence is no surprise
+  let ourLink = ''; // the link that shows
+  let ourChanges = 0;
+
+  function setText(element, text) {
+    if (element.textContent !== text) element.textContent = text;
+  }
+  function note(element, text) {
+    element.hidden = !text;
+    setText(element, text || '');
+  }
+  function duration(seconds) {
+    const two = (n) => String(n).padStart(2, '0');
+    const [h, m, s] = [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60];
+    return h ? `${h}:${two(m)}:${two(s)}` : `${m}:${two(s)}`;
+  }
+
+  // Shows one screen. The keyboard's place goes to the title if what had it is gone
+  function show(name, title, dot, seconds) {
+    const changed = name !== screen;
+    screen = name;
+    const had = document.activeElement;
+    for (const id of SCREENS) $(id).hidden = id !== name;
+    setText($('title'), title);
+    $('dot').className = 'dot ' + dot;
+    $('time').hidden = seconds === undefined || seconds === null;
+    if (!$('time').hidden) setText($('time'), duration(seconds));
+    document.title = title + ' · Transmitir a tela';
+    if (!changed) return;
+    note($('problem'), '');
+    const lost = had && had !== document.body && !had.getClientRects().length;
+    if (lost) $('title').focus();
+  }
+
+  function render(status) {
+    const { desk } = status;
+    const first = shown === null || shown.turn !== status.turn;
+    shown = status;
+    if (desk && first) {
+      document.querySelector(`input[name="mode"][value="${desk.mode}"]`).checked = true;
+      $('soundChoice').hidden = desk.sound === null;
+      $('withSound').checked = desk.sound === true;
+      setText($('soundWhat'), desk.test ? 'Um som de teste.' : 'Dos programas deste PC. O Discord fica de fora.');
+      setText($('startHint'), desk.test ? 'Modo de teste: vai um vídeo de teste, não a sua tela.' : '');
+    }
+    $('foot').hidden = !desk || status.state === 'closing';
+    for (const id of ['cancelRow', 'stopRow']) $(id).hidden = !desk;
+    if (status.state !== 'live' && $('confirm').open) $('confirm').close();
+
+    switch (status.state) {
+      case 'idle':
+        $('roomLeft').hidden = !status.roomLeft;
+        show('idle', 'Pronto para transmitir', '');
+        break;
+      case 'starting':
+        showSteps(status.step);
+        show('starting', 'Iniciando', 'wait');
+        break;
+      case 'live':
+        showLive(status);
+        break;
+      case 'stopping':
+        show('stopping', 'Parando', 'wait');
+        break;
+      case 'ended': {
+        const [title, what, todo] = TROUBLES[status.kind] || TROUBLES.other;
+        setText($('endedWhat'), what);
+        setText($('endedDo'), todo);
+        setText($('endedDetail'), status.detail);
+        if (screen !== 'ended') $('endedDetails').open = false;
+        show('ended', title, 'error');
+        break;
       }
-    });
+      case 'closing':
+        show('closing', 'Fechando o programa', 'wait');
+        break;
+    }
+  }
 
-    function fallbackCopy(callback) {
-      viewerLinkInput.select();
-      try {
-        const successful = document.execCommand('copy');
-        if (successful) {
-          callback();
-        }
-      } catch (err) {
-        // Fail silently if not supported
+  function showSteps(step) {
+    let done = true;
+    for (const item of $('steps').children) {
+      const now = item.dataset.step === step;
+      if (now) done = false;
+      item.classList.toggle('done', done);
+      if (now) item.setAttribute('aria-current', 'step');
+      else item.removeAttribute('aria-current');
+    }
+  }
+
+  function showLive(status) {
+    const away = status.awaySeconds !== null;
+    const people = status.viewers;
+    $('away').hidden = !away;
+    setText($('people'), people === 0 ? 'Ninguém assistindo' : people === 1 ? '1 pessoa assistindo' : `${people} pessoas assistindo`);
+    note($('peopleHint'), people > 0 ? '' : away
+      ? 'Se ninguém estiver assistindo e a conexão não voltar em 10 minutos, a transmissão para sozinha.'
+      : 'Envie o link para quem vai assistir.');
+    if (ourLink !== status.viewerLink) {
+      ourLink = status.viewerLink;
+      $('link').value = ourLink;
+    }
+    ourChanges = status.linkChanges;
+    $('linkNew').hidden = !status.linkIsNew;
+    setText($('linkHint'), away
+      ? 'Se a conexão voltar logo, o link continua o mesmo. Se ele mudar, avisamos aqui.'
+      : 'Quem tiver o link vê sua tela.');
+    if (away) show('live', 'Sem conexão com o servidor', 'wait', status.awaySeconds);
+    else show('live', 'Transmitindo', 'live', status.seconds);
+  }
+
+  async function poll() {
+    clearTimeout(pollTimer);
+    const number = ++asked;
+    let status = null;
+    try {
+      const response = await fetch('/api/status', { signal: AbortSignal.timeout(5000) });
+      if (response.ok) status = await response.json();
+    } catch (err) {
+      // No answer
+    }
+    if (number > answered) {
+      answered = number;
+      if (status) {
+        // After a silence the program may be another run, and this page's token the last one's
+        if (screen === 'lost' || screen === 'closed') location.reload();
+        missed = 0;
+        closing = status.state === 'closing' || closing && status.state === 'stopping';
+        render(status);
+      } else if (++missed >= 2 || closing) {
+        $('foot').hidden = true;
+        if ($('confirm').open) $('confirm').close();
+        if (closing) show('closed', 'O programa foi fechado', '');
+        else show('lost', 'O programa não responde', 'error');
       }
     }
+    if (number === asked) pollTimer = setTimeout(poll, 1000);
+  }
 
-    function setStatus(text, dotClass) {
-      statusText.textContent = text;
-      statusDot.className = 'status-dot';
-      if (dotClass) {
-        statusDot.classList.add(dotClass);
-      }
-    }
-
-    async function pollStatus() {
-      try {
-        const response = await fetch('/api/status');
-        if (!response.ok) {
-          showDisconnected();
-          return;
-        }
-
-        let data;
-        try {
-          data = await response.json();
-        } catch (e) {
-          showDisconnected();
-          return;
-        }
-
-        handleState(data);
-      } catch (err) {
-        showDisconnected();
-      } finally {
-        setTimeout(pollStatus, 1000);
-      }
-    }
-
-    function showDisconnected() {
-      setStatus('program disconnected', 'error');
-      liveSection.classList.remove('visible');
-      errorSection.classList.remove('visible');
-    }
-
-    function handleState(data) {
-      if (!data || typeof data.state !== 'string') {
-        setStatus('unknown state', null);
-        liveSection.classList.remove('visible');
-        errorSection.classList.remove('visible');
-        return;
-      }
-
-      switch (data.state) {
-        case 'creating':
-          setStatus('creating the room...', 'creating');
-          liveSection.classList.remove('visible');
-          errorSection.classList.remove('visible');
-          break;
-
-        case 'live':
-          if (data.serverAway) {
-            setStatus('no connection to the server, trying to get back: who is watching goes on, ' +
-              'nobody new can come in', 'creating');
-          } else {
-            setStatus('live', 'live');
-          }
-          errorSection.classList.remove('visible');
-          liveSection.classList.add('visible');
-
-          const count = typeof data.viewers === 'number' ? data.viewers : 0;
-          if (count === 1) {
-            viewersText.textContent = '1 viewer connected';
-          } else {
-            viewersText.textContent = count + ' viewers connected';
-          }
-
-          if (typeof data.viewerLink === 'string') {
-            viewerLinkInput.value = data.viewerLink;
-          }
-          linkChanges = data.linkChanges || 0;
-          setNotice(linkNotice, linkChanges > copiedChanges
-            ? 'The link changed: the one you sent no longer works. Copy and send this one.' : '');
-          break;
-
-        case 'error':
-          setStatus('error', 'error');
-          liveSection.classList.remove('visible');
-          errorMessageText.textContent = typeof data.message === 'string' ? data.message : 'An unexpected error occurred.';
-          errorSection.classList.add('visible');
-          break;
-
-        default:
-          setStatus('unknown state', null);
-          liveSection.classList.remove('visible');
-          errorSection.classList.remove('visible');
-          break;
-      }
-    }
-
-    // The programs' sound. Their names are whatever the programs say: only ever set as text
-    const panelToken = document.querySelector('meta[name="panel-token"]').content;
-    const soundSection = document.getElementById('soundSection');
-    const soundFailure = document.getElementById('soundFailure');
-    const soundSilent = document.getElementById('soundSilent');
-    const soundStore = document.getElementById('soundStore');
-    const soundSwitch = document.getElementById('soundSwitch');
-    const soundEmpty = document.getElementById('soundEmpty');
-    const soundPrograms = document.getElementById('soundPrograms');
-    let shownPrograms = '';
-    let soundTimer = null;
-
-    function setNotice(element, text) {
-      element.hidden = !text;
-      if (element.textContent !== (text || '')) {
-        element.textContent = text || '';
-      }
-    }
-
-    function element(tag, className, text) {
-      const made = document.createElement(tag);
-      made.className = className;
-      if (text !== undefined) made.textContent = text;
-      return made;
-    }
-
-    function switchButton(program, what, on, label) {
-      const button = element('button', '', label);
-      button.type = 'button';
-      button.dataset.key = JSON.stringify([program.id, what]);
-      button.setAttribute('aria-label', label + ': ' + program.name);
-      button.addEventListener('click', () => {
-        // Not `disabled`: it would lose the keyboard's focus
-        if (button.getAttribute('aria-disabled')) return;
-        button.setAttribute('aria-disabled', 'true');
-        switchSound(program.id, what, on);
+  // Sends a change. Its HTTP status, or 0 without an answer
+  async function send(path, body) {
+    try {
+      const response = await fetch(path, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-Panel-Token': token },
+        body: JSON.stringify(body),
       });
-      return button;
+      return response.status;
+    } catch (err) {
+      return 0;
     }
+  }
 
-    function programItem(program) {
-      const item = element('li', 'program');
-      const row = element('div', 'program-row');
-      const text = element('div', '');
-      text.append(element('div', 'program-name', program.name));
-      text.append(program.captured
-        ? element('div', 'program-state in', 'In the stream')
-        : element('div', 'program-state', 'Left out: ' + program.reason));
-      row.append(text);
-      if (program.canSwitch) {
-        row.append(switchButton(program, 'sound', !program.on, program.on ? 'Turn off' : 'Turn on'));
-      }
-      item.append(row);
-      for (const note of program.notes) {
-        item.append(element('div', 'program-note', 'Note: ' + note));
-      }
-      if (program.on && program.inCall !== null) {
-        const call = element('div', 'program-row');
-        call.append(element('div', 'call-text', program.inCall
-          ? 'Stays in while it uses the microphone (a call)'
-          : 'Is cut while it uses the microphone (a call)'));
-        call.append(switchButton(program, 'inCall', !program.inCall,
-          program.inCall ? 'Cut in calls' : 'Keep in calls'));
-        item.append(call);
-      }
-      return item;
+  // The other tabs look at once, and know that the program was closed: it may be gone by the time
+  // they would ask
+  const tabs = new BroadcastChannel('panel');
+  tabs.addEventListener('message', (event) => {
+    if (event.data === 'closing') closing = true;
+    poll();
+  });
+
+  const OLD_PAGE = 'Esta página é de antes de o programa ser aberto de novo: recarregue a página.';
+
+  // One order at a time, about what this page shows: the program refuses one that is about
+  // something that is over
+  async function order(act) {
+    if (ordering || !shown) return 0;
+    ordering = true;
+    const buttons = ['start', 'cancel', 'stop', 'again', 'home', 'quit', 'quitNow'].map($);
+    // Not `disabled`: the keyboard would lose its place
+    for (const button of buttons) button.setAttribute('aria-disabled', 'true');
+    const done = await send('/api/order', { turn: shown.turn, act });
+    if (done === 204) {
+      if (act.quit) closing = true;
+      tabs.postMessage(act.quit ? 'closing' : 'changed');
     }
+    await poll();
+    for (const button of buttons) button.removeAttribute('aria-disabled');
+    ordering = false;
+    if (done === 403) note($('problem'), OLD_PAGE);
+    else if (done === 0 || done === 503) note($('problem'), 'O programa não respondeu ao pedido. Tente de novo.');
+    return done;
+  }
 
-    function showSound(sound) {
-      soundSection.classList.toggle('visible', sound !== null);
-      if (sound === null) return;
-      setNotice(soundFailure, sound.failure && 'No sound: ' + sound.failure);
-      setNotice(soundSilent, sound.silent);
-      setNotice(soundStore, sound.storeProblem);
-      soundEmpty.hidden = sound.programs.length > 0;
-      // Built again only when something changed, with the focus where it was
-      const programs = JSON.stringify(sound.programs);
-      if (programs === shownPrograms) return;
-      shownPrograms = programs;
-      const focused = document.activeElement && document.activeElement.dataset.key;
-      soundPrograms.replaceChildren(...sound.programs.map(programItem));
-      if (focused) {
-        const again = [...soundPrograms.querySelectorAll('button')]
-          .find((button) => button.dataset.key === focused);
-        if (again) again.focus();
-      }
+  const start = () => order({
+    start: {
+      mode: document.querySelector('input[name="mode"]:checked').value,
+      sound: !$('soundChoice').hidden && $('withSound').checked,
+    },
+  });
+  $('start').addEventListener('click', start);
+  // As the last time: the choices are still marked
+  $('again').addEventListener('click', start);
+  $('cancel').addEventListener('click', () => order('stop'));
+  $('stop').addEventListener('click', () => order('stop'));
+  $('home').addEventListener('click', () => order('home'));
+
+  function ask() {
+    if (!$('confirm').open) $('confirm').showModal();
+  }
+  $('quit').addEventListener('click', async () => {
+    if (ordering) return;
+    if (shown && shown.state === 'live') ask();
+    // It began to transmit meanwhile, from another tab
+    else if (await order({ quit: { confirmed: false } }) === 409 && shown.state === 'live') ask();
+  });
+  $('keep').addEventListener('click', () => $('confirm').close());
+  $('quitNow').addEventListener('click', async () => {
+    if (await order({ quit: { confirmed: true } }) !== 409) $('confirm').close();
+  });
+
+  // The link
+  let copyTimer = null;
+  function copied() {
+    setText($('copy'), 'Copiado');
+    clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => setText($('copy'), 'Copiar link'), 2000);
+    // For every tab to stop saying that it changed
+    send('/api/copied', { changes: ourChanges }).then(() => {
+      tabs.postMessage('changed');
+      poll();
+    });
+  }
+  $('link').addEventListener('focus', () => $('link').select());
+  $('link').addEventListener('click', () => $('link').select());
+  // With the keyboard, or the menu
+  $('link').addEventListener('copy', () => {
+    if ($('link').selectionEnd - $('link').selectionStart === ourLink.length) copied();
+  });
+  $('copy').addEventListener('click', async () => {
+    if (!ourLink) return;
+    try {
+      await navigator.clipboard.writeText(ourLink);
+      copied();
+    } catch (err) {
+      $('link').select();
+      const failed = 'O navegador não deixou copiar. O link está selecionado: aperte Ctrl+C.';
+      if (!document.execCommand('copy')) note($('problem'), failed);
     }
+  });
 
-    async function pollSound() {
-      clearTimeout(soundTimer);
-      try {
-        const response = await fetch('/api/sound');
-        if (response.ok) showSound(await response.json());
-      } catch (err) {
-        // The status above says that the program is gone
-        soundSection.classList.remove('visible');
-      } finally {
-        clearTimeout(soundTimer);
-        soundTimer = setTimeout(pollSound, 1000);
-      }
+  // The programs' sound. Their names are whatever the programs say: only ever set as text
+  const REASONS = {
+    discord: 'Nunca entra na transmissão',
+    mixer: 'Nunca entra: toca o som de outros programas',
+    recordsSound: 'Nunca entra: grava o som de outros programas',
+    pending: 'Ainda não identificado',
+    unknown: 'Fora: programa desconhecido',
+    callApp: 'Fora: é um programa de chamadas',
+    inCall: 'Fora enquanto usa o microfone',
+    option: 'Desligado ao abrir o programa',
+    turnedOff: 'Desligado por você',
+  };
+  const NOTES = {
+    echo: 'Se a página da transmissão estiver aberta nele com som, vai dar eco.',
+    microphone: 'Usa o microfone: se tiver chat de voz, as vozes dos outros também vão para a transmissão.',
+    thisTime: 'Não dá para diferenciar este programa de outros: a escolha vale só até ele fechar.',
+  };
+  let shownPrograms = '';
+  let soundTimer = null;
+
+  function make(tag, className, text) {
+    const made = document.createElement(tag);
+    if (className) made.className = className;
+    if (text !== undefined) made.textContent = text;
+    return made;
+  }
+
+  function switchButton(program, what, on, label) {
+    const button = make('button', '', label);
+    button.type = 'button';
+    button.dataset.key = JSON.stringify([program.id, what]);
+    button.setAttribute('aria-label', label + ': ' + program.name);
+    button.addEventListener('click', () => {
+      if (button.getAttribute('aria-disabled')) return;
+      button.setAttribute('aria-disabled', 'true');
+      switchSound(program.id, what, on);
+    });
+    return button;
+  }
+
+  function programItem(program) {
+    const item = make('li');
+    const row = make('div', 'row');
+    const text = make('div');
+    text.append(make('b', '', program.name));
+    text.append(program.captured
+      ? make('small', 'in', 'Na transmissão')
+      : make('small', '', REASONS[program.reason] || 'Fora da transmissão'));
+    row.append(text);
+    if (program.canSwitch) {
+      row.append(switchButton(program, 'sound', !program.on, program.on ? 'Desligar' : 'Ligar'));
     }
+    item.append(row);
+    for (const code of program.notes) {
+      if (NOTES[code]) item.append(make('div', 'note', NOTES[code]));
+    }
+    if (program.on && program.inCall !== null) {
+      const call = make('div', 'row call');
+      call.append(make('div', 'faint', program.inCall
+        ? 'Continua na transmissão durante chamadas'
+        : 'Sai da transmissão durante chamadas'));
+      call.append(switchButton(program, 'inCall', !program.inCall,
+        program.inCall ? 'Tirar em chamadas' : 'Manter em chamadas'));
+      item.append(call);
+    }
+    return item;
+  }
 
-    async function switchSound(id, what, on) {
-      let problem = null;
-      try {
-        const response = await fetch('/api/sound', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', 'X-Panel-Token': panelToken },
-          body: JSON.stringify({ id, what, on }),
-        });
-        if (response.status === 403) {
-          problem = 'This page is from before the program was opened again: reload it.';
-        } else if (response.status === 404) {
-          problem = 'That program is not playing any more.';
-        } else if (!response.ok) {
-          problem = 'The change was refused.';
-        }
-      } catch (err) {
-        problem = 'The program did not answer: nothing was changed.';
-      }
-      setNotice(soundSwitch, problem);
-      // The capture tells its new list a moment later; the buttons come back with it, or here
+  function showSound(sound) {
+    $('sound').hidden = sound === null;
+    if (sound === null) {
       shownPrograms = '';
-      soundTimer = setTimeout(pollSound, 100);
+      return;
     }
+    const { failure, storeProblem } = sound;
+    $('soundFailure').hidden = !failure;
+    if (failure) {
+      setText($('soundFailureText'), failure.retrying
+        ? 'A transmissão está sem som. O programa está tentando capturar de novo.'
+        : 'A transmissão está sem som, e o vídeo continua. Para ter som, pare e transmita de novo.');
+      setText($('soundFailureDetail'), failure.detail);
+    }
+    $('soundSilent').hidden = !sound.silent;
+    $('soundStore').hidden = !storeProblem;
+    if (storeProblem) {
+      setText($('soundStoreText'), storeProblem.unread
+        ? 'Não deu para ler as escolhas de som guardadas: valem as escolhas padrão. A próxima mudança substitui as antigas.'
+        : 'As escolhas de som valem agora, mas não ficaram guardadas para a próxima vez.');
+      setText($('soundStoreDetail'), storeProblem.detail);
+    }
+    $('soundEmpty').hidden = sound.programs.length > 0 || failure !== null;
+    // Built again only when something changed, with the focus where it was
+    const programs = JSON.stringify(sound.programs);
+    if (programs === shownPrograms) return;
+    shownPrograms = programs;
+    const focused = document.activeElement && document.activeElement.dataset.key;
+    $('programs').replaceChildren(...sound.programs.map(programItem));
+    if (focused) {
+      const again = [...$('programs').querySelectorAll('button')].find((b) => b.dataset.key === focused);
+      (again || $('title')).focus();
+    }
+  }
 
-    // Start the polling loops
-    pollStatus();
-    pollSound();
-  </script>
+  async function pollSound() {
+    clearTimeout(soundTimer);
+    try {
+      const response = await fetch('/api/sound');
+      if (response.ok) showSound(await response.json());
+    } catch (err) {
+      // The status says that the program is gone
+    } finally {
+      clearTimeout(soundTimer);
+      soundTimer = setTimeout(pollSound, 1000);
+    }
+  }
+
+  async function switchSound(id, what, on) {
+    const done = await send('/api/sound', { id, what, on });
+    note($('soundSwitch'), {
+      0: 'O programa não respondeu: nada mudou.',
+      204: '',
+      403: OLD_PAGE,
+      404: 'Esse programa não está mais tocando.',
+    }[done] ?? 'A mudança não foi aceita.');
+    // The capture tells its new list a moment later; the buttons come back with it, or here
+    shownPrograms = '';
+    clearTimeout(soundTimer);
+    soundTimer = setTimeout(pollSound, 100);
+  }
+
+  poll();
+  pollSound();
+</script>
 </body>
 </html>

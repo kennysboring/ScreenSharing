@@ -1,5 +1,6 @@
 //! Local control panel at http://127.0.0.1:8787, or another port if that one is taken: shows the
-//! room state and the viewer count, and switches the programs whose sound goes into the stream.
+//! transmission and who watches, switches the programs whose sound goes into it and, with
+//! `--panel`, starts and stops it (see `desk`). Its texts are the page's: from here it gets codes.
 //!
 //! Other users of this PC can connect here too: only the connections of the user that runs this are
 //! let in (see `connection_owner`), and nothing of the others' is read.
@@ -8,7 +9,12 @@
 //! connection, our Host (see [`Address`]) and, if they say it, our Origin; those that change
 //! something need the Origin, and a token that is new in every run and only our page has.
 
-use crate::connection_owner::{OnlyThisUser, Peer};
+use crate::{
+    connection_owner::{OnlyThisUser, Peer},
+    desk::{Act, Choice, Remote},
+    mode::Mode,
+    trouble::Kind,
+};
 use axum::{
     Json, Router,
     extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State},
@@ -21,16 +27,29 @@ use axum::{
     },
     middleware::{self, Next},
     response::{Html, IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
 };
 use common::secret::ct_eq;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     io,
     net::Ipv4Addr,
     sync::{Arc, Mutex},
+    time::Instant,
 };
 use tokio::net::TcpListener;
+
+/// What the page shows. The sound is asked for apart.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Status {
+    #[serde(flatten)]
+    state: Shown,
+    /// To be said back with an order (see `desk`)
+    turn: u64,
+    /// What transmissions are started with. `None` from the terminal: the page only shows
+    desk: Option<DeskView>,
+}
 
 #[derive(Serialize)]
 #[serde(
@@ -38,38 +57,94 @@ use tokio::net::TcpListener;
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-pub enum PanelStatus {
-    Creating,
+enum Shown {
+    Idle {
+        /// The server did not say that the last room is closed
+        room_left: bool,
+    },
+    Starting {
+        step: Step,
+    },
     Live {
         viewer_link: String,
         viewers: usize,
-        /// The program is trying to get back to the server
-        server_away: bool,
+        seconds: u64,
+        /// For how long the program has been trying to get back to the server
+        away_seconds: Option<u64>,
         /// How many times the link was replaced by the one here
         link_changes: u32,
+        /// And nobody copied it since
+        link_is_new: bool,
     },
-    Error {
-        message: String,
+    Stopping,
+    Ended {
+        kind: Kind,
+        detail: String,
     },
+    Closing,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DeskView {
+    mode: &'static str,
+    /// `None`: this build has no sound
+    sound: Option<bool>,
+    test: bool,
+}
+
+/// What a start is doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Step {
+    Image,
+    Link,
+}
+
+#[derive(Debug)]
 pub enum Phase {
-    Creating,
+    Idle {
+        room_left: bool,
+    },
+    Starting(Step),
     Live {
         viewer_link: String,
+        since: Instant,
     },
-    #[allow(dead_code)]
-    Error {
-        message: String,
+    Stopping,
+    /// The transmission ended on its own, or did not start
+    Ended {
+        kind: Kind,
+        /// Already without secrets (see `Trouble::for_panel`)
+        detail: String,
     },
+    /// The program is
+    Closing,
+}
+
+/// What the panel starts transmissions with.
+#[derive(Debug)]
+pub struct AtDesk {
+    pub choice: Choice,
+    pub has_sound: bool,
+    /// The test video goes in the screen's place
+    pub test: bool,
 }
 
 pub struct Panel {
     pub phase: Phase,
     /// Who watches now, with or without the server
     pub viewers: usize,
-    pub server_away: bool,
+    /// Since when there is no server
+    away_since: Option<Instant>,
     pub link_changes: u32,
+    /// Of the link copied last
+    link_copied: u32,
+    /// Whether the transmission has sound to show
+    pub sound_on: bool,
+    /// See `desk`
+    pub turn: u64,
+    pub desk: Option<AtDesk>,
 }
 
 impl Panel {
@@ -77,17 +152,90 @@ impl Panel {
         Self {
             phase,
             viewers: 0,
-            server_away: false,
+            away_since: None,
             link_changes: 0,
+            link_copied: 0,
+            sound_on: true,
+            turn: 0,
+            desk: None,
+        }
+    }
+
+    pub fn set_away(&mut self, away: bool) {
+        self.away_since = away.then(|| self.away_since.unwrap_or_else(Instant::now));
+    }
+
+    #[cfg(test)]
+    pub fn is_away(&self) -> bool {
+        self.away_since.is_some()
+    }
+
+    /// Nothing of the last transmission is left.
+    pub fn begin(&mut self, step: Step) {
+        *self = Self {
+            turn: self.turn,
+            desk: self.desk.take(),
+            sound_on: false,
+            ..Self::new(Phase::Starting(step))
+        };
+    }
+
+    fn status(&self) -> Status {
+        let state = match &self.phase {
+            Phase::Idle { room_left } => Shown::Idle {
+                room_left: *room_left,
+            },
+            Phase::Starting(step) => Shown::Starting { step: *step },
+            Phase::Live { viewer_link, since } => Shown::Live {
+                viewer_link: viewer_link.clone(),
+                viewers: self.viewers,
+                seconds: since.elapsed().as_secs(),
+                away_seconds: self.away_since.map(|since| since.elapsed().as_secs()),
+                link_changes: self.link_changes,
+                link_is_new: self.link_changes > self.link_copied,
+            },
+            Phase::Stopping => Shown::Stopping,
+            Phase::Ended { kind, detail } => Shown::Ended {
+                kind: *kind,
+                detail: detail.clone(),
+            },
+            Phase::Closing => Shown::Closing,
+        };
+        Status {
+            state,
+            turn: self.turn,
+            desk: self.desk.as_ref().map(|desk| DeskView {
+                mode: desk.choice.mode.option(),
+                sound: desk.has_sound.then_some(desk.choice.sound),
+                test: desk.test,
+            }),
         }
     }
 }
 
 pub type SharedPanel = Arc<Mutex<Panel>>;
 
-/// The panel of a transmission whose room is not there yet.
+/// The panel of a transmission started from the terminal, whose room is not there yet.
 pub fn creating() -> SharedPanel {
-    Arc::new(Mutex::new(Panel::new(Phase::Creating)))
+    Arc::new(Mutex::new(Panel::new(Phase::Starting(Step::Image))))
+}
+
+/// The panel that starts transmissions, with nothing started.
+pub fn at_desk(has_sound: bool, test: bool) -> SharedPanel {
+    let choice = Choice {
+        mode: Mode::Balanced,
+        sound: has_sound,
+    };
+    let desk = AtDesk {
+        choice,
+        has_sound,
+        test,
+    };
+    Arc::new(Mutex::new(Panel {
+        desk: Some(desk),
+        sound_on: false,
+        ..Panel::new(Phase::Idle { room_left: false })
+    }))
 }
 
 /// The programs' sound, as the panel shows and switches it.
@@ -103,13 +251,29 @@ pub type PanelSound = Option<Arc<dyn Sound>>;
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SoundView {
-    /// Why there is no sound at all
-    pub failure: Option<String>,
-    /// Why the stream has no sound though something plays
-    pub silent: Option<String>,
+    /// There is no sound at all
+    pub failure: Option<SoundFailure>,
+    /// The stream has no sound though something plays: every program is left out
+    pub silent: bool,
     /// What went wrong with the stored choices
-    pub store_problem: Option<String>,
+    pub store_problem: Option<StoreProblem>,
     pub programs: Vec<ProgramView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SoundFailure {
+    /// It is being tried again
+    pub retrying: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StoreProblem {
+    /// They were not read: the defaults count. Otherwise the last change was not kept
+    pub unread: bool,
+    pub detail: String,
 }
 
 /// A program playing. Its texts are the program's word: never to be shown as HTML.
@@ -122,12 +286,13 @@ pub struct ProgramView {
     pub captured: bool,
     /// Turned on: a browser can be, and be out during a call
     pub on: bool,
-    /// Why it is not captured
-    pub reason: Option<String>,
+    /// Why it is not captured, for the page to say
+    pub reason: Option<&'static str>,
     pub can_switch: bool,
     /// A browser's: whether it stays in while it uses the microphone
     pub in_call: Option<bool>,
-    pub notes: Vec<String>,
+    /// What to know of it, for the page to say
+    pub notes: Vec<&'static str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -144,7 +309,7 @@ pub enum SwitchError {
     Never,
 }
 
-/// The body of a change.
+/// The body of a change of the sound.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SwitchRequest {
@@ -158,6 +323,47 @@ struct SwitchRequest {
 enum What {
     Sound,
     InCall,
+}
+
+/// The body of an order (see `desk`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OrderRequest {
+    turn: u64,
+    act: ActRequest,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+enum ActRequest {
+    Start { mode: String, sound: bool },
+    Stop,
+    Home,
+    Quit { confirmed: bool },
+}
+
+impl ActRequest {
+    /// `None`: there is no such mode.
+    fn act(&self) -> Option<Act> {
+        Some(match self {
+            Self::Start { mode, sound } => Act::Start(Choice {
+                mode: Mode::from_option(mode)?,
+                sound: *sound,
+            }),
+            Self::Stop => Act::Stop,
+            Self::Home => Act::Home,
+            Self::Quit { confirmed } => Act::Quit {
+                confirmed: *confirmed,
+            },
+        })
+    }
+}
+
+/// The link was copied, after that many changes of it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CopiedRequest {
+    changes: u32,
 }
 
 /// The panel's usual port. If another program has it (another user's copy, too), the next free one
@@ -263,8 +469,25 @@ async fn only_our_page(
 
 #[derive(Clone)]
 struct Controls {
+    panel: SharedPanel,
     sound: PanelSound,
+    /// `None`: the terminal commands
+    remote: Option<Remote>,
     token: Arc<str>,
+}
+
+impl Controls {
+    /// What our page asks to change. The token is checked before the body is read.
+    #[allow(clippy::result_large_err)] // an answer is what it is
+    async fn change<T: DeserializeOwned>(&self, request: Request) -> Result<T, Response> {
+        let token = request.headers().get(TOKEN_HEADER);
+        if !token.is_some_and(|token| ct_eq(token.as_bytes(), self.token.as_bytes())) {
+            return Err(StatusCode::FORBIDDEN.into_response());
+        }
+        let body = Json::<T>::from_request(request, &()).await;
+        body.map(|Json(change)| change)
+            .map_err(IntoResponse::into_response)
+    }
 }
 
 fn new_token() -> String {
@@ -275,19 +498,14 @@ fn new_token() -> String {
     )
 }
 
-fn panel_router(panel: SharedPanel, sound: PanelSound, token: &str, address: Address) -> Router {
-    let controls = Controls {
-        sound,
-        token: token.into(),
-    };
-    let controls = Router::new()
-        .route("/api/sound", get(sound_view).post(sound_switch))
-        .route("/", get(panel_page))
-        .with_state(controls);
+fn panel_router(controls: Controls, address: Address) -> Router {
     Router::new()
+        .route("/", get(panel_page))
         .route("/api/status", get(panel_status))
-        .with_state(panel)
-        .merge(controls)
+        .route("/api/sound", get(sound_view).post(sound_switch))
+        .route("/api/order", post(order))
+        .route("/api/copied", post(copied))
+        .with_state(controls)
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(middleware::from_fn_with_state(
             Arc::new(address),
@@ -295,19 +513,49 @@ fn panel_router(panel: SharedPanel, sound: PanelSound, token: &str, address: Add
         ))
 }
 
-async fn sound_view(State(controls): State<Controls>) -> Json<Option<SoundView>> {
-    Json(controls.sound.map(|sound| sound.view()))
+/// 204 once it is done or begun, and 409 if it does not apply (any more).
+async fn order(State(controls): State<Controls>, request: Request) -> Response {
+    let order: OrderRequest = match controls.change(request).await {
+        Ok(order) => order,
+        Err(refused) => return refused,
+    };
+    let Some(remote) = controls.remote else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Some(act) = order.act.act() else {
+        return StatusCode::UNPROCESSABLE_ENTITY.into_response();
+    };
+    let status = match remote.order(order.turn, act).await {
+        Some(true) => StatusCode::NO_CONTENT,
+        Some(false) => StatusCode::CONFLICT,
+        None => StatusCode::SERVICE_UNAVAILABLE,
+    };
+    status.into_response()
 }
 
-/// The token is checked before the body is read.
+/// Every page stops saying that the link changed.
+async fn copied(State(controls): State<Controls>, request: Request) -> Response {
+    let copied: CopiedRequest = match controls.change(request).await {
+        Ok(copied) => copied,
+        Err(refused) => return refused,
+    };
+    let mut panel = controls.panel.lock().unwrap();
+    // One that was replaced meanwhile says nothing of the new one
+    panel.link_copied = panel
+        .link_copied
+        .max(copied.changes.min(panel.link_changes));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn sound_view(State(controls): State<Controls>) -> Json<Option<SoundView>> {
+    let on = controls.panel.lock().unwrap().sound_on;
+    Json(controls.sound.filter(|_| on).map(|sound| sound.view()))
+}
+
 async fn sound_switch(State(controls): State<Controls>, request: Request) -> Response {
-    let token = request.headers().get(TOKEN_HEADER);
-    if !token.is_some_and(|token| ct_eq(token.as_bytes(), controls.token.as_bytes())) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let change = match Json::<SwitchRequest>::from_request(request, &()).await {
-        Ok(Json(change)) => change,
-        Err(refused) => return refused.into_response(),
+    let change: SwitchRequest = match controls.change(request).await {
+        Ok(change) => change,
+        Err(refused) => return refused,
     };
     let Some(sound) = controls.sound else {
         return StatusCode::NOT_FOUND.into_response();
@@ -327,29 +575,29 @@ async fn sound_switch(State(controls): State<Controls>, request: Request) -> Res
     status.into_response()
 }
 
-/// Serves the panel on what [`listen`] gave.
-pub async fn run_panel(listener: TcpListener, port: u16, panel: SharedPanel, sound: PanelSound) {
-    let app = panel_router(panel, sound, &new_token(), Address::new(port))
-        .into_make_service_with_connect_info::<Peer>();
+/// Serves the panel on what [`listen`] gave. With `remote` it also commands.
+pub async fn run_panel(
+    listener: TcpListener,
+    port: u16,
+    panel: SharedPanel,
+    sound: PanelSound,
+    remote: Option<Remote>,
+) {
+    let controls = Controls {
+        panel,
+        sound,
+        remote,
+        token: new_token().into(),
+    };
+    let app =
+        panel_router(controls, Address::new(port)).into_make_service_with_connect_info::<Peer>();
     if let Err(e) = axum::serve(OnlyThisUser::new(listener), app).await {
         eprintln!("Error in axum::serve: {e}");
     }
 }
 
-async fn panel_status(State(panel): State<SharedPanel>) -> Json<PanelStatus> {
-    let guard = panel.lock().unwrap();
-    match &guard.phase {
-        Phase::Creating => Json(PanelStatus::Creating),
-        Phase::Live { viewer_link } => Json(PanelStatus::Live {
-            viewer_link: viewer_link.clone(),
-            viewers: guard.viewers,
-            server_away: guard.server_away,
-            link_changes: guard.link_changes,
-        }),
-        Phase::Error { message } => Json(PanelStatus::Error {
-            message: message.clone(),
-        }),
-    }
+async fn panel_status(State(controls): State<Controls>) -> Json<Status> {
+    Json(controls.panel.lock().unwrap().status())
 }
 
 /// The page, with the token for its changes. It runs no script but its own, whatever a program
@@ -388,13 +636,13 @@ mod tests {
     impl Sound for FakeSound {
         fn view(&self) -> SoundView {
             SoundView {
-                silent: Some("why".to_owned()),
+                silent: true,
                 programs: vec![ProgramView {
                     id: "mpv".to_owned(),
                     name: "<img src=x onerror=alert(1)>".to_owned(),
                     captured: false,
                     on: false,
-                    reason: Some("turned off".to_owned()),
+                    reason: Some("turnedOff"),
                     can_switch: true,
                     in_call: None,
                     notes: vec![],
@@ -418,14 +666,24 @@ mod tests {
     fn live_panel() -> SharedPanel {
         Arc::new(Mutex::new(Panel::new(Phase::Live {
             viewer_link: "https://203.0.113.7/room/room-abc".to_string(),
+            since: Instant::now(),
         })))
+    }
+
+    fn controls(sound: PanelSound) -> Controls {
+        Controls {
+            panel: live_panel(),
+            sound,
+            remote: None,
+            token: TOKEN.into(),
+        }
     }
 
     /// Sends `request` from `peer` to a panel with `sound`.
     async fn send(sound: PanelSound, peer: &str, mut request: Request) -> Response {
         let peer = Peer(peer.parse().unwrap());
         request.extensions_mut().insert(ConnectInfo(peer));
-        panel_router(live_panel(), sound, TOKEN, Address::new(PORT))
+        panel_router(controls(sound), Address::new(PORT))
             .oneshot(request)
             .await
             .unwrap()
@@ -624,14 +882,14 @@ mod tests {
             view,
             serde_json::json!({
                 "failure": null,
-                "silent": "why",
+                "silent": true,
                 "storeProblem": null,
                 "programs": [{
                     "id": "mpv",
                     "name": "<img src=x onerror=alert(1)>",
                     "captured": false,
                     "on": false,
-                    "reason": "turned off",
+                    "reason": "turnedOff",
                     "canSwitch": true,
                     "inCall": null,
                     "notes": []
@@ -679,7 +937,7 @@ mod tests {
             let mut request = request.body(Body::empty()).unwrap();
             let peer = Peer(LOCAL.parse().unwrap());
             request.extensions_mut().insert(ConnectInfo(peer));
-            let router = panel_router(live_panel(), None, TOKEN, Address::new(8790));
+            let router = panel_router(controls(None), Address::new(8790));
             router.oneshot(request).await.unwrap()
         };
         let us = "127.0.0.1:8790";
@@ -747,52 +1005,162 @@ mod tests {
         }
     }
 
-    async fn status_json(panel: SharedPanel) -> serde_json::Value {
-        let Json(status) = panel_status(State(panel)).await;
-        serde_json::to_value(status).expect("status should serialize")
+    fn status_json(panel: &SharedPanel) -> serde_json::Value {
+        serde_json::to_value(panel.lock().unwrap().status()).expect("status should serialize")
     }
 
-    #[tokio::test]
-    async fn test_panel_status_creating() {
+    #[test]
+    fn test_the_status_of_a_transmission_from_the_terminal() {
         let panel = creating();
-
         assert_eq!(
-            status_json(panel).await,
-            serde_json::json!({ "state": "creating" })
+            status_json(&panel),
+            serde_json::json!({ "state": "starting", "step": "image", "turn": 0, "desk": null })
         );
-    }
-
-    #[tokio::test]
-    async fn test_panel_status_live_counts_viewers() {
         let panel = live_panel();
         {
             let mut panel = panel.lock().unwrap();
             panel.viewers = 2;
-            panel.server_away = true;
+            panel.set_away(true);
             panel.link_changes = 1;
         }
-
         assert_eq!(
-            status_json(panel).await,
+            status_json(&panel),
             serde_json::json!({
                 "state": "live",
                 "viewerLink": "https://203.0.113.7/room/room-abc",
                 "viewers": 2,
-                "serverAway": true,
-                "linkChanges": 1
+                "seconds": 0,
+                "awaySeconds": 0,
+                "linkChanges": 1,
+                "linkIsNew": true,
+                "turn": 0,
+                "desk": null
             })
         );
+        panel.lock().unwrap().set_away(false);
+        assert!(status_json(&panel)["awaySeconds"].is_null());
+    }
+
+    #[test]
+    fn test_the_status_at_the_desk() {
+        let panel = at_desk(true, false);
+        let desk = serde_json::json!({ "mode": "balanced", "sound": true, "test": false });
+        assert_eq!(
+            status_json(&panel),
+            serde_json::json!({ "state": "idle", "roomLeft": false, "turn": 0, "desk": desk })
+        );
+        panel.lock().unwrap().phase = Phase::Ended {
+            kind: Kind::ServerFull,
+            detail: "boom".to_string(),
+        };
+        assert_eq!(
+            status_json(&panel),
+            serde_json::json!({
+                "state": "ended", "kind": "serverFull", "detail": "boom", "turn": 0, "desk": desk
+            })
+        );
+        assert!(status_json(&at_desk(false, true))["desk"]["sound"].is_null());
+    }
+
+    /// The router of a panel, and what it is sent as our page does it.
+    async fn post_to(controls: &Controls, path: &str, body: &str) -> u16 {
+        let mut request = change("127.0.0.1:8787", Some(OUR_ORIGIN), Some(TOKEN), body);
+        *request.uri_mut() = path.parse().unwrap();
+        let peer = Peer(LOCAL.parse().unwrap());
+        request.extensions_mut().insert(ConnectInfo(peer));
+        let router = panel_router(controls.clone(), Address::new(PORT));
+        router.oneshot(request).await.unwrap().status().as_u16()
     }
 
     #[tokio::test]
-    async fn test_panel_status_error() {
-        let panel = Arc::new(Mutex::new(Panel::new(Phase::Error {
-            message: "boom".to_string(),
-        })));
-
+    async fn test_the_link_is_new_until_that_one_is_copied() {
+        let controls = controls(None);
+        let is_new = || status_json(&controls.panel)["linkIsNew"] == true;
+        assert!(!is_new());
+        controls.panel.lock().unwrap().link_changes = 2;
+        // A page that still showed the one before
         assert_eq!(
-            status_json(panel).await,
-            serde_json::json!({ "state": "error", "message": "boom" })
+            post_to(&controls, "/api/copied", r#"{"changes":1}"#).await,
+            204
         );
+        assert!(is_new());
+        for _ in 0..2 {
+            assert_eq!(
+                post_to(&controls, "/api/copied", r#"{"changes":2}"#).await,
+                204
+            );
+            assert!(!is_new());
+        }
+        // Nor does one say it of links to come
+        assert_eq!(
+            post_to(&controls, "/api/copied", r#"{"changes":9}"#).await,
+            204
+        );
+        controls.panel.lock().unwrap().link_changes = 3;
+        assert!(is_new());
+    }
+
+    const START: &str = r#"{"turn":0,"act":{"start":{"mode":"game","sound":true}}}"#;
+
+    /// Everything that commands has the guards of the sound's changes.
+    #[tokio::test]
+    async fn test_no_order_without_our_host_origin_token_and_address() {
+        let us = "127.0.0.1:8787";
+        let origin = Some(OUR_ORIGIN);
+        let token = Some(TOKEN);
+        let evil = Some("http://evil.example");
+        for (path, body) in [("/api/order", START), ("/api/copied", r#"{"changes":0}"#)] {
+            for (host, origin, token, peer) in [
+                ("evil.example:8787", origin, token, LOCAL),
+                ("localhost:8787", origin, token, LOCAL),
+                (us, None, token, LOCAL),
+                (us, evil, token, LOCAL),
+                (us, origin, None, LOCAL),
+                (us, origin, Some("the toke"), LOCAL),
+                (us, origin, token, "192.0.2.1:50000"),
+            ] {
+                let mut request = change(host, origin, token, body);
+                *request.uri_mut() = path.parse().unwrap();
+                let response = send(None, peer, request).await;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} {host}");
+            }
+            // And none is a link to click
+            let response = get_with_host(Some(us), path).await;
+            assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_from_the_terminal_the_panel_does_not_command() {
+        assert_eq!(post_to(&controls(None), "/api/order", START).await, 404);
+    }
+
+    #[test]
+    fn test_what_an_order_says() {
+        let act = |act: &str| {
+            let body = format!(r#"{{"turn":7,"act":{act}}}"#);
+            let order = serde_json::from_str::<OrderRequest>(&body).ok()?;
+            assert_eq!(order.turn, 7);
+            order.act.act()
+        };
+        let choice = Choice {
+            mode: Mode::Game,
+            sound: false,
+        };
+        let start = act(r#"{"start":{"mode":"game","sound":false}}"#);
+        assert_eq!(start, Some(Act::Start(choice)));
+        assert_eq!(act(r#""stop""#), Some(Act::Stop));
+        assert_eq!(act(r#""home""#), Some(Act::Home));
+        let quit = act(r#"{"quit":{"confirmed":true}}"#);
+        assert_eq!(quit, Some(Act::Quit { confirmed: true }));
+        for wrong in [
+            r#"{"start":{"mode":"8k","sound":false}}"#,
+            r#"{"start":{"mode":"game"}}"#,
+            r#"{"start":{"mode":"game","sound":false,"x":1}}"#,
+            r#""quit""#,
+            r#""dance""#,
+        ] {
+            assert_eq!(act(wrong), None, "{wrong}");
+        }
     }
 }

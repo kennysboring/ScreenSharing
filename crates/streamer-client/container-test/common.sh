@@ -13,9 +13,9 @@ check() { # WHAT GOT EXPECTED
 }
 as() { runuser -u "$1" -- "${@:2}"; }
 # Runs in the background, its output in /tmp/NAME.txt; its PID in $streamer
-start() { # WHO NAME
+start() { # WHO NAME [OPTION...]
     as "$1" env HOME="/home/$1" SCREENSHARING_ROOM_SECRET_FILE="/home/$1/secret" \
-        sh -c 'echo $$ >"/tmp/$0.pid"; exec ./streamer-client 127.0.0.1:3000' "$2" >"/tmp/$2.txt" 2>&1 &
+        sh -c 'echo $$ >"/tmp/$0.pid"; exec ./streamer-client 127.0.0.1:3000 "$@"' "$2" "${@:3}" >"/tmp/$2.txt" 2>&1 &
     for _ in $(seq 50); do [ -s "/tmp/$2.pid" ] && break; sleep 0.02; done
     streamer=$(cat "/tmp/$2.pid"); rm "/tmp/$2.pid"
 }

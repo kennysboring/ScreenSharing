@@ -2,6 +2,7 @@
 //! file or a thread in the encoder's place: no GPU, no portal, no PipeWire.
 
 mod away;
+mod desk;
 
 use super::*;
 use crate::{encoder_slot::tests::fake_encoder, panel, parse_args};
@@ -554,7 +555,7 @@ async fn end_of_program(encoder: Option<u64>, again: Option<u64>) -> (Result<(),
             Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
             None => std::future::pending().await,
         }
-        "SIGINT"
+        "SIGINT again".to_owned()
     };
     let ended = stop_before_exit(transmission, again).await;
     let took = start.elapsed().as_secs_f64();
@@ -599,7 +600,7 @@ async fn test_a_second_signal_without_an_encoder_exits_at_once() {
     let start = Instant::now();
     let again = async {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        "SIGINT"
+        "SIGINT again".to_owned()
     };
     assert_eq!(stop_before_exit(transmission, again).await, Ok(()));
     assert!(start.elapsed() < Duration::from_millis(600));
@@ -624,7 +625,7 @@ async fn test_an_end_that_panics_is_told_and_the_rest_ends() {
 /// The test tone, in a build that has it.
 fn sound() -> Option<StartAudio> {
     #[cfg(feature = "audio")]
-    return Some(Box::new(crate::audio::start_test_tone));
+    return Some(Arc::new(crate::audio::start_test_tone));
     #[cfg(not(feature = "audio"))]
     None
 }

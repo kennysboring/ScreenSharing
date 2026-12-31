@@ -6,7 +6,7 @@
 
 use crate::{
     audio::{self, AudioSource, CHANNEL_CAPACITY, SoundThreads},
-    panel::{ProgramView, Sound, SoundView, Switch, SwitchError},
+    panel::{ProgramView, Sound, SoundFailure, SoundView, StoreProblem, Switch, SwitchError},
     sound_choices::Store,
     video::CaptureClock,
 };
@@ -51,9 +51,9 @@ pub struct Control {
 struct Now {
     programs: BTreeSet<Program>,
     /// Why there is no sound at all
-    failure: Option<String>,
+    failure: Option<SoundFailure>,
     /// What went wrong with the stored choices
-    store_problem: Option<String>,
+    store_problem: Option<StoreProblem>,
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -67,23 +67,29 @@ impl Control {
         let mut now = Now::default();
         let store = store
             .inspect_err(|e| {
-                now.store_problem = Some(format!("what you choose is not kept: {e}"));
+                now.store_problem = Some(StoreProblem {
+                    unread: false,
+                    detail: format!("what you choose is not kept: {e}"),
+                });
             })
             .ok();
         if let Some(store) = &store {
             match store.load() {
                 Ok(saved) => choices.store(saved),
                 Err(e) => {
-                    now.store_problem = Some(format!(
-                        "the choices in {} were not read ({e}): the defaults are used, and the \
-                         next change replaces that file",
-                        store.path().display()
-                    ));
+                    now.store_problem = Some(StoreProblem {
+                        unread: true,
+                        detail: format!(
+                            "the choices in {} were not read ({e}): the defaults are used, and \
+                             the next change replaces that file",
+                            store.path().display()
+                        ),
+                    });
                 }
             }
         }
         if let Some(problem) = &now.store_problem {
-            eprintln!("audio: {problem}");
+            eprintln!("audio: {}", problem.detail);
         }
         Arc::new(Self {
             choices: Shared::new(choices),
@@ -94,7 +100,10 @@ impl Control {
     }
 
     fn fail(&self, reason: &str) {
-        lock(&self.now).failure = Some(reason.to_owned());
+        lock(&self.now).failure = Some(SoundFailure {
+            retrying: false,
+            detail: reason.to_owned(),
+        });
     }
 
     /// The capture was stopped: nothing is known of the programs any more, and nothing is wrong.
@@ -109,7 +118,10 @@ impl Control {
         match event {
             Event::Connected => now.failure = None,
             Event::Disconnected(reason) => {
-                now.failure = Some(format!("no capture ({reason}): trying again"));
+                now.failure = Some(SoundFailure {
+                    retrying: true,
+                    detail: format!("no capture ({reason})"),
+                });
                 now.programs.clear();
             }
             Event::Programs(programs) => now.programs.clone_from(programs),
@@ -123,7 +135,7 @@ impl Sound for Control {
         let now = lock(&self.now);
         SoundView {
             failure: now.failure.clone(),
-            silent: silent(&now.programs),
+            silent: silent(&now.programs).is_some(),
             store_problem: now.store_problem.clone(),
             programs: now.programs.iter().map(view).collect(),
         }
@@ -153,9 +165,12 @@ impl Sound for Control {
             && let Some(store) = &self.store
         {
             let problem = store.save(&saved).err().map(|e| {
-                let problem = format!("the change was not kept for the next time: {e}");
-                eprintln!("audio: {problem}");
-                problem
+                let detail = format!("the change was not kept for the next time: {e}");
+                eprintln!("audio: {detail}");
+                StoreProblem {
+                    unread: false,
+                    detail,
+                }
             });
             lock(&self.now).store_problem = problem;
         }
@@ -174,10 +189,32 @@ fn view(program: &Program) -> ProgramView {
         captured: program.excluded.is_none(),
         // Out only for as long as the call
         on: matches!(program.excluded, None | Some(Reason::InCall)),
-        reason: program.excluded.map(|reason| reason.to_string()),
+        reason: program.excluded.map(code),
         can_switch: can_switch(program),
         in_call: (program.browser && can_switch(program)).then_some(program.in_call),
-        notes: notes(program).into_iter().map(str::to_owned).collect(),
+        notes: notes(program)
+            .into_iter()
+            .map(|note| match note {
+                ECHO => "echo",
+                ON_MICROPHONE => "microphone",
+                _ => "thisTime",
+            })
+            .collect(),
+    }
+}
+
+/// The page's name for it: the words there are its own.
+fn code(reason: Reason) -> &'static str {
+    match reason {
+        Reason::Discord => "discord",
+        Reason::Mixer => "mixer",
+        Reason::RecordsSound => "recordsSound",
+        Reason::Pending => "pending",
+        Reason::Unknown => "unknown",
+        Reason::CallApp => "callApp",
+        Reason::InCall => "inCall",
+        Reason::Option => "option",
+        Reason::TurnedOff => "turnedOff",
     }
 }
 
@@ -404,14 +441,12 @@ mod tests {
         let why = "the stream has no sound: every program playing is left out: game (turned off); \
                    vesktop (Discord, never captured)";
         let programs = [game, discord.clone()];
-        assert_eq!(
-            control(&folder, &programs).view().silent.as_deref(),
-            Some(why)
-        );
+        assert!(control(&folder, &programs).view().silent);
+        assert_eq!(silent(&programs.clone().into()).as_deref(), Some(why));
         assert!(list(&programs.into(), "").contains(&format!("WARNING: {why}")));
         // Nothing playing, or something in: there is nothing to explain
         for programs in [vec![], vec![discord, program("mpv", None)]] {
-            assert_eq!(control(&folder, &programs).view().silent, None);
+            assert!(!control(&folder, &programs).view().silent);
         }
     }
 
@@ -468,7 +503,8 @@ mod tests {
         let control = control(&folder, &[program("mpv", None)]);
         assert!(control.choices.get().saved().is_empty());
         let problem = control.view().store_problem.expect("told");
-        assert!(problem.contains("the defaults are used"), "{problem}");
+        assert!(problem.unread);
+        assert!(problem.detail.contains("the defaults are used"));
         assert_eq!(std::fs::read(folder.store().path()).unwrap(), b"{");
         control.switch("mpv", Switch::Sound(false)).unwrap();
         assert_eq!(control.view().store_problem, None);
@@ -484,7 +520,7 @@ mod tests {
         assert_eq!(control.switch("mpv", Switch::Sound(false)), Ok(()));
         assert_eq!(control.choices.get().saved()["mpv"].sound, Some(false));
         let problem = control.view().store_problem.expect("told");
-        assert!(problem.contains("not kept"), "{problem}");
+        assert!(!problem.unread && problem.detail.contains("not kept"));
     }
 
     #[test]
@@ -493,7 +529,8 @@ mod tests {
         let control = control(&folder, &[program("mpv", None)]);
         control.see(&Event::Disconnected("no PipeWire".to_owned()));
         let view = control.view();
-        assert!(view.failure.unwrap().contains("no PipeWire"));
+        let failure = view.failure.unwrap();
+        assert!(failure.retrying && failure.detail.contains("no PipeWire"));
         assert!(view.programs.is_empty(), "not known any more");
         control.see(&Event::Connected);
         assert_eq!(control.view().failure, None);
@@ -557,6 +594,7 @@ mod tests {
         }
         let panel = Panel::new(Phase::Live {
             viewer_link: "https://stream.example/room/example".to_owned(),
+            since: std::time::Instant::now(),
         });
         let sound: crate::panel::PanelSound = Some(control.clone());
         let (listener, port) = listen().await.unwrap();
@@ -565,6 +603,7 @@ mod tests {
             port,
             Arc::new(Mutex::new(panel)),
             sound,
+            None,
         ));
         let end = tokio::time::Instant::now() + Duration::from_secs(seconds.parse().unwrap());
         while tokio::time::Instant::now() < end {

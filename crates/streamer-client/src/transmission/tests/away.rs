@@ -215,7 +215,7 @@ async fn during(
     let feeding = feed_keyframes(transmission);
     let ended = tokio::select! {
         ended = transmission.serve(&town.address, &secret, panel, "the panel") => {
-            Some(ended.map(|never| match never {}).unwrap_err())
+            Some(ended.map(|never| match never {}).unwrap_err().detail)
         }
         () = async {
             town.host(1).await;
@@ -229,7 +229,7 @@ async fn during(
 /// The panel's count, whether it says the server is away, and the times the link changed.
 fn shown(panel: &SharedPanel) -> (usize, bool, u32) {
     let panel = panel.lock().unwrap();
-    (panel.viewers, panel.server_away, panel.link_changes)
+    (panel.viewers, panel.is_away(), panel.link_changes)
 }
 
 async fn shows(panel: &SharedPanel, expected: (usize, bool, u32)) {
@@ -240,7 +240,7 @@ async fn shows(panel: &SharedPanel, expected: (usize, bool, u32)) {
 
 fn link(panel: &SharedPanel) -> String {
     match &panel.lock().unwrap().phase {
-        Phase::Live { viewer_link } => viewer_link.clone(),
+        Phase::Live { viewer_link, .. } => viewer_link.clone(),
         _ => panic!("no link"),
     }
 }
