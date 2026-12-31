@@ -10,7 +10,9 @@
 
 use crate::encoder_slot::{EncoderSlot, EncoderThread, Joiner};
 use crate::mode::Mode;
+use crate::panel::{Phase, SharedPanel, Step};
 use crate::transmission::Held;
+use crate::trouble::{Kind, Trouble};
 use crate::video::{EncodedFrame, FrameSource, RequestKeyframe, gop_frames};
 use bytes::Bytes;
 use screen_capture::{
@@ -32,6 +34,15 @@ pub const SCREEN_GOP_SECONDS: u32 = 4;
 const FORMAT_TIMEOUT: Duration = Duration::from_secs(15);
 const STATS_INTERVAL: Duration = Duration::from_secs(10);
 
+/// Which screen the portal gives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    /// The one remembered, or, with `forget`, another that is remembered from then on
+    Remembered { forget: bool },
+    /// Asked for every time, and what is remembered stays as it is
+    Asked,
+}
+
 /// Opens the portal (dialog, or the restored choice), starts the capture thread publishing on
 /// `frames`, and waits for the negotiated size: the SDP offer announces the H.264 level for the
 /// size sent. The capture is in `held` from its start.
@@ -42,30 +53,47 @@ pub async fn start_screen_source(
     frames: broadcast::Sender<EncodedFrame>,
     mode: Mode,
     gop_seconds: u32,
-    forget_screen: bool,
+    which: Which,
     rate_control: vaapi_encoder::rate::RateControl,
     pacer_factor: f64,
     allow_unsafe_kernel: bool,
-) -> Result<FrameSource, String> {
+    panel: &SharedPanel,
+) -> Result<FrameSource, Trouble> {
     // Before the portal dialog: the encoder would refuse too, but only after it
-    crate::video::check_encode_kernel(allow_unsafe_kernel)?;
+    crate::video::check_encode_kernel(allow_unsafe_kernel)
+        .map_err(|e| Trouble::new(Kind::Kernel, e))?;
     rate_control.validate().map_err(|e| e.to_string())?;
     let gop = gop_frames(gop_seconds, SCREEN_FPS)?;
-    let store = TokenStore::from_env().map_err(|e| format!("restore token: {e}"))?;
-    if forget_screen {
-        store
-            .forget()
-            .map_err(|e| format!("forgetting the screen choice: {e}"))?;
-        eprintln!("screen: forgot the stored screen choice");
-    }
+    let store = match which {
+        Which::Asked => None,
+        Which::Remembered { forget } => {
+            let store = TokenStore::from_env().map_err(|e| format!("restore token: {e}"))?;
+            if forget {
+                store
+                    .forget()
+                    .map_err(|e| format!("forgetting the screen choice: {e}"))?;
+                eprintln!("screen: forgot the stored screen choice");
+            }
+            Some(store)
+        }
+    };
     // Before the dialog too: nothing is asked for in vain
     let permit = slot.take().await?;
+    panel.lock().unwrap().phase = Phase::Starting(Step::Screen);
     let (opening, opened) = portal::start_opening(store);
     held.portal = Some(opening);
     let mut portal = opened
         .await
         .map_err(|_| "portal: the task that opens it broke")?
-        .map_err(|e| format!("portal: {e}"))?;
+        .map_err(|e| {
+            let kind = if portal::was_cancelled(&e) {
+                Kind::Cancelled
+            } else {
+                Kind::Portal
+            };
+            Trouble::new(kind, format!("portal: {e}"))
+        })?;
+    panel.lock().unwrap().phase = Phase::Starting(Step::Image);
     let fd = portal
         .fd
         .take()
@@ -138,9 +166,15 @@ pub async fn start_screen_source(
             eprintln!("portal: closing the session: {e}");
         }
         let outcome = match joined {
-            Ok(Ok(outcome)) => outcome.map_err(|reason| reason.to_string()),
-            Ok(Err(_)) => Err("the capture thread panicked".to_owned()),
-            Err(e) => Err(format!("waiting for the capture thread: {e}")),
+            Ok(Ok(outcome)) => outcome.map_err(|reason| {
+                let kind = match reason {
+                    StopReason::SharingEnded => Kind::SharingEnded,
+                    _ => Kind::Capture,
+                };
+                Trouble::new(kind, reason.to_string())
+            }),
+            Ok(Err(_)) => Err(Trouble::new(Kind::Capture, "the capture thread panicked")),
+            Err(e) => Err(format!("waiting for the capture thread: {e}").into()),
         };
         let _ = ended_tx.send(outcome);
     });
@@ -155,15 +189,17 @@ pub async fn start_screen_source(
         Ok(Ok(sizes)) => sizes,
         // The thread ended before negotiating: its outcome says why
         Ok(Err(_)) => {
-            let why = capture.ended().await.err().unwrap_or_default();
-            return Err(format!("screen capture: {why}"));
+            let why = capture.ended().await.err();
+            let why = why.unwrap_or_else(|| Trouble::new(Kind::Capture, ""));
+            return Err(Trouble::new(why.kind, format!("screen capture: {why}")));
         }
         Err(_) => {
             let _ = capture.stop().await;
-            return Err(format!(
+            let why = format!(
                 "screen capture: no video format negotiated within {} s",
                 FORMAT_TIMEOUT.as_secs()
-            ));
+            );
+            return Err(Trouble::new(Kind::Capture, why));
         }
     };
     let level = level_for(sizes.sent.0, sizes.sent.1, SCREEN_FPS) as u8;

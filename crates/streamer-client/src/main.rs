@@ -52,8 +52,8 @@ const USAGE: &str = "usage: streamer-client <https://host[:port] | local-ip:port
                      [--bitrate N[k|M]] [--pacer-factor F] [--allow-unsafe-kernel] \
                      [--audio [--audio-exclude PROGRAM]... [--audio-allow PROGRAM]... \
                      [--audio-allow-mic BROWSER]...]\n       \
-                     streamer-client <address> --panel: transmissions are started and stopped on \
-                     the local panel";
+                     streamer-client <address> --panel [--source screen|file]: the screen, or the \
+                     test file, is sent when asked on the local panel";
 
 /// Rate control of the encoding sources, before the encoder crate's type (it only builds with
 /// the `vaapi` feature).
@@ -195,15 +195,18 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
         audio_allow_mic: Vec::new(),
         panel: false,
     };
+    let mut given_source = None;
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--source" => {
-                options.source = match args.next().as_deref() {
+                let source = match args.next().as_deref() {
                     Some("file") => SourceKind::File,
                     Some("vaapi-test") => SourceKind::VaapiTest,
                     Some("screen") => SourceKind::Screen,
                     other => return Err(format!("unknown source {other:?}\n{USAGE}")),
-                }
+                };
+                options.source = source;
+                given_source = Some(source);
             }
             "--mode" => {
                 let mode = args.next().as_deref().and_then(Mode::from_option);
@@ -276,8 +279,20 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Options, String>
                 return Err(format!("{name} does not go with --panel"));
             }
         }
-        if options.source != SourceKind::File {
-            return Err("--panel only sends the test file for now".to_owned());
+        // The screen, unless the test file is asked for
+        match given_source {
+            None => options.source = SourceKind::Screen,
+            Some(SourceKind::VaapiTest) => {
+                return Err("--panel sends the screen, or the test file (--source file)".to_owned());
+            }
+            Some(_) => {}
+        }
+        if options.source == SourceKind::Screen && !cfg!(feature = "screen") {
+            return Err(
+                "this build has no screen capture: rebuild with --features screen, or use --panel \
+                 with --source file"
+                    .to_owned(),
+            );
         }
     }
     if options.forget_screen && options.source != SourceKind::Screen {
@@ -553,7 +568,7 @@ async fn transmit(
 ) -> ExitCode {
     // Started first so a source that cannot run (a VA-API error, the wrong kernel, a cancelled
     // portal dialog) stops the program before a room is created
-    if let Err(msg) = transmission.start(options, start_audio).await {
+    if let Err(msg) = transmission.start(options, start_audio, panel).await {
         eprintln!("{msg}");
         return ExitCode::FAILURE;
     }
@@ -1164,6 +1179,33 @@ mod tests {
     }
 
     #[test]
+    fn test_the_panel_sends_the_screen_and_asks_for_the_rest() {
+        let with = |more: &[&str]| parse(&[&["127.0.0.1:3000", "--panel"], more].concat());
+        let screen = with(&[]).map(|options| (options.source, options.panel));
+        if cfg!(feature = "screen") {
+            assert_eq!(screen, Ok((SourceKind::Screen, true)));
+            assert!(with(&["--bitrate", "4M"]).is_ok());
+        } else {
+            assert!(screen.unwrap_err().contains("--features screen"));
+        }
+        assert_eq!(
+            with(&["--source", "file"]).unwrap().source,
+            SourceKind::File
+        );
+        for refused in [
+            &["--mode", "game"][..],
+            &["--audio"],
+            &["--forget-screen"],
+            &["--allow-unsafe-kernel"],
+            &["--source", "vaapi-test"],
+        ] {
+            assert!(with(refused).is_err(), "{refused:?}");
+        }
+        // And the terminal's way is as it was
+        assert!(!parse(&["127.0.0.1:3000"]).unwrap().panel);
+    }
+
+    #[test]
     fn test_mode_is_for_the_screen_and_one_of_three() {
         let screen =
             |more: &[&str]| parse(&[&["127.0.0.1:3000", "--source", "screen"][..], more].concat());
@@ -1504,7 +1546,7 @@ mod tests {
     #[tokio::test]
     async fn test_vaapi_source_needs_the_feature() {
         let err = Transmission::new(EncoderSlot::new())
-            .start(&options(SourceKind::VaapiTest), None)
+            .start(&options(SourceKind::VaapiTest), None, &panel::creating())
             .await
             .err();
         assert!(err.is_some_and(|e| e.detail.contains("--features vaapi")));
@@ -1514,7 +1556,7 @@ mod tests {
     #[tokio::test]
     async fn test_screen_source_needs_the_feature() {
         let err = Transmission::new(EncoderSlot::new())
-            .start(&options(SourceKind::Screen), None)
+            .start(&options(SourceKind::Screen), None, &panel::creating())
             .await
             .err();
         assert!(err.is_some_and(|e| e.detail.contains("--features screen")));

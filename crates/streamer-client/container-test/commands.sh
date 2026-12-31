@@ -1,6 +1,6 @@
 # Ana commands from the panel (--panel). Bia, on the same PC, and root cannot, even with Ana's token.
 . ./common.sh
-start ana ana --panel
+start ana ana --panel --source file
 for _ in $(seq 50); do [ "$(ask ana get 8787 /api/status 127.0.0.1:8787)" = 200 ] && break; sleep 0.1; done
 ask ana token 8787 /tmp/token; chmod 644 /tmp/token
 begin='{"turn":0,"act":{"start":{"mode":"game","sound":false}}}'

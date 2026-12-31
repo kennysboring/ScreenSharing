@@ -721,7 +721,10 @@ async fn cycles_with_the_test_file() {
         server.seen.video.store(0, Ordering::Relaxed);
         server.seen.audio.store(0, Ordering::Relaxed);
         let mut transmission = transmission(&slot);
-        transmission.start(&options, sound()).await.unwrap();
+        transmission
+            .start(&options, sound(), &panel::creating())
+            .await
+            .unwrap();
         transmission.held.encoder = Some(fake_encoder(&slot, false).await.unwrap().0);
         let feeding = feed_keyframes(&transmission);
         serve_until(&mut transmission, &server, Duration::from_millis(100)).await;

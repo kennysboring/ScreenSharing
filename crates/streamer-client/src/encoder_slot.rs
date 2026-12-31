@@ -6,6 +6,7 @@
 //! for the encoder's to end, so it comes back exactly then: whoever stopped waiting, and however
 //! the encoder's thread ended.
 
+use crate::trouble::{Kind, Trouble};
 use std::{sync::Arc, thread, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
 
@@ -16,6 +17,11 @@ const AFTER_LIMIT: Duration = Duration::from_secs(3);
 
 const BUSY: &str = "the encoder of the last transmission did not stop: no other starts beside it. \
                     Close the program and open it again; if that does not help, restart the PC";
+
+/// Why no transmission starts while an encoder does not end.
+pub fn stuck() -> Trouble {
+    Trouble::new(Kind::EncoderStuck, BUSY)
+}
 
 #[derive(Clone)]
 pub struct EncoderSlot(Arc<Semaphore>);
@@ -30,10 +36,10 @@ impl EncoderSlot {
 
     /// The permit, or an error if the last encoder still runs after [`STOP_LIMIT`].
     #[cfg_attr(not(feature = "vaapi"), allow(dead_code))]
-    pub async fn take(&self) -> Result<EncoderPermit, String> {
+    pub async fn take(&self) -> Result<EncoderPermit, Trouble> {
         match tokio::time::timeout(STOP_LIMIT, Arc::clone(&self.0).acquire_owned()).await {
             Ok(Ok(permit)) => Ok(EncoderPermit(permit)),
-            _ => Err(BUSY.to_owned()),
+            _ => Err(stuck()),
         }
     }
 
@@ -85,9 +91,9 @@ impl<T: Send + 'static> Joiner<T> {
 /// A running encoder: stops it, or tells when it ended on its own.
 pub struct EncoderThread {
     ask_to_stop: Box<dyn Fn() + Send + Sync>,
-    ended: oneshot::Receiver<Result<(), String>>,
+    ended: oneshot::Receiver<Result<(), Trouble>>,
     /// Kept once known, so asking again never polls the finished channel
-    outcome: Option<Result<(), String>>,
+    outcome: Option<Result<(), Trouble>>,
     slot: EncoderSlot,
     /// Its end on its own is the transmission's (the screen's: the user stopped sharing)
     pub ends_all: bool,
@@ -98,7 +104,7 @@ impl EncoderThread {
     /// `ended` resolves when all is over: `Ok` only if it was asked to stop.
     pub fn new(
         ask_to_stop: impl Fn() + Send + Sync + 'static,
-        ended: oneshot::Receiver<Result<(), String>>,
+        ended: oneshot::Receiver<Result<(), Trouble>>,
         slot: EncoderSlot,
     ) -> Self {
         Self {
@@ -111,13 +117,13 @@ impl EncoderThread {
     }
 
     /// Cancel-safe (for `select!`), and repeats the outcome once known.
-    pub async fn ended(&mut self) -> Result<(), String> {
+    pub async fn ended(&mut self) -> Result<(), Trouble> {
         if let Some(outcome) = &self.outcome {
             return outcome.clone();
         }
         let outcome = (&mut self.ended)
             .await
-            .unwrap_or_else(|_| Err("the screen capture task ended".to_owned()));
+            .unwrap_or_else(|_| Err("the screen capture task ended".into()));
         self.outcome = Some(outcome.clone());
         outcome
     }
@@ -164,7 +170,7 @@ pub mod tests {
     pub async fn fake_encoder(
         slot: &EncoderSlot,
         hangs: bool,
-    ) -> Result<(EncoderThread, mpsc::Sender<()>), String> {
+    ) -> Result<(EncoderThread, mpsc::Sender<()>), Trouble> {
         let joiner = Joiner::start(slot.take().await?)?;
         let (stop, stopped) = mpsc::channel::<()>();
         let (release, released) = mpsc::channel::<()>();
@@ -177,7 +183,7 @@ pub mod tests {
         let joined = joiner.watch(thread);
         let (ended_tx, ended) = oneshot::channel();
         tokio::spawn(async move {
-            let _ = ended_tx.send(joined.await.map(|_| ()).map_err(|e| e.to_string()));
+            let _ = ended_tx.send(joined.await.map(|_| ()).map_err(|e| e.to_string().into()));
         });
         let ask = move || {
             let _ = stop.send(());
@@ -220,7 +226,7 @@ pub mod tests {
             tokio::time::pause();
             let refused = fake_encoder(&slot, false).await.map(|_| ()).unwrap_err();
             tokio::time::resume();
-            assert_eq!(refused, BUSY);
+            assert_eq!(refused.kind, Kind::EncoderStuck);
         }
         let took = start.elapsed();
         assert!((4..8).contains(&took.as_secs()), "{took:?}");

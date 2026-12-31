@@ -84,6 +84,7 @@ pub type StartSource = Arc<
             broadcast::Sender<EncodedFrame>,
             &'a EncoderSlot,
             &'a mut Held,
+            &'a SharedPanel,
         ) -> BoxFuture<'a, Result<FrameSource, Trouble>>
         + Send
         + Sync,
@@ -124,8 +125,8 @@ impl Transmission {
     pub fn new(slot: EncoderSlot) -> Self {
         Self {
             slot,
-            start_source: Arc::new(|options, frames, slot, held| {
-                Box::pin(start_source(options, frames, slot, held))
+            start_source: Arc::new(|options, frames, slot, held, panel| {
+                Box::pin(start_source(options, frames, slot, held, panel))
             }),
             source: None,
             audio: None,
@@ -158,11 +159,12 @@ impl Transmission {
         &mut self,
         options: &Options,
         start_audio: Option<StartAudio>,
+        panel: &SharedPanel,
     ) -> Result<(), Trouble> {
         // No session listens yet, so the first receiver is dropped: sessions subscribe later
         let (frames, _) = broadcast::channel(FRAME_CHANNEL_CAPACITY);
         let start_source = Arc::clone(&self.start_source);
-        let source = start_source(options, frames, &self.slot, &mut self.held).await?;
+        let source = start_source(options, frames, &self.slot, &mut self.held, panel).await?;
         // Without sound if it cannot start: the video does not depend on it
         if let Some(start) = start_audio {
             match start(source.clock()) {
@@ -454,10 +456,7 @@ impl Transmission {
                     continue;
                 }
                 why = capture_ended(encoder) => {
-                    return Err(Trouble::new(
-                        Kind::Capture,
-                        format!("screen capture ended: {why}"),
-                    ));
+                    return Err(Trouble::new(why.kind, format!("screen capture ended: {why}")));
                 }
             };
             let text = match message {
@@ -894,10 +893,10 @@ async fn close_all(mut changing: JoinSet<Option<Offered>>) {
 
 /// Resolves only if the capture ended on its own (the user stopped sharing, or an error), with the
 /// reason.
-async fn capture_ended(encoder: &mut Option<EncoderThread>) -> String {
+async fn capture_ended(encoder: &mut Option<EncoderThread>) -> Trouble {
     match encoder {
         Some(encoder) if encoder.ends_all => match encoder.ended().await {
-            Ok(()) => "the screen capture stopped".to_owned(),
+            Ok(()) => Trouble::new(Kind::Capture, "the screen capture stopped"),
             Err(e) => e,
         },
         _ => std::future::pending().await,
@@ -910,6 +909,7 @@ async fn start_source(
     frames: broadcast::Sender<EncodedFrame>,
     slot: &EncoderSlot,
     held: &mut Held,
+    panel: &SharedPanel,
 ) -> Result<FrameSource, Trouble> {
     match options.source {
         SourceKind::File => {
@@ -938,7 +938,7 @@ async fn start_source(
         }
         #[cfg(not(feature = "vaapi"))]
         SourceKind::VaapiTest => {
-            drop((frames, slot, held));
+            drop((frames, slot, held, panel));
             Err("this build has no VA-API support; rebuild with --features vaapi".into())
         }
         #[cfg(feature = "screen")]
@@ -951,23 +951,30 @@ async fn start_source(
             let gop = options
                 .gop_seconds
                 .unwrap_or(crate::screen::SCREEN_GOP_SECONDS);
+            let which = if options.panel {
+                crate::screen::Which::Asked
+            } else {
+                crate::screen::Which::Remembered {
+                    forget: options.forget_screen,
+                }
+            };
             crate::screen::start_screen_source(
                 slot,
                 held,
                 frames,
                 mode,
                 gop,
-                options.forget_screen,
+                which,
                 options.rate_control(),
                 options.pacer_factor(),
                 options.allow_unsafe_kernel,
+                panel,
             )
             .await
-            .map_err(Trouble::from)
         }
         #[cfg(not(feature = "screen"))]
         SourceKind::Screen => {
-            drop((frames, slot, held));
+            drop((frames, slot, held, panel));
             Err("this build has no screen capture; rebuild with --features screen".into())
         }
     }

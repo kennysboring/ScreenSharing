@@ -452,7 +452,7 @@ pub async fn start_vaapi_test_source(
     // wakes it with an IDR
     let watch = frames.clone();
     let has_receivers = move || watch.receiver_count() > 0;
-    let joiner = Joiner::start(slot.take().await?)?;
+    let joiner = Joiner::start(slot.take().await.map_err(|e| e.detail)?)?;
     let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stopped = Arc::clone(&stop);
     let start = std::time::Instant::now();
@@ -478,7 +478,7 @@ pub async fn start_vaapi_test_source(
     tokio::spawn(async move {
         let _ = ended_tx.send(match joined.await {
             Ok(Ok(())) => Ok(()),
-            _ => Err("the encoder thread panicked".to_owned()),
+            _ => Err("the encoder thread panicked".into()),
         });
     });
     let ask_to_stop = move || stop.store(true, std::sync::atomic::Ordering::Relaxed);

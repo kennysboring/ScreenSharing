@@ -7,6 +7,9 @@
 //! with it: whatever the portal answers, or does not, nothing outlives a cancelled or failed
 //! start. ashpd's own connection is one for the life of the process.
 //!
+//! Without a [`TokenStore`] the portal always asks, and the choice is only for that time: the one
+//! remembered for the terminal is neither used nor changed.
+//!
 //! The restore token is never printed: ashpd's response type has no `Debug`, and the token only
 //! travels as a [`RestoreToken`].
 
@@ -16,7 +19,7 @@ use crate::{
 };
 use ashpd::{
     desktop::{
-        PersistMode, Session,
+        PersistMode, ResponseError, Session,
         screencast::{CursorMode, Screencast, SelectSourcesOptions, SourceType},
     },
     zbus::Connection,
@@ -52,9 +55,9 @@ pub struct Opening {
 
 /// [`open`] in a task of its own, and its result.
 pub fn start_opening(
-    store: TokenStore,
+    store: Option<TokenStore>,
 ) -> (Opening, oneshot::Receiver<Result<PortalSession, Error>>) {
-    opening(|cancelled| async move { open(&store, cancelled).await })
+    opening(|cancelled| async move { open(store.as_ref(), cancelled).await })
 }
 
 fn opening<F>(
@@ -93,15 +96,38 @@ impl Drop for Opening {
     }
 }
 
+/// The dialog ended well, and without a screen.
+#[derive(Debug)]
+struct NothingChosen;
+
+impl std::fmt::Display for NothingChosen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the portal returned no stream (was the dialog cancelled?)")
+    }
+}
+
+impl std::error::Error for NothingChosen {}
+
+/// Whether [`open`] failed because the user closed the dialog without choosing: nothing is wrong.
+pub fn was_cancelled(error: &Error) -> bool {
+    let answer = error.downcast_ref::<ashpd::Error>();
+    matches!(
+        answer,
+        Some(ashpd::Error::Response(ResponseError::Cancelled))
+    ) || error.is::<NothingChosen>()
+}
+
 /// Opens a session for one monitor with the cursor drawn into the frames. With a stored token
 /// the portal may restore the previous choice without a dialog; the token it returns (a new one
 /// each time) replaces the stored one. Token storage errors are reported and do not stop the
 /// capture: without a token the portal just asks again.
 ///
+/// Without a `store` the portal asks, and keeps nothing.
+///
 /// The user may take as long as they want over the dialog, until `cancelled` resolves. That one,
 /// an error or a portal that does not answer end the session before this returns.
 pub async fn open<C>(
-    store: &TokenStore,
+    store: Option<&TokenStore>,
     cancelled: impl Future<Output = C>,
 ) -> Result<PortalSession, Error> {
     let connection = in_time(Connection::session()).await?;
@@ -110,7 +136,7 @@ pub async fn open<C>(
 
 async fn open_on<C>(
     connection: Connection,
-    store: &TokenStore,
+    store: Option<&TokenStore>,
     cancelled: impl Future<Output = C>,
 ) -> Result<PortalSession, Error> {
     let mut session = None;
@@ -153,13 +179,19 @@ async fn end(session: Option<Session<Screencast>>, connection: Connection) -> Re
 /// [`open_on`]'s questions. `session_slot` has the session from the moment there is one.
 async fn ask(
     connection: &Connection,
-    store: &TokenStore,
+    store: Option<&TokenStore>,
     session_slot: &mut Option<Session<Screencast>>,
 ) -> Result<PortalSession, Error> {
-    let token = store.load().unwrap_or_else(|e| {
-        eprintln!("portal: ignoring the stored restore token: {e}");
-        None
+    let token = store.and_then(|store| {
+        store.load().unwrap_or_else(|e| {
+            eprintln!("portal: ignoring the stored restore token: {e}");
+            None
+        })
     });
+    let persist = match store {
+        Some(_) => PersistMode::ExplicitlyRevoked,
+        None => PersistMode::DoNot,
+    };
     eprintln!(
         "portal: {}",
         if token.is_some() {
@@ -179,7 +211,7 @@ async fn ask(
                 .set_sources(SourceType::MONITOR)
                 .set_cursor_mode(CursorMode::EMBEDDED)
                 .set_multiple(false)
-                .set_persist_mode(PersistMode::ExplicitlyRevoked)
+                .set_persist_mode(persist)
                 .set_restore_token(token.as_ref().map(RestoreToken::as_str)),
         ),
     )
@@ -190,22 +222,21 @@ async fn ask(
         .await?
         .response()?;
 
-    match response.restore_token() {
-        Some(new) => match RestoreToken::new(new.to_owned()) {
-            Some(new) => {
-                if let Err(e) = store.save(&new) {
-                    eprintln!("portal: could not save the restore token: {e}");
+    if let Some(store) = store {
+        match response.restore_token() {
+            Some(new) => match RestoreToken::new(new.to_owned()) {
+                Some(new) => {
+                    if let Err(e) = store.save(&new) {
+                        eprintln!("portal: could not save the restore token: {e}");
+                    }
                 }
-            }
-            None => eprintln!("portal: the restore token it returned is malformed; not saved"),
-        },
-        None => eprintln!("portal: no restore token returned; the dialog will show next time"),
+                None => eprintln!("portal: the restore token it returned is malformed; not saved"),
+            },
+            None => eprintln!("portal: no restore token returned; the dialog will show next time"),
+        }
     }
 
-    let stream = response
-        .streams()
-        .first()
-        .ok_or("the portal returned no stream (was the dialog cancelled?)")?;
+    let stream = response.streams().first().ok_or(NothingChosen)?;
     let node_id = stream.pipe_wire_node_id();
     let size = stream.size();
     let fd = in_time(proxy.open_pipe_wire_remote(session, Default::default())).await?;

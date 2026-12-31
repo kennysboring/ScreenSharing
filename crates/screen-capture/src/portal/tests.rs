@@ -46,7 +46,11 @@ struct Bus {
     address: String,
     portal: Connection,
     calls: Arc<Mutex<Vec<String>>>,
+    /// The options of the last SelectSources: the persist mode, and whether it had a token
+    asked: Asked,
 }
+
+type Asked = Arc<Mutex<Option<(u32, bool)>>>;
 
 impl Drop for Bus {
     fn drop(&mut self) {
@@ -89,13 +93,16 @@ impl Bus {
         let calls = Arc::default();
         let stream = MessageStream::from(&portal);
         portal.request_name(NAME).await.unwrap();
-        tokio::spawn(serve(portal.clone(), stream, does, Arc::clone(&calls)));
+        let asked = Arc::default();
+        let noted = (Arc::clone(&calls), Arc::clone(&asked));
+        tokio::spawn(serve(portal.clone(), stream, does, noted));
         Self {
             daemon,
             dir,
             address,
             portal,
             calls,
+            asked,
         }
     }
 
@@ -137,11 +144,21 @@ impl Bus {
         Opening,
         oneshot::Receiver<Result<PortalSession, Error>>,
     ) {
+        self.opening_with(Some(self.store())).await
+    }
+
+    async fn opening_with(
+        &self,
+        store: Option<TokenStore>,
+    ) -> (
+        String,
+        Opening,
+        oneshot::Receiver<Result<PortalSession, Error>>,
+    ) {
         let client = connect(&self.address).await;
         let name = client.unique_name().unwrap().to_string();
-        let store = self.store();
         let (opening, session) =
-            opening(|cancelled| async move { open_on(client, &store, cancelled).await });
+            opening(|cancelled| async move { open_on(client, store.as_ref(), cancelled).await });
         (name, opening, session)
     }
 }
@@ -154,7 +171,7 @@ async fn serve(
     portal: Connection,
     mut messages: MessageStream,
     does: Does,
-    calls: Arc<Mutex<Vec<String>>>,
+    (calls, asked): (Arc<Mutex<Vec<String>>>, Asked),
 ) {
     while let Some(Ok(message)) = messages.next().await {
         if message.message_type() != Type::MethodCall {
@@ -175,6 +192,14 @@ async fn serve(
             let error = "org.freedesktop.DBus.Error.Failed";
             let _ = portal.reply_error(&header, error, &"no").await;
             continue;
+        }
+        if method == "SelectSources" {
+            type Body = (OwnedObjectPath, HashMap<String, OwnedVariant>);
+            let options = message.body().deserialize::<Body>().unwrap().1;
+            let persist = options.get("persist_mode").map(|mode| mode.try_clone());
+            let persist = persist.map_or(0, |mode| u32::try_from(mode.unwrap()).unwrap());
+            let has_token = options.contains_key("restore_token");
+            *asked.lock().unwrap() = Some((persist, has_token));
         }
         answer(&portal, &message, &method, does).await;
     }
@@ -276,6 +301,26 @@ async fn test_a_session_opens_and_closes() {
     bus.assert_gone(&client).await;
 }
 
+/// The panel's way: the dialog every time, whatever the terminal remembers, which stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn test_without_a_store_it_asks_and_the_remembered_screen_stays() {
+    let bus = Bus::new(Does::AllWell).await;
+    let kept = RestoreToken::new("token-of-the-terminal".to_owned()).unwrap();
+    bus.store().save(&kept).unwrap();
+    let (client, _opening, session) = bus.opening_with(None).await;
+    let session = session.await.unwrap().unwrap();
+    assert_eq!(*bus.asked.lock().unwrap(), Some((0, false)));
+    session.close().await.unwrap();
+    bus.assert_gone(&client).await;
+    let there = bus.store().load().unwrap().unwrap();
+    assert_eq!(there.as_str(), "token-of-the-terminal");
+    // The terminal's uses it, and keeps the new one
+    let (_, _opening, session) = bus.opening().await;
+    session.await.unwrap().unwrap().close().await.unwrap();
+    assert_eq!(*bus.asked.lock().unwrap(), Some((2, true)));
+    assert_eq!(bus.store().load().unwrap().unwrap().as_str(), NEW_TOKEN);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn test_a_stop_at_any_step_ends_the_session() {
     for step in [
@@ -312,7 +357,9 @@ async fn test_an_error_at_any_step_ends_the_session() {
     ] {
         let bus = Bus::new(does).await;
         let (client, _opening, session) = bus.opening().await;
-        assert!(session.await.unwrap().is_err(), "{does:?}");
+        let error = session.await.unwrap().map(|_| ()).unwrap_err();
+        let by_the_user = matches!(does, Does::Cancelled | Does::NoStream);
+        assert_eq!(was_cancelled(&error), by_the_user, "{does:?}: {error}");
         let begun = does != Does::Fails("CreateSession");
         assert_eq!(bus.called("Session.Close"), begun, "{does:?}");
         bus.assert_gone(&client).await;

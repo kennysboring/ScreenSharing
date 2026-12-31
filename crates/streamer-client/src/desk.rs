@@ -4,15 +4,18 @@
 //! after the other. Each order says the turn its page was showing, and the turn changes with every
 //! start and every end: the second click of a double one, or a page that is behind another, asks
 //! for something that is over, and is refused.
+//!
+//! No transmission starts while the encoder of the last one runs: if it does not end within the
+//! limit of its stop, the panel says so and refuses, until it does.
 
 use crate::{
-    Options, StartAudio,
-    encoder_slot::EncoderSlot,
+    Options, SourceKind, StartAudio,
+    encoder_slot::{EncoderSlot, stuck},
     mode::Mode,
     panel::{Panel, Phase, SharedPanel, Step},
     signaling::ServerAddr,
     transmission::{ROOM_NOT_CLOSED, Transmission},
-    trouble::Trouble,
+    trouble::{Kind, Trouble},
 };
 use common::secret::Secret;
 use std::{convert::Infallible, sync::MutexGuard};
@@ -130,7 +133,13 @@ impl Desk {
     /// Takes orders until the program is to close. A transmission may be going on then.
     pub async fn run(&mut self, signals: &mut mpsc::Receiver<&'static str>) -> Closed {
         loop {
+            let stuck = !self.slot.is_free();
             let order = tokio::select! {
+                () = self.slot.free(), if stuck => {
+                    println!("the encoder of the last transmission stopped at last");
+                    self.show(Phase::Idle { room_left: false });
+                    continue;
+                }
                 Some(name) = signals.recv() => {
                     println!("stopping ({name})");
                     self.show(Phase::Closing);
@@ -147,7 +156,7 @@ impl Desk {
                         return closed;
                     }
                 }
-                Act::Home if matches!(self.now().phase, Phase::Ended { .. }) => {
+                Act::Home if !stuck && matches!(self.now().phase, Phase::Ended { .. }) => {
                     self.show(Phase::Idle { room_left: false });
                     let _ = answer.send(true);
                 }
@@ -173,13 +182,16 @@ impl Desk {
     }
 
     fn may_start(&self, turn: u64) -> bool {
-        self.now().turn == turn
+        self.now().turn == turn && self.slot.is_free()
     }
 
     fn begin(&self, choice: Choice) {
         let mut panel = self.now();
         panel.turn += 1;
-        panel.begin(Step::Image);
+        panel.begin(match self.options.source {
+            SourceKind::Screen => Step::Screen,
+            _ => Step::Image,
+        });
         if let Some(desk) = &mut panel.desk {
             desk.choice = choice;
         }
@@ -207,7 +219,7 @@ impl Desk {
         let end = {
             let panel = &self.panel;
             let work = async {
-                transmission.start(&options, start_audio).await?;
+                transmission.start(&options, start_audio, panel).await?;
                 panel.lock().unwrap().sound_on = choice.sound;
                 let served =
                     transmission.serve(&self.server, &self.room_secret, panel, &self.panel_url);
@@ -264,12 +276,18 @@ impl Desk {
             return closed;
         }
         self.transmission = None;
-        let phase = match end {
-            End::Itself(trouble) => Phase::Ended {
+        let ended = match end {
+            // Above all: it is what keeps the next from starting
+            _ if !self.slot.is_free() => Some(stuck()),
+            End::Itself(trouble) if trouble.kind != Kind::Cancelled => Some(trouble),
+            _ => None,
+        };
+        let phase = match ended {
+            Some(trouble) => Phase::Ended {
                 kind: trouble.kind,
                 detail: trouble.for_panel(&self.room_secret),
             },
-            _ => Phase::Idle {
+            None => Phase::Idle {
                 room_left: problems.iter().any(|p| p == ROOM_NOT_CLOSED),
             },
         };

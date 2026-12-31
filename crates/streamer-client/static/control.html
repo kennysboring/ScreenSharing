@@ -132,6 +132,7 @@
 
     <section id="starting" hidden>
       <ol class="steps" id="steps">
+        <li data-step="screen" id="stepScreen"><span>Escolher a tela<small id="dialogHint">A janela do sistema está aberta. Se não aparecer, veja atrás desta.</small></span></li>
         <li data-step="image"><span>Preparar a imagem</span></li>
         <li data-step="link"><span>Criar o link</span></li>
       </ol>
@@ -224,11 +225,22 @@
       'Espere alguns minutos e clique em Transmitir de novo.'],
     serverGone: ['A transmissão parou', 'O programa ficou 10 minutos sem conexão com o servidor e ninguém estava assistindo.',
       'Quando a internet e o servidor voltarem, clique em Transmitir de novo. O link vai ser outro.'],
-    capture: ['A transmissão parou', 'O programa não conseguiu mais capturar a tela. Quem assistia ficou sem imagem.',
-      'Clique em Transmitir de novo. Se acontecer outra vez, feche o programa e abra de novo.'],
+    sharingEnded: ['A transmissão parou', 'O compartilhamento da tela foi encerrado pelo sistema, fora deste painel. É o que acontece ao clicar em parar no aviso do KDE.',
+      'Se foi você, está tudo certo. Para voltar, clique em Transmitir de novo e escolha a tela. O link vai ser outro.'],
+    capture: ['A transmissão parou', 'O programa não conseguiu capturar a tela. Quem assistia ficou sem imagem.',
+      'Clique em Transmitir de novo e escolha a tela. Se acontecer outra vez, feche o programa e abra de novo.'],
+    portal: ['A janela de escolha não abriu', 'O sistema não conseguiu mostrar a janela para escolher a tela. Nada foi transmitido.',
+      'Clique em Transmitir de novo. Se acontecer outra vez, saia da sua sessão do Linux e entre de novo.'],
+    kernel: ['Este Linux ainda não foi testado', 'O programa só transmite nas versões do kernel em que foi testado, porque em outras a placa de vídeo pode travar o PC. Nada foi aberto nem transmitido.',
+      'Reinicie o PC e escolha, no menu de inicialização, uma das versões testadas. A lista está nos detalhes técnicos.'],
+    encoderStuck: ['A transmissão anterior não terminou', 'A imagem e o link foram encerrados, mas a parte que usa a placa de vídeo não respondeu. Para não travar o PC, outra transmissão não pode começar agora.',
+      'Espere um pouco: se ela terminar, esta tela muda sozinha. Se não mudar, feche o programa e abra de novo. Se ainda assim não funcionar, reinicie o PC.'],
     other: ['Algo deu errado', 'A transmissão não pôde continuar.',
       'Clique em Transmitir de novo. Se acontecer outra vez, feche o programa e abra de novo.'],
   };
+
+  // Where trying again cannot help, or is refused
+  const NO_AGAIN = ['kernel', 'encoderStuck'];
 
   let shown = null; // the last status
   let screen = null;
@@ -280,7 +292,7 @@
       $('soundChoice').hidden = desk.sound === null;
       $('withSound').checked = desk.sound === true;
       setText($('soundWhat'), desk.test ? 'Um som de teste.' : 'Dos programas deste PC. O Discord fica de fora.');
-      setText($('startHint'), desk.test ? 'Modo de teste: vai um vídeo de teste, não a sua tela.' : '');
+      setText($('startHint'), desk.test ? 'Modo de teste: vai um vídeo de teste, não a sua tela.' : 'Em seguida você escolhe a tela.');
     }
     $('foot').hidden = !desk || status.state === 'closing';
     for (const id of ['cancelRow', 'stopRow']) $(id).hidden = !desk;
@@ -306,7 +318,9 @@
         setText($('endedWhat'), what);
         setText($('endedDo'), todo);
         setText($('endedDetail'), status.detail);
-        if (screen !== 'ended') $('endedDetails').open = false;
+        $('again').hidden = !desk || NO_AGAIN.includes(status.kind);
+        $('home').hidden = !desk || status.kind === 'encoderStuck';
+        if (first) $('endedDetails').open = false;
         show('ended', title, 'error');
         break;
       }
@@ -317,6 +331,9 @@
   }
 
   function showSteps(step) {
+    // The test video has no screen to choose, and the terminal may have it chosen already
+    $('stepScreen').hidden = shown.desk !== null && shown.desk.test;
+    $('dialogHint').hidden = step !== 'screen' || shown.desk === null;
     let done = true;
     for (const item of $('steps').children) {
       const now = item.dataset.step === step;
