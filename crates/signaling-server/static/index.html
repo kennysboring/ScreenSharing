@@ -66,26 +66,6 @@
       pointer-events: none;
       z-index: 10;
     }
-    /* Without a picture the message is all there is to see */
-    /* No taller than the screen, for its center to be the screen's */
-    .video-container:not(.with-picture) {
-      max-height: 100vh;
-      max-height: 100dvh;
-    }
-    .video-container:not(.with-picture) .status-badge {
-      top: 50%;
-      left: 50%;
-      transform: translate(-50%, -50%);
-      width: max-content;
-      max-width: calc(100% - 32px);
-      flex-direction: column;
-      gap: 14px;
-      background: none;
-      backdrop-filter: none;
-      font-size: clamp(20px, 5vw, 34px);
-      line-height: 1.3;
-      text-align: center;
-    }
     .status-dot {
       width: 8px;
       height: 8px;
@@ -815,17 +795,11 @@
       }
     }
 
-    // The current connection has a picture to show, or none (yet, or any more)
-    function setPicture(there) {
-      hasPicture = there;
-      videoContainer.classList.toggle('with-picture', there);
-    }
-
     // Only now is it live: the connection and its track are there before any picture is, and there
     // may never be one
     function pictureCame() {
       if (hasPicture || !remoteStream || !video.videoWidth || video.readyState < 2) return;
-      setPicture(true);
+      hasPicture = true;
       updateStatus('ao vivo', 'live');
     }
     for (const type of ['loadeddata', 'resize', 'playing']) {
@@ -982,7 +956,7 @@
 
     function resetVideo() {
       video.srcObject = null;
-      setPicture(false);
+      hasPicture = false;
     }
 
     function createNewPeerConnection() {
@@ -1025,7 +999,7 @@
         if (!remoteStream) {
           remoteStream = new MediaStream();
           video.srcObject = remoteStream;
-          setPicture(false);
+          hasPicture = false;
         }
         if (event.track) {
           remoteStream.addTrack(event.track);

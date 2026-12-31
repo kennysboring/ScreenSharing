@@ -26,7 +26,6 @@ function untouched(b, what) {
   assert.equal(b.peers.length, 1, what);
   assert.equal(b.peers[0].closed, undefined, what);
   assert.equal(status(b), 'ao vivo', what);
-  assert.ok(b.elements.videoContainer.classList.contains('with-picture'), what);
   assert.equal(b.elements.remoteVideo.srcObject === null, false, what);
 }
 // Time with what waits for a promise in between
