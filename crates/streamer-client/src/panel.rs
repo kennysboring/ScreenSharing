@@ -75,6 +75,7 @@ enum Shown {
         link_changes: u32,
         /// And nobody copied it since
         link_is_new: bool,
+        switching: Switching,
     },
     Stopping,
     Ended {
@@ -91,6 +92,20 @@ struct DeskView {
     /// `None`: this build has no sound
     sound: Option<bool>,
     test: bool,
+}
+
+/// Another screen while it transmits (see `transmission::switching`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Switching {
+    #[default]
+    No,
+    /// The system's dialog is open, and the screen of before on the air
+    Choosing,
+    /// From the one to the other: the picture stands still for a moment
+    Changing,
+    /// The dialog did not work: the screen of before goes on
+    Failed,
 }
 
 /// What a start is doing.
@@ -144,6 +159,7 @@ pub struct Panel {
     link_copied: u32,
     /// Whether the transmission has sound to show
     pub sound_on: bool,
+    pub switching: Switching,
     /// See `desk`
     pub turn: u64,
     pub desk: Option<AtDesk>,
@@ -158,6 +174,7 @@ impl Panel {
             link_changes: 0,
             link_copied: 0,
             sound_on: true,
+            switching: Switching::No,
             turn: 0,
             desk: None,
         }
@@ -182,6 +199,12 @@ impl Panel {
         };
     }
 
+    /// Whether another screen can be asked for now.
+    pub fn may_switch(&self) -> bool {
+        let busy = matches!(self.switching, Switching::Choosing | Switching::Changing);
+        !busy && self.desk.as_ref().is_some_and(|desk| !desk.test)
+    }
+
     fn status(&self) -> Status {
         let state = match &self.phase {
             Phase::Idle { room_left } => Shown::Idle {
@@ -195,6 +218,7 @@ impl Panel {
                 away_seconds: self.away_since.map(|since| since.elapsed().as_secs()),
                 link_changes: self.link_changes,
                 link_is_new: self.link_changes > self.link_copied,
+                switching: self.switching,
             },
             Phase::Stopping => Shown::Stopping,
             Phase::Ended { kind, detail } => Shown::Ended {
@@ -340,6 +364,7 @@ struct OrderRequest {
 enum ActRequest {
     Start { mode: String, sound: bool },
     Stop,
+    Screen,
     Home,
     Quit { confirmed: bool },
 }
@@ -353,6 +378,7 @@ impl ActRequest {
                 sound: *sound,
             }),
             Self::Stop => Act::Stop,
+            Self::Screen => Act::Screen,
             Self::Home => Act::Home,
             Self::Quit { confirmed } => Act::Quit {
                 confirmed: *confirmed,
@@ -1035,6 +1061,7 @@ mod tests {
                 "awaySeconds": 0,
                 "linkChanges": 1,
                 "linkIsNew": true,
+                "switching": "no",
                 "turn": 0,
                 "desk": null
             })
@@ -1152,6 +1179,7 @@ mod tests {
         let start = act(r#"{"start":{"mode":"game","sound":false}}"#);
         assert_eq!(start, Some(Act::Start(choice)));
         assert_eq!(act(r#""stop""#), Some(Act::Stop));
+        assert_eq!(act(r#""screen""#), Some(Act::Screen));
         assert_eq!(act(r#""home""#), Some(Act::Home));
         let quit = act(r#"{"quit":{"confirmed":true}}"#);
         assert_eq!(quit, Some(Act::Quit { confirmed: true }));

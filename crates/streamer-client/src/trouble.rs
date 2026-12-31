@@ -27,6 +27,8 @@ pub enum Kind {
     EncoderStuck,
     /// Sharing was ended outside the program (KDE's indicator)
     SharingEnded,
+    /// The other screen could not be captured, and the one of before was gone by then
+    NewScreen,
     /// The capture did not start, or ended on its own
     Capture,
     Other,

@@ -174,7 +174,8 @@
         <p class="faint" id="soundEmpty">Nenhum programa está tocando som agora.</p>
         <ul class="programs" id="programs"></ul>
       </section>
-      <div class="actions" id="stopRow"><button type="button" id="stop">Parar</button></div>
+      <p class="faint" id="switching" role="status" hidden></p>
+      <div class="actions" id="stopRow"><button type="button" id="stop">Parar</button><button type="button" id="another">Escolher outra tela</button></div>
     </section>
 
     <section id="stopping" hidden>
@@ -229,6 +230,8 @@
       'Se foi você, está tudo certo. Para voltar, clique em Transmitir de novo e escolha a tela. O link vai ser outro.'],
     capture: ['A transmissão parou', 'O programa não conseguiu capturar a tela. Quem assistia ficou sem imagem.',
       'Clique em Transmitir de novo e escolha a tela. Se acontecer outra vez, feche o programa e abra de novo.'],
+    newScreen: ['A transmissão parou', 'Não deu para mostrar a outra tela, e a anterior já tinha sido encerrada. Quem assistia parou de ver.',
+      'Clique em Transmitir de novo e escolha a tela. O link vai ser outro.'],
     portal: ['A janela de escolha não abriu', 'O sistema não conseguiu mostrar a janela para escolher a tela. Nada foi transmitido.',
       'Clique em Transmitir de novo. Se acontecer outra vez, saia da sua sessão do Linux e entre de novo.'],
     kernel: ['Este Linux ainda não foi testado', 'O programa só transmite nas versões do kernel em que foi testado, porque em outras a placa de vídeo pode travar o PC. Nada foi aberto nem transmitido.',
@@ -344,6 +347,12 @@
     }
   }
 
+  const SWITCHING = {
+    choosing: 'Escolha a outra tela na janela do sistema. Se ela não aparecer, veja atrás desta. Até lá, a tela atual continua no ar; para ficar com ela, cancele a janela.',
+    changing: 'Trocando de tela. Quem assiste vê a imagem parada por um instante.',
+    failed: 'A janela para escolher a tela não abriu. A tela atual continua no ar.',
+  };
+
   function showLive(status) {
     const away = status.awaySeconds !== null;
     const people = status.viewers;
@@ -361,6 +370,14 @@
     setText($('linkHint'), away
       ? 'Se a conexão voltar logo, o link continua o mesmo. Se ele mudar, avisamos aqui.'
       : 'Quem tiver o link vê sua tela.');
+    const { switching } = status;
+    const canSwitch = status.desk !== null && !status.desk.test;
+    // As the buttons that wait for an answer: the keyboard keeps its place
+    const busy = switching === 'choosing' || switching === 'changing';
+    $('another').hidden = !canSwitch;
+    if (busy) $('another').setAttribute('aria-disabled', 'true');
+    else if (!ordering) $('another').removeAttribute('aria-disabled');
+    note($('switching'), SWITCHING[switching]);
     if (away) show('live', 'Sem conexão com o servidor', 'wait', status.awaySeconds);
     else show('live', 'Transmitindo', 'live', status.seconds);
   }
@@ -422,7 +439,7 @@
   async function order(act) {
     if (ordering || !shown) return 0;
     ordering = true;
-    const buttons = ['start', 'cancel', 'stop', 'again', 'home', 'quit', 'quitNow'].map($);
+    const buttons = ['start', 'cancel', 'stop', 'another', 'again', 'home', 'quit', 'quitNow'].map($);
     // Not `disabled`: the keyboard would lose its place
     for (const button of buttons) button.setAttribute('aria-disabled', 'true');
     const done = await send('/api/order', { turn: shown.turn, act });
@@ -433,6 +450,7 @@
     await poll();
     for (const button of buttons) button.removeAttribute('aria-disabled');
     ordering = false;
+    if (shown.state === 'live') showLive(shown);
     if (done === 403) note($('problem'), OLD_PAGE);
     else if (done === 0 || done === 503) note($('problem'), 'O programa não respondeu ao pedido. Tente de novo.');
     return done;
@@ -449,6 +467,9 @@
   $('again').addEventListener('click', start);
   $('cancel').addEventListener('click', () => order('stop'));
   $('stop').addEventListener('click', () => order('stop'));
+  $('another').addEventListener('click', () => {
+    if (!$('another').getAttribute('aria-disabled')) order('screen');
+  });
   $('home').addEventListener('click', () => order('home'));
 
   function ask() {

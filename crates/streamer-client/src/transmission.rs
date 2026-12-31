@@ -10,8 +10,9 @@ use crate::{
     audio::{AudioSource, SoundThreads},
     encoder_slot::{EncoderSlot, EncoderThread, STOP_LIMIT},
     handshake,
-    panel::{Phase, SharedPanel, Step},
+    panel::{Phase, SharedPanel, Step, Switching},
     peer::{STUN_URL, Session, SessionEvents, make_offer},
+    pressure::QueuePressure,
     signaling::{Access, Line, NoLine, OpenRoom, ServerAddr},
     trouble::{Kind, Trouble},
     video::{EncodedFrame, FrameSource, TEST_VIDEO_H264_LEVEL, TEST_VIDEO_PATH, start_test_source},
@@ -31,11 +32,16 @@ use std::{
 };
 use streamer_client::proactive_idr;
 use tokio::{
-    sync::broadcast,
+    sync::{broadcast, mpsc, oneshot},
     task::{JoinHandle, JoinSet},
     time::Instant,
 };
 use tokio_tungstenite::tungstenite::Message;
+
+mod switching;
+use switching::{AskScreen, Swap};
+#[cfg_attr(not(any(feature = "screen", test)), allow(unused_imports))]
+pub use switching::{Chosen, Dialog, Opened, Outlet, picture};
 use webrtc::peer_connection::RTCIceCandidateInit;
 
 /// How long each part but the encoder may take to end (see `encoder_slot::STOP_LIMIT`).
@@ -81,7 +87,7 @@ type Offered = (String, Session);
 pub type StartSource = Arc<
     dyn for<'a> Fn(
             &'a Options,
-            broadcast::Sender<EncodedFrame>,
+            Outlet,
             &'a EncoderSlot,
             &'a mut Held,
             &'a SharedPanel,
@@ -95,9 +101,10 @@ pub type StartSource = Arc<
 pub struct Held {
     /// The test file's task
     file: Option<JoinHandle<()>>,
-    /// The portal's session until the capture has it
-    #[cfg(feature = "screen")]
-    pub portal: Option<screen_capture::portal::Opening>,
+    /// The system's dialog, until the capture has what was chosen
+    pub dialog: Option<Box<dyn Dialog>>,
+    /// The old screen's encoder and the new one's, while one takes the place of the other
+    swap: Option<Swap>,
     /// The encoder, with the capture that feeds it
     pub encoder: Option<EncoderThread>,
     sound: Option<SoundThreads>,
@@ -114,6 +121,10 @@ pub struct Transmission {
     slot: EncoderSlot,
     /// [`start_source`], or what a test has in its place
     start_source: StartSource,
+    ask_screen: AskScreen,
+    /// Orders for another screen, and what it is sent with
+    screens: Option<mpsc::Receiver<()>>,
+    options: Option<Options>,
     source: Option<FrameSource>,
     audio: Option<AudioSource>,
     stun: Option<&'static str>,
@@ -125,9 +136,12 @@ impl Transmission {
     pub fn new(slot: EncoderSlot) -> Self {
         Self {
             slot,
-            start_source: Arc::new(|options, frames, slot, held, panel| {
-                Box::pin(start_source(options, frames, slot, held, panel))
+            start_source: Arc::new(|options, outlet, slot, held, panel| {
+                Box::pin(start_source(options, outlet, slot, held, panel))
             }),
+            ask_screen: Arc::new(ask_screen),
+            screens: None,
+            options: None,
             source: None,
             audio: None,
             stun: Some(STUN_URL),
@@ -148,6 +162,11 @@ impl Transmission {
         }
     }
 
+    /// From now on each order on `screens` asks for another screen.
+    pub fn take_orders(&mut self, screens: mpsc::Receiver<()>) {
+        self.screens = Some(screens);
+    }
+
     /// Whether [`Self::start`] got as far as having frames to send.
     pub fn has_source(&self) -> bool {
         self.source.is_some()
@@ -164,7 +183,14 @@ impl Transmission {
         // No session listens yet, so the first receiver is dropped: sessions subscribe later
         let (frames, _) = broadcast::channel(FRAME_CHANNEL_CAPACITY);
         let start_source = Arc::clone(&self.start_source);
-        let source = start_source(options, frames, &self.slot, &mut self.held, panel).await?;
+        let outlet = Outlet {
+            frames,
+            pressure: QueuePressure::new(),
+            skipped: Arc::default(),
+            rate_bps: None,
+        };
+        let source = start_source(options, outlet, &self.slot, &mut self.held, panel).await?;
+        self.options = Some(options.clone());
         // Without sound if it cannot start: the video does not depend on it
         if let Some(start) = start_audio {
             match start(source.clock()) {
@@ -188,8 +214,8 @@ impl Transmission {
         self.audio = None;
         let Held {
             file,
-            #[cfg(feature = "screen")]
-            portal,
+            dialog,
+            swap,
             encoder,
             sound,
             sessions,
@@ -209,9 +235,12 @@ impl Transmission {
                 let _ = file.await;
             });
         }
-        #[cfg(feature = "screen")]
-        if let Some(portal) = portal {
-            part(&mut parts, "the screen's session", portal.stop());
+        if let Some(swap) = swap {
+            // The encoders' limits
+            parts.spawn(swap.stop());
+        }
+        if let Some(dialog) = dialog {
+            part(&mut parts, "the screen's session", dialog.give_up());
         }
         if let Some(sound) = sound {
             parts.spawn(sound.stop());
@@ -261,8 +290,11 @@ impl Transmission {
     ) -> Result<Infallible, Trouble> {
         let source = self.source.as_ref().ok_or("there is nothing to send")?;
         let audio = self.audio.as_ref();
+        let (orders, ask_screen) = (&mut self.screens, &self.ask_screen);
         let Held {
             encoder,
+            dialog,
+            swap,
             sessions,
             changing,
             asking,
@@ -453,6 +485,45 @@ impl Transmission {
                     if !tell(to_server, to, signal).await {
                         lost("it closed", &mut link, to_server, sessions, changing).await;
                     }
+                    continue;
+                }
+                () = switching::asked(orders) => {
+                    if dialog.is_none() && swap.is_none() {
+                        let options = self.options.as_ref().ok_or("there is nothing to change")?;
+                        match ask_screen(options) {
+                            Ok(asking) => *dialog = Some(asking),
+                            Err(why) => stays(&why, panel),
+                        }
+                    }
+                    continue;
+                }
+                chosen = switching::answer(dialog) => {
+                    *dialog = None;
+                    match chosen {
+                        Ok(new) => {
+                            println!("another screen was chosen: the encoder of this one stops first");
+                            panel.lock().unwrap().switching = Switching::Changing;
+                            source.unplug();
+                            let slot = self.slot.clone();
+                            *swap = Some(Swap::start(encoder.take(), new, slot, source.outlet()));
+                        }
+                        Err(why) => stays(&why, panel),
+                    }
+                    continue;
+                }
+                swapped = switching::swapped(swap) => {
+                    *swap = None;
+                    *encoder = swapped.encoder;
+                    let new = swapped.source.map_err(|why| {
+                        let kind = match why.kind {
+                            Kind::EncoderStuck | Kind::SharingEnded => why.kind,
+                            _ => Kind::NewScreen,
+                        };
+                        Trouble::new(kind, format!("the other screen: {why}"))
+                    })?;
+                    source.plug_in(&new);
+                    panel.lock().unwrap().switching = Switching::No;
+                    println!("the other screen is on");
                     continue;
                 }
                 why = capture_ended(encoder) => {
@@ -903,16 +974,60 @@ async fn capture_ended(encoder: &mut Option<EncoderThread>) -> Trouble {
     }
 }
 
-/// Starts the chosen frame source publishing on `frames`.
+/// No other screen: the one on the air goes on.
+fn stays(why: &Trouble, panel: &SharedPanel) {
+    let cancelled = why.kind == Kind::Cancelled;
+    if cancelled {
+        println!("no other screen was chosen: this one goes on");
+    } else {
+        eprintln!("no other screen: {why}: this one goes on");
+    }
+    panel.lock().unwrap().switching = if cancelled {
+        Switching::No
+    } else {
+        Switching::Failed
+    };
+}
+
+/// The system's dialog for another screen, with nothing remembered.
+fn ask_screen(options: &Options) -> Result<Box<dyn Dialog>, Trouble> {
+    #[cfg(feature = "screen")]
+    {
+        let mode = options.mode.ok_or("no mode was chosen")?;
+        crate::screen::ask(screen_settings(options, mode), crate::screen::Which::Asked)
+    }
+    #[cfg(not(feature = "screen"))]
+    {
+        let _ = options;
+        Err("this build has no screen capture".into())
+    }
+}
+
+#[cfg(feature = "screen")]
+fn screen_settings(options: &Options, mode: crate::mode::Mode) -> crate::screen::Settings {
+    crate::screen::Settings {
+        mode,
+        gop_seconds: options
+            .gop_seconds
+            .unwrap_or(crate::screen::SCREEN_GOP_SECONDS),
+        rate_control: options.rate_control(),
+        pacer_factor: options.pacer_factor(),
+        allow_unsafe_kernel: options.allow_unsafe_kernel,
+        may_change: options.panel,
+    }
+}
+
+/// Starts the chosen frame source publishing on `outlet`.
 async fn start_source(
     options: &Options,
-    frames: broadcast::Sender<EncodedFrame>,
+    outlet: Outlet,
     slot: &EncoderSlot,
     held: &mut Held,
     panel: &SharedPanel,
 ) -> Result<FrameSource, Trouble> {
     match options.source {
         SourceKind::File => {
+            let frames = outlet.frames;
             held.file = Some(start_test_source(
                 frames.clone(),
                 TEST_VIDEO_PATH.to_owned(),
@@ -926,7 +1041,7 @@ async fn start_source(
                 .unwrap_or(crate::video::VAAPI_TEST_GOP_SECONDS);
             let (source, encoder) = crate::video::start_vaapi_test_source(
                 slot,
-                frames,
+                outlet.frames,
                 gop,
                 options.rate_control(),
                 options.pacer_factor(),
@@ -938,7 +1053,7 @@ async fn start_source(
         }
         #[cfg(not(feature = "vaapi"))]
         SourceKind::VaapiTest => {
-            drop((frames, slot, held, panel));
+            drop((outlet, slot, held, panel));
             Err("this build has no VA-API support; rebuild with --features vaapi".into())
         }
         #[cfg(feature = "screen")]
@@ -948,9 +1063,6 @@ async fn start_source(
                 Some(mode) => mode,
                 None => crate::mode::ask().await?,
             };
-            let gop = options
-                .gop_seconds
-                .unwrap_or(crate::screen::SCREEN_GOP_SECONDS);
             let which = if options.panel {
                 crate::screen::Which::Asked
             } else {
@@ -958,23 +1070,12 @@ async fn start_source(
                     forget: options.forget_screen,
                 }
             };
-            crate::screen::start_screen_source(
-                slot,
-                held,
-                frames,
-                mode,
-                gop,
-                which,
-                options.rate_control(),
-                options.pacer_factor(),
-                options.allow_unsafe_kernel,
-                panel,
-            )
-            .await
+            let settings = screen_settings(options, mode);
+            crate::screen::start_screen_source(settings, which, slot, held, outlet, panel).await
         }
         #[cfg(not(feature = "screen"))]
         SourceKind::Screen => {
-            drop((frames, slot, held, panel));
+            drop((outlet, slot, held, panel));
             Err("this build has no screen capture; rebuild with --features screen".into())
         }
     }

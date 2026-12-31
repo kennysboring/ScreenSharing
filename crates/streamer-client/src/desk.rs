@@ -12,7 +12,7 @@ use crate::{
     Options, SourceKind, StartAudio,
     encoder_slot::{EncoderSlot, stuck},
     mode::Mode,
-    panel::{Panel, Phase, SharedPanel, Step},
+    panel::{Panel, Phase, SharedPanel, Step, Switching},
     signaling::ServerAddr,
     transmission::{ROOM_NOT_CLOSED, Transmission},
     trouble::{Kind, Trouble},
@@ -36,6 +36,8 @@ pub enum Act {
     Start(Choice),
     /// Of a start, too
     Stop,
+    /// Asks for another screen, with this one on the air
+    Screen,
     /// From an error back to the beginning
     Home,
     /// Closes the program. While it transmits, only if the person was asked and `confirmed`
@@ -210,6 +212,8 @@ impl Desk {
             if choice.sound { ", with sound" } else { "" }
         );
         let transmission = self.transmission.insert((self.make)(self.slot.clone()));
+        let (screens, orders) = mpsc::channel(1);
+        transmission.take_orders(orders);
         let options = Options {
             mode: Some(choice.mode),
             audio: choice.sound,
@@ -243,6 +247,14 @@ impl Desk {
                                 let _ = answer.send(true);
                                 println!("stopping (asked on the panel)");
                                 break End::Stopped;
+                            }
+                            Act::Screen if same && live && now.may_switch() => {
+                                let asked = screens.try_send(()).is_ok();
+                                if asked {
+                                    now.switching = Switching::Choosing;
+                                    println!("another screen (asked on the panel)");
+                                }
+                                let _ = answer.send(asked);
                             }
                             Act::Quit { confirmed } if !live || confirmed && same => {
                                 now.phase = Phase::Closing;

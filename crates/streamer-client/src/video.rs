@@ -152,12 +152,33 @@ pub type WarmUp = Arc<dyn Fn() + Send + Sync>;
 /// Asks the frame source for an IDR. The source rate limits the requests; only a live encoder
 /// can honor them, so for the test file this does nothing.
 #[derive(Clone)]
-pub struct KeyframeRequester(Option<RequestKeyframe>);
+pub struct KeyframeRequester(Plug);
+
+/// The ways to the encoder behind a source, shared by its clones: another encoder can take the
+/// place of one that ended ([`FrameSource::plug_in`]).
+type Plug = Arc<std::sync::Mutex<Wires>>;
+
+#[derive(Default)]
+struct Wires {
+    request: Option<RequestKeyframe>,
+    warm_up: Option<WarmUp>,
+    set_rate: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+    /// Between two encoders: a keyframe asked for waits for the next
+    unplugged: bool,
+    wanted: Option<KeyframeReason>,
+}
 
 impl KeyframeRequester {
     /// A no-op when the source cannot produce keyframes or its encoder thread is gone.
     pub fn request(&self, reason: KeyframeReason) {
-        if let Some(request) = &self.0 {
+        let request = {
+            let mut wires = self.0.lock().unwrap();
+            if wires.unplugged {
+                wires.wanted = Some(reason);
+            }
+            wires.request.clone()
+        };
+        if let Some(request) = request {
             request(reason);
         }
     }
@@ -168,10 +189,10 @@ impl KeyframeRequester {
 #[derive(Clone)]
 pub struct FrameSource {
     frames: broadcast::Sender<EncodedFrame>,
-    keyframes: KeyframeRequester,
-    warm_up: Option<WarmUp>,
+    plug: Plug,
     pacing: Option<SharedPacing>,
-    rate: Option<RateSetter>,
+    /// The most the encoder's rate may be, if it can be set
+    rate_ceiling_bps: Option<u32>,
     target: TargetRate,
     /// The sessions' send queues, for the encoder's backpressure (see `pressure`)
     pressure: Arc<QueuePressure>,
@@ -206,10 +227,12 @@ impl FrameSource {
     ) -> Self {
         Self {
             frames,
-            keyframes: KeyframeRequester(request),
-            warm_up: None,
+            plug: Arc::new(std::sync::Mutex::new(Wires {
+                request,
+                ..Wires::default()
+            })),
             pacing: None,
-            rate: None,
+            rate_ceiling_bps: None,
             target: TargetRate::default(),
             pressure: QueuePressure::new(),
             skipped: Arc::default(),
@@ -308,18 +331,60 @@ impl FrameSource {
     /// A source whose encoder's rate can follow the viewers' links (see `rate_adapt`).
     #[cfg_attr(not(feature = "screen"), allow(dead_code))]
     pub fn with_rate_setter(mut self, rate: RateSetter) -> Self {
-        self.rate = Some(rate);
+        self.rate_ceiling_bps = Some(rate.ceiling_bps);
+        self.plug.lock().unwrap().set_rate = Some(rate.set);
         self
     }
 
     pub fn rate_setter(&self) -> Option<RateSetter> {
-        self.rate.clone()
+        let plug = Arc::clone(&self.plug);
+        self.rate_ceiling_bps.map(|ceiling_bps| RateSetter {
+            ceiling_bps,
+            set: Arc::new(move |bps| {
+                let set = plug.lock().unwrap().set_rate.clone();
+                if let Some(set) = set {
+                    set(bps);
+                }
+            }),
+        })
+    }
+
+    /// The encoder is being replaced: what is asked of it meanwhile waits for the next.
+    pub fn unplug(&self) {
+        *self.plug.lock().unwrap() = Wires {
+            unplugged: true,
+            ..Wires::default()
+        };
+    }
+
+    /// The encoder behind `new` takes the place of the one that ended, at the rate of now. The
+    /// sessions, their pacing and what is known of their links stay as they are.
+    pub fn plug_in(&self, new: &Self) {
+        let wires = std::mem::take(&mut *new.plug.lock().unwrap());
+        let set_rate = wires.set_rate.clone();
+        let before = std::mem::replace(&mut *self.plug.lock().unwrap(), wires);
+        if let (Some(set), Some(bps)) = (set_rate, self.target.get()) {
+            set(bps);
+        }
+        if let Some(reason) = before.wanted {
+            self.keyframe_requester().request(reason);
+        }
+    }
+
+    /// Where the next encoder publishes (see `transmission::switching`).
+    pub fn outlet(&self) -> crate::transmission::Outlet {
+        crate::transmission::Outlet {
+            frames: self.frames.clone(),
+            pressure: Arc::clone(&self.pressure),
+            skipped: Arc::clone(&self.skipped),
+            rate_bps: self.target.get(),
+        }
     }
 
     /// A source whose encoder can be warmed up ([`Self::viewer_joining`]).
     #[cfg_attr(not(feature = "screen"), allow(dead_code))]
-    pub fn with_warm_up(mut self, warm_up: WarmUp) -> Self {
-        self.warm_up = Some(warm_up);
+    pub fn with_warm_up(self, warm_up: WarmUp) -> Self {
+        self.plug.lock().unwrap().warm_up = Some(warm_up);
         self
     }
 
@@ -328,7 +393,8 @@ impl FrameSource {
     /// ~1 s idle), holding up the capture: warm it up now. With receivers it is busy and
     /// warm already, and a discarded encode would break their stream, so nothing happens.
     pub fn viewer_joining(&self) {
-        if let Some(warm_up) = &self.warm_up
+        let warm_up = self.plug.lock().unwrap().warm_up.clone();
+        if let Some(warm_up) = warm_up
             && self.frames.receiver_count() == 0
         {
             warm_up();
@@ -337,7 +403,7 @@ impl FrameSource {
 
     /// A handle to ask for keyframes that does not keep the frame channel open.
     pub fn keyframe_requester(&self) -> KeyframeRequester {
-        self.keyframes.clone()
+        KeyframeRequester(Arc::clone(&self.plug))
     }
 
     /// level_idc of the stream (for example 31 for 3.1, 40 for 4.0).
@@ -1861,5 +1927,55 @@ mod tests {
 
         let received = recv_frame(&mut rx).await.expect("channel should stay open");
         assert_eq!(nal_type(&received.data), Some(7));
+    }
+
+    /// Another encoder behind the same source: what the sessions and the controller hold reaches it.
+    #[test]
+    fn test_another_encoder_takes_the_place_of_the_one_before() {
+        type Heard = Arc<std::sync::Mutex<Vec<String>>>;
+        let heard = Heard::default();
+        let encoder = |name: &'static str| {
+            let (asked, told, warmed) = (heard.clone(), heard.clone(), heard.clone());
+            let say = move |heard: &Heard, what: String| {
+                heard.lock().unwrap().push(format!("{name} {what}"));
+            };
+            let request: RequestKeyframe =
+                Arc::new(move |reason| say(&asked, format!("{reason:?}")));
+            let (frames, _) = broadcast::channel(4);
+            FrameSource::with_requester(frames, Some(request), 40)
+                .with_pacing(Some(6_000_000), 30, 1.3)
+                .with_rate_setter(RateSetter {
+                    ceiling_bps: 6_000_000,
+                    set: Arc::new(move |bps| say(&told, bps.to_string())),
+                })
+                .with_warm_up(Arc::new(move || say(&warmed, "warm".to_owned())))
+        };
+        let source = encoder("old");
+        let (requester, setter) = (source.keyframe_requester(), source.rate_setter().unwrap());
+        requester.request(KeyframeReason::Join);
+        source.rate_changed(2_000_000, true);
+        (setter.set)(2_000_000);
+        source.unplug();
+        // Between the two: a keyframe waits, and the last rate counts
+        requester.request(KeyframeReason::Viewer);
+        source.rate_changed(1_500_000, true);
+        (setter.set)(1_500_000);
+        assert_eq!(source.outlet().rate_bps, Some(1_500_000));
+        source.plug_in(&encoder("new"));
+        requester.request(KeyframeReason::Lag);
+        (setter.set)(1_800_000);
+        source.viewer_joining();
+        assert_eq!(
+            *heard.lock().unwrap(),
+            [
+                "old Join",
+                "old 2000000",
+                "new 1500000",
+                "new Viewer",
+                "new Lag",
+                "new 1800000",
+                "new warm"
+            ]
+        );
     }
 }
